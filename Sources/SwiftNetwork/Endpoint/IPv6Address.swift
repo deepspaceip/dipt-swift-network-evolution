@@ -90,14 +90,14 @@ public struct IPv6Address: IPAddress, Hashable, CustomDebugStringConvertible {
     /// A Boolean value that indicates whether this is an IPv4-mapped address.
     ///
     /// For example, `::ffff:1.2.3.4`.
-    var isIPv4Mapped: Bool {
+    public var isIPv4Mapped: Bool {
         Self.isIPv4Mapped(from: address)
     }
 
     /// The IPv4 address for an IPv4-mapped IPv6 address.
     ///
     /// Returns `nil` if this address isn't IPv4-mapped.
-    var asIPv4: IPv4Address? {
+    public var asIPv4: IPv4Address? {
         guard self.isIPv4Mapped else {
             return nil
         }
@@ -109,6 +109,10 @@ public struct IPv6Address: IPAddress, Hashable, CustomDebugStringConvertible {
 
     internal var addressValue: (UInt32, UInt32, UInt32, UInt32) {
         address
+    }
+
+    public var rawValue: (UInt32, UInt32, UInt32, UInt32) {
+        self.address
     }
 
     public init(_ tuple: (UInt32, UInt32, UInt32, UInt32)) {
@@ -127,6 +131,81 @@ public struct IPv6Address: IPAddress, Hashable, CustomDebugStringConvertible {
         withUnsafeMutableBytes(of: &address.2) { $0.copyBytes(from: bytes[8...11]) }
         withUnsafeMutableBytes(of: &address.3) { $0.copyBytes(from: bytes[12...15]) }
         self = IPv6Address(address)
+    }
+
+    /// An IPv6 address parsed from a string (e.g. `"2001:db8::1"` or `"::1"`).
+    public init?(_ string: String) {
+        guard let groups = IPv6Address.parseToGroups(string) else { return nil }
+        self.init(
+            (
+                (UInt32(groups[0]) << 16 | UInt32(groups[1])).bigEndian,
+                (UInt32(groups[2]) << 16 | UInt32(groups[3])).bigEndian,
+                (UInt32(groups[4]) << 16 | UInt32(groups[5])).bigEndian,
+                (UInt32(groups[6]) << 16 | UInt32(groups[7])).bigEndian
+            )
+        )
+    }
+
+    // Parses an IPv6 address string into its 8 UInt16 groups, in address order, without allocating.
+    // Handles :: compression, full notation, and a trailing dotted quad.
+    private static func parseToGroups(_ addr: String) -> [8 of UInt16]? {
+        var searchIndex = addr.startIndex
+
+        // Position of '::' in the string, if present. Used to expand compressed zeros.
+        var doubleColonRange: Range<String.Index>? = nil
+        while searchIndex < addr.endIndex {
+            let nextIndex = addr.index(after: searchIndex)
+            if nextIndex < addr.endIndex && addr[searchIndex] == ":" && addr[nextIndex] == ":" {
+                doubleColonRange = searchIndex..<addr.index(after: nextIndex)
+                break
+            }
+            searchIndex = nextIndex
+        }
+
+        // Parses one side of a `::` into `groups`, returning how many groups it wrote.
+        // A dotted quad is only allowed as the final component of the address, so
+        // `endsAddress` is false for the half before a `::`.
+        func parseHalf(_ half: Substring, endsAddress: Bool, into groups: inout [8 of UInt16]) -> Int? {
+            if half.isEmpty { return 0 }
+            var count = 0
+            var rest = half
+            while true {
+                let part = rest.prefix { $0 != ":" }
+                let isLast = part.endIndex == rest.endIndex
+                if endsAddress, isLast, part.contains(".") {
+                    guard count <= 6, let v4 = IPv4Address.parseDottedQuad(part) else { return nil }
+                    groups[count] = UInt16(truncatingIfNeeded: v4 >> 16)
+                    groups[count + 1] = UInt16(truncatingIfNeeded: v4)
+                    count += 2
+                } else {
+                    guard count < 8, !part.isEmpty, part.count <= 4,
+                        part.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                        let value = UInt16(part, radix: 16)
+                    else { return nil }
+                    groups[count] = value
+                    count += 1
+                }
+                if isLast { return count }
+                rest = rest[rest.index(after: part.endIndex)...]
+            }
+        }
+
+        var left: [8 of UInt16] = .init(repeating: 0)
+        if let range = doubleColonRange {
+            var right: [8 of UInt16] = .init(repeating: 0)
+            guard let leftCount = parseHalf(addr[..<range.lowerBound], endsAddress: false, into: &left),
+                let rightCount = parseHalf(addr[range.upperBound...], endsAddress: true, into: &right)
+            else { return nil }
+            // `::` must stand in for at least one group.
+            guard leftCount + rightCount < 8 else { return nil }
+            for k in 0..<rightCount {
+                left[8 - rightCount + k] = right[k]
+            }
+            return left
+        } else {
+            guard parseHalf(addr[...], endsAddress: true, into: &left) == 8 else { return nil }
+            return left
+        }
     }
 
     static func isIPv4Mapped(from address: (UInt32, UInt32, UInt32, UInt32)) -> Bool {

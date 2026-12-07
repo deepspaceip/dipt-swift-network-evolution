@@ -22,6 +22,10 @@ import XCTest
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
 #endif
 
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
+#endif
+
 @available(Network 0.1.0, *)
 extension ReassemblyQueue {
     @discardableResult
@@ -30,7 +34,7 @@ extension ReassemblyQueue {
         offset: Int,
         fin: Bool
     ) -> Int {
-        append(frame: .init(copyBuffer: buffer), offset: offset, fin: fin)
+        append(frame: .init(copyBuffer: buffer), offset: offset, fin: fin).sizeAdded
     }
 }
 

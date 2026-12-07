@@ -15,6 +15,12 @@
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -25,7 +31,7 @@ internal import Synchronization
 
 @_spi(Essentials)
 @available(Network 0.1.0, *)
-public struct DatagramDrops: Equatable {
+public struct DatagramDrops: Equatable, Sendable {
     private var dropRanges: [ClosedRange<Int>]
     private var datagramCount = 0
     public var blockPacketGeneration = false
@@ -63,6 +69,9 @@ public struct DatagramDrops: Equatable {
     }
 }
 
+public typealias BridgeObserveFirstByteHandler = (@Sendable (_ firstByte: UInt8) -> Void)?
+public typealias BridgeObserveFrameHandler = (@Sendable (_ firstByte: UInt8, _ byteCount: Int) -> Void)?
+
 @_spi(Essentials)
 @available(Network 0.1.0, *)
 public struct BridgeDatagramProtocol: NetworkProtocol {
@@ -70,8 +79,10 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
     public typealias Metadata = BridgeMetadata
     public typealias Instance = BridgeInstance
 
-    public struct BridgeOptions: PerProtocolOptions {
+    public struct BridgeOptions: PerProtocolOptions, Sendable {
         public var linkDelay: NetworkDuration = .zero
+        public var observeFirstByteHandler: BridgeObserveFirstByteHandler = nil
+        public var observeFrameHandler: BridgeObserveFrameHandler = nil
         var datagramDrops: DatagramDrops?
 
         init() {}
@@ -93,6 +104,10 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
             self == other
         }
 
+        static public func == (lhs: BridgeOptions, rhs: BridgeOptions) -> Bool {
+            lhs.linkDelay == rhs.linkDelay && lhs.datagramDrops == rhs.datagramDrops
+        }
+
         var isDefault: Bool {
             self == BridgeOptions()
         }
@@ -107,20 +122,30 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
         }
     }
 
-    public final class BridgeInstance: BottomDatagramProtocol, ProtocolInstanceContainer, TimerSchedulable {
+    public final class BridgeInstance: BottomDatagramProtocol, TimerSchedulable {
+        public typealias LinkageType = BaseOutboundDatagramLinkage
+        public typealias UpperProtocol = BaseInboundDatagramLinkage
 
         var maximumOutputSize = 1500
-        public var upper = InboundDatagramLinkage()
-        var lower = OutboundDatagramLinkage()
+        public var upper = UpperProtocol()
 
         public private(set) var context: NetworkContext
-        init(context: NetworkContext) { self.context = context }
-        public var reference: ProtocolInstanceReference { ProtocolInstanceReference(custom: self) }
+        init(context: NetworkContext) {
+            self.context = context
+            self.identifier = InstanceIdentifier(context: context, eventManager: &self.eventManager)
+        }
+        public var identifier: InstanceIdentifier
         var log = NetworkLoggerState()
         public var eventManager = ProtocolEventManager()
+        public let timerReference = TimerReference()
+
         var localEndpoint: Endpoint?
         var remoteEndpoint: Endpoint?
         private var incomingFrames = FrameArray()
+        // The most datagrams the upper protocol has sent in one call. An array that holds that many
+        // lets the upper protocol keep it as its send queue's storage instead of allocating a
+        // replacement each time it sends.
+        private var largestSentCount = 0
         static nonisolated(unsafe) private var instances = [UInt16: BridgeInstance]()
 
         static private let generatedPort = NetworkMutex<UInt16>(1024)  // Run 1024 through UInt16.max
@@ -139,23 +164,37 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
 
         var linkDelay: NetworkDuration = .zero
         var datagramDrops: DatagramDrops? = nil
+        var observeFirstByteHandler: BridgeObserveFirstByteHandler = nil
+        var observeFrameHandler: BridgeObserveFrameHandler = nil
 
         private var timerSet = false
-        func deliverInboundDataAvailableEvent() {
+
+        /// Notifies the upper protocol that inbound data is ready.
+        ///
+        /// This runs from inside `sendDatagrams` on the peer bridge, which already holds the
+        /// event context, so the state is threaded in rather than re-derived.
+        func deliverInboundDataAvailableEvent(in eventContext: inout NetworkContext.EventContext) {
             if linkDelay == .zero {
-                self.async {
-                    self.upper.deliverInboundDataAvailableEvent(self.reference)
+                self.async(in: &eventContext) { eventContext in
+                    self.upper.deliverInboundDataAvailableEvent(from: self.identifier, in: &eventContext)
                 }
             } else {
                 guard !timerSet else { return }
                 timerSet = true
-                self.reference.scheduleWakeup(milliseconds: UInt64(linkDelay.milliseconds))
+                self.scheduleWakeup(after: linkDelay, in: &eventContext)
             }
         }
 
-        public func wakeup() {
+        /// Entry point for callers with no event context, such as tests injecting a datagram.
+        func deliverInboundDataAvailableEventFromExternal() {
+            fromExternal { eventContext in
+                deliverInboundDataAvailableEvent(in: &eventContext)
+            }
+        }
+
+        public func wakeup(in eventContext: inout NetworkContext.EventContext) {
             timerSet = false
-            self.upper.deliverInboundDataAvailableEvent(self.reference)
+            self.upper.deliverInboundDataAvailableEvent(from: self.identifier, in: &eventContext)
         }
 
         public func setup(
@@ -180,6 +219,8 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
             {
                 self.linkDelay = bridgeOptions.linkDelay
                 self.datagramDrops = bridgeOptions.datagramDrops
+                self.observeFirstByteHandler = bridgeOptions.observeFirstByteHandler
+                self.observeFrameHandler = bridgeOptions.observeFrameHandler
             }
             #endif
 
@@ -198,7 +239,10 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
         }
 
         public var connectionIsIdle = false
-        public func handleApplicationEvent(_ event: ApplicationEvent) {
+        public func handleApplicationEvent(
+            _ event: ApplicationEvent,
+            in eventContext: inout NetworkContext.EventContext
+        ) {
             if event == .connectionIdle {
                 if !connectionIsIdle {
                     log.debug(
@@ -216,33 +260,35 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
             }
         }
 
-        public func connect(_ from: ProtocolInstanceReference) {
-            fromExternal {
-                upper.deliverConnectedEvent(reference)
-            }
+        public func connect(for instance: InstanceIdentifier, in eventContext: inout NetworkContext.EventContext) {
+            upper.deliverConnectedEvent(from: identifier, in: &eventContext)
         }
 
-        public func receiveDatagrams(maximumDatagramCount: Int) throws(NetworkError) -> FrameArray? {
+        public func receiveDatagrams(
+            maximumDatagramCount: Int,
+            in eventContext: inout NetworkContext.EventContext
+        ) throws(NetworkError) -> FrameArray? {
             incomingFrames.drainArray(maximumFrameCount: maximumDatagramCount)
         }
 
         public func getDatagramsToSend(
             maximumDatagramCount: Int,
-            minimumDatagramSize: Int
+            minimumDatagramSize: Int,
+            in eventContext: inout NetworkContext.EventContext
         ) throws(NetworkError) -> FrameArray? {
             if datagramDrops?.blockPacketGeneration ?? false {
                 if datagramDrops?.shouldDropPacket() ?? false {
                     log.datapath("blocking \(maximumDatagramCount) datagrams to port: \(self.remoteEndpoint!.port)")
-                    self.async {
+                    self.async(in: &eventContext) { eventContext in
                         self.log.datapath("unblocking outbound data")
-                        self.upper.deliverOutboundRoomAvailableEvent(self.reference)
+                        self.upper.deliverOutboundRoomAvailableEvent(from: self.identifier, in: &eventContext)
                     }
                     return nil
                 }
             }
 
             let frameSize = min(minimumDatagramSize, self.maximumOutputSize)
-            var frameArray = FrameArray(capacity: maximumDatagramCount)
+            var frameArray = FrameArray(capacity: max(maximumDatagramCount, largestSentCount))
             for _ in 0..<maximumDatagramCount {
                 let frame = Frame(count: frameSize)
                 frameArray.add(frame: frame)
@@ -250,13 +296,11 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
             return frameArray
         }
 
-        public func sendDatagrams(_ datagrams: consuming FrameArray) throws(NetworkError) {
+        public func sendDatagrams(
+            _ datagrams: consuming FrameArray,
+            in eventContext: inout NetworkContext.EventContext
+        ) throws(NetworkError) {
             let remotePort = remoteEndpoint!.port
-            guard let remoteInstance = BridgeInstance.instances[remotePort] else {
-                log.error("Unable to find instance for port: \(remotePort)")
-                datagrams.finalizeAllFramesAsFailed()
-                return
-            }
             if datagramDrops != nil, !(datagramDrops?.blockPacketGeneration ?? false) {
                 var remainingDatagrams = FrameArray()
                 let datagramCount = datagrams.count
@@ -272,16 +316,40 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
                 datagrams = remainingDatagrams
             }
             log.datapath("forwarding \(datagrams.count) datagrams to port: \(remotePort)")
+            largestSentCount = max(largestSentCount, datagrams.count)
+            if let observeFirstByteHandler {
+                datagrams.iterateMutableFrames { frame in
+                    if let bytes = frame.bytes, bytes.byteCount > 0 {
+                        observeFirstByteHandler(bytes[0])
+                    }
+                    return true
+                }
+            }
+            if let observeFrameHandler {
+                datagrams.iterateMutableFrames { frame in
+                    if let bytes = frame.bytes, bytes.byteCount > 0 {
+                        observeFrameHandler(bytes[0], bytes.byteCount)
+                    }
+                    return true
+                }
+            }
+            // Observers see what was sent even when nothing is listening on the remote port.
+            guard let remoteInstance = BridgeInstance.instances[remotePort] else {
+                log.error("Unable to find instance for port: \(remotePort)")
+                datagrams.finalizeAllFramesAsFailed()
+                return
+            }
             remoteInstance.incomingFrames.add(frames: datagrams)
-            remoteInstance.deliverInboundDataAvailableEvent()
+            remoteInstance.deliverInboundDataAvailableEvent(in: &eventContext)
         }
 
         public static func injectDatagram(_ datagram: consuming Frame, to remotePort: UInt16) {
             guard let remoteInstance = BridgeInstance.instances[remotePort] else {
+                datagram.finalize(success: false)
                 return
             }
             remoteInstance.incomingFrames.add(frames: .init(frame: datagram))
-            remoteInstance.deliverInboundDataAvailableEvent()
+            remoteInstance.deliverInboundDataAvailableEventFromExternal()
         }
 
         #if !NETWORK_EMBEDDED
@@ -296,19 +364,12 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
         BridgeOptions(from: serializedBytes)
     }
     public func newPerProtocolMetadata() -> BridgeMetadata? { BridgeMetadata() }
-    public func newProtocolInstance(context: NetworkContext) -> ProtocolInstanceReference? {
-        BridgeInstance(context: context).reference
-    }
 
     static let identifier = ProtocolIdentifier(name: "bridge-datagram", level: .link, mapping: .oneToOne)
     static let definition = ProtocolDefinition<BridgeDatagramProtocol>(identifier: identifier)
 
     static public func options() -> ProtocolOptions<BridgeDatagramProtocol> {
         BridgeDatagramProtocol.definition.protocolOptions()
-    }
-
-    static public func instance(context: NetworkContext) -> ProtocolInstanceReference {
-        BridgeDatagramProtocol().newProtocolInstance(context: context)!
     }
 }
 
@@ -317,12 +378,22 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
 extension ProtocolOptions<BridgeDatagramProtocol> {
     public var linkDelay: NetworkDuration {
         get { perProtocolOptions!.linkDelay }
-        set { perProtocolOptions!.linkDelay = newValue }
+        set { modifyPerProtocolOptions { $0.linkDelay = newValue } }
+    }
+
+    public var observeFirstByteHandler: BridgeObserveFirstByteHandler {
+        get { perProtocolOptions!.observeFirstByteHandler }
+        set { modifyPerProtocolOptions { $0.observeFirstByteHandler = newValue } }
+    }
+
+    public var observeFrameHandler: BridgeObserveFrameHandler {
+        get { perProtocolOptions!.observeFrameHandler }
+        set { modifyPerProtocolOptions { $0.observeFrameHandler = newValue } }
     }
 
     public var datagramDrops: DatagramDrops? {
         get { perProtocolOptions!.datagramDrops }
-        set { perProtocolOptions!.datagramDrops = newValue }
+        set { modifyPerProtocolOptions { $0.datagramDrops = newValue } }
     }
 }
 
@@ -333,7 +404,7 @@ public struct BridgeStreamProtocol: NetworkProtocol {
     public typealias Metadata = BridgeMetadata
     public typealias Instance = BridgeInstance
 
-    public struct BridgeOptions: PerProtocolOptions {
+    public struct BridgeOptions: PerProtocolOptions, Sendable {
         init() {}
 
         init?(from serializedBytes: [UInt8]) {
@@ -367,14 +438,19 @@ public struct BridgeStreamProtocol: NetworkProtocol {
         }
     }
 
-    public final class BridgeInstance: BottomStreamProtocol, ProtocolInstanceContainer {
+    public final class BridgeInstance: BottomStreamProtocol {
+        public typealias LinkageType = BaseOutboundStreamLinkage
+        public typealias UpperProtocol = BaseInboundStreamLinkage
+
         var maximumOutputSize = 1500
-        public var upper = InboundStreamLinkage()
-        var lower = OutboundStreamLinkage()
+        public var upper = UpperProtocol()
 
         public private(set) var context: NetworkContext
-        init(context: NetworkContext) { self.context = context }
-        public var reference: ProtocolInstanceReference { ProtocolInstanceReference(custom: self) }
+        init(context: NetworkContext) {
+            self.context = context
+            self.identifier = InstanceIdentifier(context: context, eventManager: &self.eventManager)
+        }
+        public var identifier: InstanceIdentifier
         var log = NetworkLoggerState()
         public var eventManager = ProtocolEventManager()
         var localEndpoint: Endpoint?
@@ -413,21 +489,28 @@ public struct BridgeStreamProtocol: NetworkProtocol {
             incomingFrames.finalizeAllFramesAsFailed()
         }
 
-        public func connect(_ from: ProtocolInstanceReference) {
-            fromExternal {
-                upper.deliverConnectedEvent(reference)
-            }
+        public func connect(for instance: InstanceIdentifier, in eventContext: inout NetworkContext.EventContext) {
+            upper.deliverConnectedEvent(from: identifier, in: &eventContext)
         }
 
-        public func receiveStreamData(minimumBytes: Int, maximumBytes: Int) throws(NetworkError) -> FrameArray? {
+        public func receiveStreamData(
+            minimumBytes: Int,
+            maximumBytes: Int,
+            in eventContext: inout NetworkContext.EventContext
+        ) throws(NetworkError) -> FrameArray? {
             incomingFrames.drainArray(maximumByteCount: maximumBytes)
         }
 
-        public func getOutboundStreamDataRoomAvailable() throws(NetworkError) -> Int {
+        public func getOutboundStreamDataRoomAvailable(
+            in eventContext: inout NetworkContext.EventContext
+        ) throws(NetworkError) -> Int {
             Int.max
         }
 
-        public func sendStreamData(_ streamData: consuming FrameArray) throws(NetworkError) {
+        public func sendStreamData(
+            _ streamData: consuming FrameArray,
+            in eventContext: inout NetworkContext.EventContext
+        ) throws(NetworkError) {
             let remotePort = remoteEndpoint!.port
             guard let remoteInstance = BridgeInstance.instances[remotePort] else {
                 log.error("Unable to find instance for port: \(remotePort)")
@@ -435,8 +518,11 @@ public struct BridgeStreamProtocol: NetworkProtocol {
                 return
             }
             remoteInstance.incomingFrames.add(frames: streamData)
-            remoteInstance.async {
-                remoteInstance.upper.deliverInboundDataAvailableEvent(remoteInstance.reference)
+            remoteInstance.async(in: &eventContext) { eventContext in
+                remoteInstance.upper.deliverInboundDataAvailableEvent(
+                    from: remoteInstance.identifier,
+                    in: &eventContext
+                )
             }
         }
 
@@ -452,18 +538,11 @@ public struct BridgeStreamProtocol: NetworkProtocol {
         BridgeOptions(from: serializedBytes)
     }
     public func newPerProtocolMetadata() -> BridgeMetadata? { BridgeMetadata() }
-    public func newProtocolInstance(context: NetworkContext) -> ProtocolInstanceReference? {
-        BridgeInstance(context: context).reference
-    }
 
     static let identifier = ProtocolIdentifier(name: "bridge-stream", level: .link, mapping: .oneToOne)
     static let definition = ProtocolDefinition<BridgeStreamProtocol>(identifier: identifier)
 
     static public func options() -> ProtocolOptions<BridgeStreamProtocol> {
         BridgeStreamProtocol.definition.protocolOptions()
-    }
-
-    static public func instance(context: NetworkContext) -> ProtocolInstanceReference {
-        BridgeStreamProtocol().newProtocolInstance(context: context)!
     }
 }

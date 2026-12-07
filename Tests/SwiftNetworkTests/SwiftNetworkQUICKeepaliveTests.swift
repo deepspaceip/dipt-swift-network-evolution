@@ -14,12 +14,16 @@
 
 import XCTest
 
-#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux))
+#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux) || os(Android))
 
 #if canImport(SwiftNetwork)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import SwiftNetwork
 #elseif canImport(Network)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
+#endif
+
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
 #endif
 
 #if IMPORT_SWIFTTLS
@@ -39,6 +43,12 @@ import Crypto
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -48,15 +58,14 @@ internal import os
 @available(Network 0.1.0, *)
 final class SwiftNetworkQUICKeepaliveTests: NetTestCase {
     func testQUICClientKeepAliveWithLowTimeoutAndPMTUDInterval() throws {
-        // This test is expected to timeout because the idleTimeout is set to 2 seconds.
-        // The handshake starts up and no data is transferred, so the connection should timeout after 2 seconds.
-        // Note that the keep-alive interval does not actually keep the connection alive,
-        // the PMTUD probe actually is the part that keeps the connection alive.
+        // No data is transferred, so only the 1 second keep-alive can keep the connection alive past
+        // its 2 second idle timeout. PMTUD sends no probes on an idle connection, but its 1 second
+        // timer fires alongside the keep-alive timer.
         let clientOptions = QUICProtocol.options()
-        clientOptions.connectionOptions.idleTimeout = .seconds(2)
-        clientOptions.connectionOptions.pmtudUpdateInterval = .seconds(1)
+        clientOptions.modifyConnectionOptions { $0.idleTimeout = .seconds(2) }
+        clientOptions.modifyConnectionOptions { $0.pmtudUpdateInterval = .seconds(1) }
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.pmtudUpdateInterval = .seconds(1)
+        serverOptions.modifyConnectionOptions { $0.pmtudUpdateInterval = .seconds(1) }
 
         var networkError: NetworkError? = nil
 
@@ -64,11 +73,9 @@ final class SwiftNetworkQUICKeepaliveTests: NetTestCase {
             clientOptions: clientOptions,
             serverOptions: serverOptions,
             afterHandshake: { harness in
-                let expectation = XCTestExpectation(description: "Wait for timeout error")
-                harness.context.async {
+                harness.onContext {
                     harness.state?.clientHarness.waitForError { error in
                         networkError = error
-                        expectation.fulfill()
                     }
 
                     if let metadata: ProtocolMetadata<QUICProtocol> = harness.state?.clientHarness.getMetadata() {
@@ -77,24 +84,23 @@ final class SwiftNetworkQUICKeepaliveTests: NetTestCase {
                     }
                 }
 
-                // Expect to hit the timer without having hit an error yet
-                let waitResult = XCTWaiter.wait(for: [expectation], timeout: 3.0)
-                XCTAssertEqual(waitResult, XCTWaiter.Result.timedOut, "Waiter should be able to wait without error")
-                XCTAssertEqual(networkError, nil)
+                // Negative assertion: no error may arrive across several idle timeouts. The peer's
+                // delayed ACK of a PING moves the next keep-alive later, and a keep-alive that stops
+                // re-arming then lets the connection time out about three seconds in.
+                harness.allow(.seconds(6))
+                XCTAssertNil(networkError, "Connection did not stay alive across the idle timeout")
             }
         )
     }
 
     func testQUICClientKeepAliveWithLowTimeoutAndPMTUDDisabled() throws {
-        // This test is expected to timeout because the idleTimeout is set to 2 seconds.
-        // The handshake starts up and no data is transferred, so the connection should timeout after 2 seconds.
-        // Note that the keep-alive interval does keep the connection alive,
-        // since the PMTUD probe is disabled.
+        // No data is transferred, so only the 1 second keep-alive can keep the connection alive past
+        // its 2 second idle timeout.
         let clientOptions = QUICProtocol.options()
-        clientOptions.connectionOptions.idleTimeout = .seconds(2)
-        clientOptions.connectionOptions.pmtud = false
+        clientOptions.modifyConnectionOptions { $0.idleTimeout = .seconds(2) }
+        clientOptions.modifyConnectionOptions { $0.pmtud = false }
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.pmtud = false
+        serverOptions.modifyConnectionOptions { $0.pmtud = false }
 
         var networkError: NetworkError? = nil
 
@@ -102,11 +108,9 @@ final class SwiftNetworkQUICKeepaliveTests: NetTestCase {
             clientOptions: clientOptions,
             serverOptions: serverOptions,
             afterHandshake: { harness in
-                let expectation = XCTestExpectation(description: "Wait for timeout error")
-                harness.context.async {
+                harness.onContext {
                     harness.state?.clientHarness.waitForError { error in
                         networkError = error
-                        expectation.fulfill()
                     }
 
                     if let metadata: ProtocolMetadata<QUICProtocol> = harness.state?.clientHarness.getMetadata() {
@@ -115,10 +119,11 @@ final class SwiftNetworkQUICKeepaliveTests: NetTestCase {
                     }
                 }
 
-                // Expect to hit the timer without having hit an error yet
-                let waitResult = XCTWaiter.wait(for: [expectation], timeout: 3.0)
-                XCTAssertEqual(waitResult, XCTWaiter.Result.timedOut, "Waiter should be able to wait without error")
-                XCTAssertEqual(networkError, nil)
+                // Negative assertion: no error may arrive across several idle timeouts. The peer's
+                // delayed ACK of a PING moves the next keep-alive later, and a keep-alive that stops
+                // re-arming then lets the connection time out about three seconds in.
+                harness.allow(.seconds(6))
+                XCTAssertNil(networkError, "Connection did not stay alive across the idle timeout")
             }
         )
     }

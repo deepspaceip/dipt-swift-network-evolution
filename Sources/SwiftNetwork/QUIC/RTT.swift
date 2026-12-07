@@ -17,6 +17,12 @@
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -38,8 +44,9 @@ struct RTT: ~Copyable, PrefixedLoggable {
     // Base RTT history samples
     private var baseRTTs = [NetworkDuration](repeatElement(RTT.invalidRTT, count: RTT.nbaseHistory))
 
-    // Last time when a new minute interval began
-    private var lastRollover: NetworkClock.Instant? = nil
+    // Start of the current history interval. Always a whole number of
+    // `historyInterval`s after the first sample.
+    private var lastRolloverTimestamp: NetworkClock.Instant? = nil
 
     // Smallest measured base rtt for specified history
     var baseRTT = RTT.invalidRTT
@@ -94,24 +101,34 @@ struct RTT: ~Copyable, PrefixedLoggable {
             baseRTTIndex = 0
             baseRTTs[baseRTTIndex] = currentRTT
             baseRTT = currentRTT
-            lastRollover = now
+            lastRolloverTimestamp = now
             return
         }
-        guard var lastRollover = lastRollover else {
+        guard let lastRollover = lastRolloverTimestamp else {
             return
         }
         if now > lastRollover && lastRollover.duration(to: now) > RTT.historyInterval {
             let timeSinceLastRollover = lastRollover.duration(to: now)
-            let rolloverIndex = timeSinceLastRollover / RTT.historyInterval
-            let times = Int(baseRTTIndex) + Int(rolloverIndex)
+            // Number of whole history intervals elapsed since the start of the
+            // current interval.
+            let rolloverIndex = Int(timeSinceLastRollover / RTT.historyInterval)
+            let times = baseRTTIndex + rolloverIndex
 
-            // Set the base rtt to invalid for idle periods
-            for i in stride(from: Int(baseRTTIndex + 1), to: Int(times), by: 1) {
+            // Set the base rtt to invalid for idle periods. The slots strictly
+            // between the old and new index had no samples. Once the gap
+            // reaches nbaseHistory every slot (including the old index) is
+            // stale, so cap the work instead of wrapping over the ring again
+            // for each idle minute.
+            let slotsToClear = min(rolloverIndex - 1, RTT.nbaseHistory)
+            for i in stride(from: baseRTTIndex + 1, through: baseRTTIndex + slotsToClear, by: 1) {
                 baseRTTs[i % RTT.nbaseHistory] = RTT.invalidRTT
             }
             baseRTTIndex = times % RTT.nbaseHistory
             baseRTTs[baseRTTIndex] = currentRTT
-            lastRollover = now
+            // Advance by whole intervals so boundaries stay aligned to fixed
+            // steps from the first sample, rather than drifting to whenever a
+            // sample happens to arrive.
+            lastRolloverTimestamp = lastRollover.advanced(by: RTT.historyInterval * rolloverIndex)
 
             baseRTT = baseRTTs[0]
             for i in 0..<RTT.nbaseHistory {
@@ -142,13 +159,13 @@ struct RTT: ~Copyable, PrefixedLoggable {
             adjustedRTT = latestRTT
             hasInitialMeasurement = true
             log.datapath(
-                "initial RTT measurement: smoothed RTT \(smoothedRTT), variance \(RTTVariance)"
+                "Initial RTT measurement: smoothed RTT \(smoothedRTT), variance \(RTTVariance)"
             )
             return
         }
         if latestRTT < minRTT {
             log.datapath(
-                "new min RTT: \(latestRTT) (replacing previous value \(minRTT))"
+                "New min RTT: \(latestRTT) (replacing previous value \(minRTT))"
             )
             minRTT = latestRTT
         }
@@ -156,7 +173,7 @@ struct RTT: ~Copyable, PrefixedLoggable {
         if _slowPath(ackDelay > remoteMaxAckDelay) {
             validAckDelay = remoteMaxAckDelay
             log.datapath(
-                "limiting ackDelay to max from peer: \(remoteMaxAckDelay) (raw ack delay \(ackDelay))"
+                "Limiting ackDelay to max from peer: \(remoteMaxAckDelay) (raw ack delay \(ackDelay))"
             )
         }
         var includeAckDelay = false
@@ -171,7 +188,7 @@ struct RTT: ~Copyable, PrefixedLoggable {
 
         let includingAckDelay = includeAckDelay ? "including" : "not including"
         log.datapath(
-            "new RTT sample (\(includingAckDelay) ACK delay \(ackDelay)): \(latestRTT)"
+            "New RTT sample (\(includingAckDelay) ACK delay \(ackDelay)): \(latestRTT)"
         )
 
         smoothedRTT = (smoothedRTT * 7 / 8) + adjustedRTT / 8
@@ -181,7 +198,7 @@ struct RTT: ~Copyable, PrefixedLoggable {
         RTTVariance = RTTVariance * 3 / 4 + difference / 4
         RTTVariance = RTTVariance.roundedMicroseconds
         log.datapath(
-            "calculated new smoothed RTT: \(smoothedRTT), variance: \(RTTVariance)"
+            "Calculated new smoothed RTT: \(smoothedRTT), variance: \(RTTVariance)"
         )
     }
 
@@ -195,10 +212,10 @@ struct RTT: ~Copyable, PrefixedLoggable {
 
         if validCachedRTT {
             rttInitial = min(RTT.initialRTT, cachedAvgRTT)
-            log.datapath("initial RTT: \(rttInitial)")
+            log.datapath("Initial RTT: \(rttInitial)")
             if cachedRTTVariance != RTT.invalidRTT && rttInitial < RTT.initialRTT {
                 rttVariance = cachedRTTVariance
-                log.datapath("initial RTT variance: \(rttVariance)")
+                log.datapath("Initial RTT variance: \(rttVariance)")
             }
         }
 

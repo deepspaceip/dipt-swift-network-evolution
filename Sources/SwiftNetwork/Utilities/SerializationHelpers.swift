@@ -25,29 +25,33 @@ public protocol DeserializerSpanFactory: ~Copyable, ~Escapable {
     var availableByteCount: Int { get }
 }
 
-/// A factory that stores a single span.
+/// A factory that stores no spans.
 ///
 /// Use this factory when initializing a `Deserializer` directly from a `RawSpan`.
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
-public struct SingleSpanFactory: ~Escapable, DeserializerSpanFactory {
-    private var span: RawSpan
-    private var consumed: Bool = false
-
-    @_lifetime(copy span)
-    init(_ span: RawSpan) {
-        self.span = span
-    }
+public struct EmptySpanFactory: ~Escapable, DeserializerSpanFactory {
+    @_lifetime(immortal)
+    init() {}
 
     @_lifetime(&self)
     public mutating func nextSpan() -> RawSpan? {
-        guard !consumed else { return nil }
-        consumed = true
-        return span
+        nil
     }
 
     public var availableByteCount: Int {
-        span.byteCount
+        0
+    }
+}
+
+// `EmptySpanFactory` also serves as the placeholder factory for `InPlaceSerializer`
+// when it is constructed directly from a single span, bypassing Span factories for the fast path.
+@_spi(ProtocolProvider)
+@available(Network 0.1.0, *)
+extension EmptySpanFactory: SerializerSpanFactory {
+    @_lifetime(&self)
+    public mutating func nextMutableSpan() -> MutableRawSpan? {
+        nil
     }
 }
 
@@ -70,9 +74,12 @@ public protocol SerializerSpanFactory: ~Copyable, ~Escapable {
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
 public struct SingleMutableSpanFactory: ~Copyable, ~Escapable, SerializerSpanFactory {
-    private var span: MutableSpan<UInt8>
+    @usableFromInline
+    var span: MutableSpan<UInt8>
     private var consumed: Bool = false
 
+    @inline(always)
+    @inlinable
     @_lifetime(copy span)
     init(_ span: consuming MutableSpan<UInt8>) {
         self.span = span
@@ -107,6 +114,7 @@ public struct FrameArraySpanFactory: ~Copyable, ~Escapable, DeserializerSpanFact
     public private(set) var availableByteCount: Int
 
     /// Extracts the frame array from the factory, consuming the factory in the process.
+    @usableFromInline
     consuming func takeFrameArray() -> FrameArray {
         frameArray
     }
@@ -126,6 +134,7 @@ public struct FrameArraySpanFactory: ~Copyable, ~Escapable, DeserializerSpanFact
     // lifetime dependency. @_lifetime(immortal) is correct for a self-contained
     // ~Escapable type whose data is fully owned.
     @_lifetime(immortal)
+    @usableFromInline
     init(_ frameArray: consuming FrameArray) {
         self.spanCount = frameArray.count
         self.availableByteCount = frameArray.unclaimedLength
@@ -134,18 +143,95 @@ public struct FrameArraySpanFactory: ~Copyable, ~Escapable, DeserializerSpanFact
 
     @_lifetime(&self)
     public mutating func nextSpan() -> RawSpan? {
-        // Check if we're out of spans
-        guard spanIndex < spanCount else {
-            return nil
+        // Frames without bytes are skipped, rather than ending the walk early
+        while spanIndex < spanCount {
+            let currentIndex = spanIndex
+            spanIndex += 1
+            if let span = frameArray.bytes(at: currentIndex) {
+                return _overrideLifetime(span, borrowing: self)
+            }
         }
-
-        let currentIndex = spanIndex
-
-        // Advance to the next span
-        spanIndex += 1
-
-        return _overrideLifetime(frameArray.bytes(at: currentIndex), borrowing: self)
+        return nil
     }
 }
 
 #endif
+
+// MARK: - Small fixed-size copies
+
+extension MutableRawSpan {
+    /// Copies `count` bytes from `source` into this span using unaligned loads and stores of 8, 4, 2 and 1 bytes,
+    /// avoiding a variable-length memmove for small copies such as connection IDs.
+    ///
+    /// Only reachable through `copyIfInBounds`, which has already validated that `count` bytes are available at
+    /// both offsets.
+    @inline(always)
+    private mutating func copyUnchecked(
+        from source: RawSpan,
+        sourceOffset: Int = 0,
+        toByteOffset destinationOffset: Int = 0,
+        count: Int
+    ) {
+        assert(
+            count >= 0 && sourceOffset >= 0 && destinationOffset >= 0
+                && sourceOffset &+ count <= source.byteCount
+                && destinationOffset &+ count <= byteCount,
+            "copyUnchecked requires `count` bytes to be available at both offsets"
+        )
+        var offset = 0
+        while count &- offset >= 8 {
+            storeBytes(
+                of: source.unsafeLoadUnaligned(fromUncheckedByteOffset: sourceOffset &+ offset, as: UInt64.self),
+                toUncheckedByteOffset: destinationOffset &+ offset,
+                as: UInt64.self
+            )
+            offset &+= 8
+        }
+        if count & 4 != 0 {
+            storeBytes(
+                of: source.unsafeLoadUnaligned(fromUncheckedByteOffset: sourceOffset &+ offset, as: UInt32.self),
+                toUncheckedByteOffset: destinationOffset &+ offset,
+                as: UInt32.self
+            )
+            offset &+= 4
+        }
+        if count & 2 != 0 {
+            storeBytes(
+                of: source.unsafeLoadUnaligned(fromUncheckedByteOffset: sourceOffset &+ offset, as: UInt16.self),
+                toUncheckedByteOffset: destinationOffset &+ offset,
+                as: UInt16.self
+            )
+            offset &+= 2
+        }
+        if count & 1 != 0 {
+            storeBytes(
+                of: source.unsafeLoadUnaligned(fromUncheckedByteOffset: sourceOffset &+ offset, as: UInt8.self),
+                toUncheckedByteOffset: destinationOffset &+ offset,
+                as: UInt8.self
+            )
+        }
+    }
+
+    /// Takes the fast `copyUnchecked` path only when `count` bytes are available at both offsets.
+    /// Returns `false` without copying anything otherwise, so the caller can fall back to its general path.
+    @inline(always)
+    @discardableResult
+    mutating func copyIfInBounds(
+        from source: RawSpan,
+        sourceOffset: Int = 0,
+        toByteOffset destinationOffset: Int = 0,
+        count: Int
+    ) -> Bool {
+        // Offsets are checked as non-negative first, so the subtractions below cannot overflow.
+        guard count >= 0, sourceOffset >= 0, destinationOffset >= 0,
+            sourceOffset <= source.byteCount, destinationOffset <= byteCount,
+            count <= source.byteCount &- sourceOffset,
+            count <= byteCount &- destinationOffset
+        else {
+            assert(false, "mutable span failed to fit within bounds")
+            return false
+        }
+        copyUnchecked(from: source, sourceOffset: sourceOffset, toByteOffset: destinationOffset, count: count)
+        return true
+    }
+}

@@ -18,7 +18,7 @@ import Foundation
 
 @_spi(Essentials)
 @available(Network 0.1.0, *)
-public struct URLEndpoint: EndpointProtocol, EndpointCommonProtocol {
+public struct URLEndpoint: EndpointProtocol, EndpointCommonProtocol, Sendable {
     public var common: EndpointCommon
     public let url: URL
     public let schemeIsSecure: Bool
@@ -185,7 +185,7 @@ public struct URLEndpoint: EndpointProtocol, EndpointCommonProtocol {
         #if !NETWORK_EMBEDDED
         let scheme = scheme.lowercased()
         #endif
-        return scheme == "https" || scheme == "https+unix" || scheme == "wss" || scheme == "wss+unix"
+        return scheme == "https" || scheme == "wss" || scheme.hasSuffix("+unix")
     }
 
     // MARK: -- Internal --

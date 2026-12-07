@@ -22,6 +22,12 @@ internal import DequeModule
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -85,8 +91,10 @@ public struct QUICConnectionID: Sendable, Equatable, CustomStringConvertible {
     // Creates a QUICConnectionID from an array.
     public init?(_ connectionID: [UInt8]) {
         guard connectionID.count <= QUICConnectionID.maximumSize else {
+            #if !DisableErrorLogging
             let connectionIDCount = connectionID.count
-            Logger.proto.fault("Invalid QUICConnectionID length \(connectionIDCount)")
+            Logger.proto.error("Invalid QUICConnectionID length \(connectionIDCount)")
+            #endif
             return nil
         }
         actualLength = connectionID.count
@@ -98,15 +106,19 @@ public struct QUICConnectionID: Sendable, Equatable, CustomStringConvertible {
         if size <= QUICConnectionID.maximumSize {
             actualLength = size
         } else {
-            Logger.proto.fault("Invalid QUICConnectionID length \(size)")
+            #if !DisableErrorLogging
+            Logger.proto.error("Invalid QUICConnectionID length \(size)")
+            #endif
             actualLength = QUICConnectionID.maximumSize
         }
     }
 
     public init?(_ connectionID: Span<UInt8>) {
         guard connectionID.count <= QUICConnectionID.maximumSize else {
+            #if !DisableErrorLogging
             let connectionIDCount = connectionID.count
-            Logger.proto.fault("Invalid QUICConnectionID length \(connectionIDCount)")
+            Logger.proto.error("Invalid QUICConnectionID length \(connectionIDCount)")
+            #endif
             return nil
         }
         actualLength = connectionID.count
@@ -117,7 +129,9 @@ public struct QUICConnectionID: Sendable, Equatable, CustomStringConvertible {
     public init(_ size: Int) {
         var size = size
         if size > QUICConnectionID.maximumSize {
-            Logger.proto.fault("Invalid QUICConnectionID length \(size)")
+            #if !DisableErrorLogging
+            Logger.proto.error("Invalid QUICConnectionID length \(size)")
+            #endif
             size = QUICConnectionID.maximumSize
         }
         if size != 0 && size < 4 {
@@ -130,7 +144,9 @@ public struct QUICConnectionID: Sendable, Equatable, CustomStringConvertible {
     // Creates a QUICConnectionID from a buffer with a specific size.
     init?(_ buffer: [UInt8], size: Int) {
         guard size <= QUICConnectionID.maximumSize, buffer.count >= size else {
-            Logger.proto.fault("Invalid QUICConnectionID length \(size)")
+            #if !DisableErrorLogging
+            Logger.proto.error("Invalid QUICConnectionID length \(size)")
+            #endif
             return nil
         }
         let cidBytes = Array(buffer[0..<min(size, QUICConnectionID.maximumSize)])
@@ -165,6 +181,14 @@ public struct QUICConnectionID: Sendable, Equatable, CustomStringConvertible {
         guard lhs.actualLength == rhs.actualLength else {
             return false
         }
+        #if !NETWORK_EMBEDDED
+        return lhs.connectionIDStorage.span.withUnsafeBytes { left in
+            rhs.connectionIDStorage.span.withUnsafeBytes { right in
+                memcmp(left.baseAddress!, right.baseAddress!, 20)
+            }
+        } == 0
+        #else
+        // Fall back to comparing by index
         let lhsSpan = lhs._connectionID.span
         let rhsSpan = rhs._connectionID.span
         for i in 0..<lhs.actualLength {
@@ -173,6 +197,7 @@ public struct QUICConnectionID: Sendable, Equatable, CustomStringConvertible {
             }
         }
         return true
+        #endif
     }
 }
 
@@ -298,24 +323,23 @@ struct QUICConnectionIDList: Sequence, IteratorProtocol {
     }
 
     @discardableResult
-    mutating func retire(connectionID: QUICConnectionID) -> UInt64? {
-        var sequenceNumber: UInt64?
+    mutating func retire(connectionID: QUICConnectionID) -> ManagedConnectionID? {
+        var cid: ManagedConnectionID?
         managedConnectionIDs.removeAll {
             if $0.connectionID == connectionID {
-                sequenceNumber = $0.sequenceNumber
+                cid = $0
                 return true
             }
             return false
         }
-        return sequenceNumber
+        return cid
     }
 
-    mutating func retire(priorTo: UInt64) -> [(UInt64, QUICConnectionID)] {
-        var retiredSequenceNumbers = [(UInt64, QUICConnectionID)]()
+    mutating func retire(priorTo: UInt64) -> [ManagedConnectionID] {
+        var retiredSequenceNumbers = [ManagedConnectionID]()
         managedConnectionIDs.removeAll {
-            let sequenceNumber = $0.sequenceNumber
-            if sequenceNumber < priorTo {
-                retiredSequenceNumbers.append((sequenceNumber, $0.connectionID))
+            if $0.sequenceNumber < priorTo {
+                retiredSequenceNumbers.append($0)
                 return true
             }
             return false

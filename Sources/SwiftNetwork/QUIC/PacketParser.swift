@@ -22,16 +22,74 @@ internal import DequeModule
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
 
 @available(Network 0.1.0, *)
 struct PacketParser: ~Copyable, PrefixedLoggable {
+    enum LongPacketTypes: UInt8 {
+        case initial = 0x0
+        case zeroRTT = 0x1
+        case handshake = 0x2
+        case retry = 0x3
+
+        init?(value: UInt8) {
+            switch value {
+            case 0x0:
+                self = .initial
+            case 0x1:
+                self = .zeroRTT
+            case 0x2:
+                self = .handshake
+            case 0x3:
+                self = .retry
+            default:
+                return nil
+            }
+        }
+    }
     var log: LogPrefixer
+
+    // Temporary storage for the frames parsed out of the packet currently being
+    // processed.
+    var framesReceived = NetworkUniqueDeque<QUICFrame>()
+
+    // Initial capacity for `framesReceived`.
+    private static var framesReceivedCapacity: Int { 4 }
 
     init(logPrefixer: LogPrefixer) {
         self.log = logPrefixer
+        self.framesReceived.reserveCapacity(Self.framesReceivedCapacity)
+    }
+
+    // Drain any frames which haven't been processed, finalizing the ones holding
+    // borrowed buffers so that they aren't leaked.
+    mutating func cleanupReceivedFrames() {
+        while !self.framesReceived.isEmpty {
+            let receivedFrame = self.framesReceived.removeFirst()
+            switch receivedFrame {
+            case .crypto(var frame):
+                frame.frame.finalize(success: false)
+            case .stream(var frame):
+                frame.frame.finalize(success: false)
+            case .datagram(var frame):
+                frame.frame.finalize(success: false)
+            default: continue
+            }
+        }
+
+        // A packet stuffed with single byte frames can grow the deque a long way; a peer
+        // shouldn't be able to pin that storage for the lifetime of the connection.
+        if self.framesReceived.capacity > QUICPreferences.shared.maxReceivedFramesCapacity {
+            self.framesReceived.setCapacity(Self.framesReceivedCapacity)
+        }
     }
 
     private func parsePacketNumber(
@@ -52,11 +110,13 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
     }
 
     @inline(never)
-    private func parseFrames(
+    private mutating func parseFrames(
         frame: inout Frame,
         packet: inout Packet,
         connection: QUICConnection,
-        isLastPacketInFrame: Bool
+        stats: inout Statistics,
+        isLastPacketInFrame: Bool,
+        in eventContext: inout NetworkContext.EventContext
     ) throws(QUICError) {
         if QUICShorthandFrame.shouldGenerateShorthandFrames(hasQLog: (connection.qLog != nil)) {
             packet.shorthandFrames = .init()
@@ -79,7 +139,7 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
             // encoding."
 
             if _slowPath(type.isOneByte && typeLength != 1) {
-                connection.close(with: .protocolViolation, "Invalid frame type encoding")
+                connection.close(with: .protocolViolation, "Invalid frame type encoding", in: &eventContext)
                 throw QUICError.frameParse(
                     FrameParseError.invalidValue("Invalid frame type encoding")
                 )
@@ -89,9 +149,11 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
                 frame: &frame,
                 packet: &packet,
                 connection: connection,
-                isLastPacketInFrame: isLastPacketInFrame
+                stats: &stats,
+                isLastPacketInFrame: isLastPacketInFrame,
+                in: &eventContext
             )
-            packet.framesReceived.append(quicFrame)
+            self.framesReceived.append(quicFrame)
         }
     }
 
@@ -151,196 +213,275 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
         {
             packet.number = packet.number - Int64(packetNumberLength)
         }
-        connection.log.datapath("received pn \(packet.number.value)")
+        connection.log.datapath("Received \(packet.number)")
         return reservedBits
     }
 
-    func parse(
-        frame: inout Frame,
-        connection: QUICConnection,
-        path: QUICPath,
-        ecn: IPProtocol.ECN
-    ) -> Packet? {
+    enum ParsedPacket: ~Copyable {
+        case versionNegotiation(QUICVersionNegotiationPacket)
+        case retry(QUICRetryPacket)
+        // The last 16 bytes of the datagram, in case this is a Stateless Reset.
+        case failedDecryption(statelessResetToken: QUICStatelessResetToken?)
+        case protected(Packet)
+    }
 
-        if _slowPath(frame.unclaimedLength < Constants.minimumPacketSize) {
-            connection.log.error("Dropping short packet, len=\(frame.unclaimedLength)")
-            return nil
+    // The result of parsing only the header of a packet. Unlike ParsedPacket,
+    // no decryption has been attempted yet, so it can't have failed.
+    enum ParsedHeader: ~Copyable {
+        case versionNegotiation(QUICVersionNegotiationPacket)
+        case retry(QUICRetryPacket)
+        // The header of a protected packet, whose payload is still encrypted.
+        case protected(Packet)
+    }
+
+    // What parseProtected() did with the packet. The packet itself stays with
+    // the caller, so that it isn't copied in and out of an enum.
+    private enum ProtectedParseResult {
+        case parsed
+        case failedDecryption(statelessResetToken: QUICStatelessResetToken?)
+        case dropped
+    }
+
+    private mutating func parseProtected(
+        frame: inout Frame,
+        packet: inout Packet,
+        connection: QUICConnection,
+        ack: inout Ack,
+        protector: inout Protector,
+        stats: inout Statistics,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> ProtectedParseResult {
+        // The header was already claimed by parse(), so what is left
+        // is the (protected) packet number, the payload and the tag.
+        let payloadAndTagSize = frame.unclaimedLength
+        let receivedLargestPacketNumber = ack.withAckSpace(for: packet.numberSpace) { ackSpace in
+            ackSpace.largestPNReceived
+        }
+        // unclaim deserialized header for protector decryption
+        guard frame.unclaim(fromStart: Int(packet.headerLength), fromEnd: 0) else {
+            return .dropped
+        }
+        let tagSize = protector.getTagSize(for: packet.keyState)
+        guard payloadAndTagSize >= Int(tagSize) else {
+            return .dropped
+        }
+        // Header protection removal reads/writes up to 4 bytes (the
+        // maximum possible packet number length) starting at the packet
+        // number offset, plus a header-protection sample of `tagLength`
+        // bytes immediately after those 4 bytes. The true (possibly
+        // shorter) packet number length isn't known until *after*
+        // protection is removed, so this bound must be checked
+        // conservatively using the maximum length here, before any of
+        // that indexing happens, rather than relying on `Constants
+        // .minimumPacketSize`, which doesn't scale with the connection's
+        // configured local CID length.
+        guard payloadAndTagSize >= 4 + Int(tagSize) else {
+            connection.log.error(
+                "Dropping packet: not enough bytes for packet number + sample (have \(payloadAndTagSize), need \(4 + Int(tagSize)))"
+            )
+            return .dropped
+        }
+        packet.tagLength = tagSize
+        guard openHeader(connection: connection, packet: &packet, frame: &frame, protector: &protector) else {
+            return .dropped
         }
 
-        let localCIDLength = connection.localCIDLength
+        let reservedBits: Int
         do throws(QUICError) {
-            var packet = try parseHeader(frame: &frame, dcidLength: localCIDLength)
-            if packet.versionNegotiation {
-                if frame.unclaimedLength != 0 {
-                    connection.log.error("Extra data after VERSION_NEGOTIATION")
-                    return nil
-                }
-                return packet
-            }
-            if packet.retry {
-                if frame.unclaimedLength != 0 {
-                    connection.log.error("Extra data after RETRY integrity tag")
-                    return nil
-                }
-                return packet
-            }
-
-            var receivedLargestPacketNumber = PacketNumber.none
-            _ = connection.ack.withAckSpace(
-                packetNumberSpace: packet.numberSpace
-            ) { ackSpace in
-                receivedLargestPacketNumber = ackSpace.largestPNReceived
-                return true
-            }
-
-            // unclaim deserialized header for protector decryption
-            guard frame.unclaim(fromStart: Int(packet.headerLength), fromEnd: 0) else {
-                return nil
-            }
-
-            packet.tagLength = connection.protector.getTagSize(for: packet.keyState)
-            guard openHeader(connection: connection, packet: &packet, frame: &frame) else {
-                return nil
-            }
-
-            let reservedBits = try decodePacketNumber(
+            reservedBits = try decodePacketNumber(
                 frame: &frame,
                 packet: &packet,
                 receivedLargestPacketNumber: receivedLargestPacketNumber,
                 connection: connection
             )
+        } catch {
+            return .dropped
+        }
 
-            let extraLength: Int
-            if packet.longHeader {
-                // At this point, the packet number is already claimed, so subtract it from the remaining payload length
-                let remainingPayloadLength = Int(packet.payloadLength) - Int(packet.packetNumberLength)
-                guard frame.unclaimedLength >= remainingPayloadLength else {
-                    connection.log.error(
-                        "Short LH packet: \(frame.unclaimedLength) < \(remainingPayloadLength)"
-                    )
-                    return nil
-                }
-
-                extraLength = frame.unclaimedLength - remainingPayloadLength
-            } else {
-                // Short header packets don't parse out any payload length from the header,
-                // and always extend to the end of the outer datagram
-                extraLength = 0
-
-                // Payload length includes the packet number length
-                packet.payloadLength = UInt16(frame.unclaimedLength + Int(packet.packetNumberLength))
-            }
-
-            // unclaim deserialized header for protector decryption
-            guard frame.unclaim(fromStart: Int(packet.headerLength) + Int(packet.packetNumberLength))
-            else {
-                return nil
-            }
-            do {
-                try openPacket(packet: &packet, frame: &frame, connection: connection)
-            } catch {
-                // Only parse the tag if we have failed decryption, for performance reasons
-                // The tag should contain the stateless reset token and we don't want to parse it unnecessarily
-                packet.tag = parseTag(frame: &frame)
-                packet.failedDecryption = true
-                return packet
-            }
-
-            // Claim off any extra length from the end to ignore it
-            let tagLength = Int(packet.tagLength)
-            guard
-                frame.claim(
-                    fromStart: Int(packet.headerLength) + Int(packet.packetNumberLength),
-                    fromEnd: tagLength + extraLength
+        let extraLength: Int
+        if packet.longHeader {
+            // At this point, the packet number is already claimed, so subtract it from the remaining payload length
+            let remainingPayloadLength = Int(packet.payloadLength) - Int(packet.packetNumberLength)
+            guard frame.unclaimedLength >= remainingPayloadLength else {
+                connection.log.error(
+                    "Short LH packet: \(frame.unclaimedLength) < \(remainingPayloadLength)"
                 )
-            else {
-                return nil
+                return .dropped
             }
-            defer {
-                // At this point, the entire packet payload has been read. If there is another packet at the end,
-                // unclaim to expose it, and re-mark the tag length.
-                if extraLength > 0 {
-                    _ = frame.unclaim(fromStart: 0, fromEnd: tagLength + extraLength)
-                    _ = frame.claim(fromStart: tagLength)
+
+            extraLength = frame.unclaimedLength - remainingPayloadLength
+        } else {
+            // Short header packets don't parse out any payload length from the header,
+            // and always extend to the end of the outer datagram
+            extraLength = 0
+
+            // Payload length includes the packet number length
+            packet.payloadLength = UInt16(frame.unclaimedLength + Int(packet.packetNumberLength))
+        }
+
+        // unclaim deserialized header for protector decryption
+        guard frame.unclaim(fromStart: Int(packet.headerLength) + Int(packet.packetNumberLength))
+        else {
+            return .dropped
+        }
+        do {
+            try openPacket(packet: &packet, frame: &frame, connection: connection, protector: &protector)
+        } catch {
+            // Only parse the tag if we have failed decryption, for performance reasons
+            // The tag should contain the stateless reset token and we don't want to parse it unnecessarily
+            let statelessResetToken = parseTag(frame: &frame).flatMap(QUICStatelessResetToken.init)
+            return .failedDecryption(statelessResetToken: statelessResetToken)
+        }
+
+        // Claim off any extra length from the end to ignore it
+        let tagLength = Int(packet.tagLength)
+        guard
+            frame.claim(
+                fromStart: Int(packet.headerLength) + Int(packet.packetNumberLength),
+                fromEnd: tagLength + extraLength
+            )
+        else {
+            return .dropped
+        }
+        defer {
+            // At this point, the entire packet payload has been read. If there is another packet at the end,
+            // unclaim to expose it, and re-mark the tag length.
+            if extraLength > 0 {
+                _ = frame.unclaim(fromStart: 0, fromEnd: tagLength + extraLength)
+                _ = frame.claim(fromStart: tagLength)
+            }
+        }
+
+        // At this point we have decrypted and authenticated the
+        // packet so we're free to close the connection with
+        // a PROTOCOL_VIOLATION if needed.
+
+        guard reservedBits == 0 else {
+            let reason = "Reserved bits are not zero"
+            connection.log.error("\(reason)")
+            connection.close(with: .protocolViolation, reason, in: &eventContext)
+            return .dropped
+        }
+
+        if frame.unclaimedLength == 0 {
+            connection.log.error("Packet with no frames")
+            return .parsed
+        }
+
+        do throws(QUICError) {
+            try parseFrames(
+                frame: &frame,
+                packet: &packet,
+                connection: connection,
+                stats: &stats,
+                isLastPacketInFrame: extraLength == 0,
+                in: &eventContext
+            )
+        } catch {
+            // Explicitly release finalize frames in case of error
+            self.cleanupReceivedFrames()
+            // The packet was authenticated, so a frame that fails to parse is the peer's doing rather than
+            // noise from the network: RFC 9000, Sections 12.4 and 20.1 require a FRAME_ENCODING_ERROR. A close
+            // raised while parsing is more specific, and a connection already closing has decided.
+            if connection.closeError == nil, !connection.state.isTerminal {
+                switch error {
+                case .frameParse(let parseError):
+                    connection.close(with: .frameEncodingError, parseError.description(), in: &eventContext)
+                case .packet(.deserializationError):
+                    // The Deserializer could not read a frame, such as a frame type cut off by the end of
+                    // the packet.
+                    connection.close(with: .frameEncodingError, "Frame deserialization failed", in: &eventContext)
+                default:
+                    break
                 }
             }
+            return .dropped
+        }
+        return .parsed
+    }
 
-            // At this point we have decrypted and authenticated the
-            // packet so we're free to close the connection with
-            // a PROTOCOL_VIOLATION if needed.
+    /// Whether what is left of `frame` is zero padding after the last packet of the datagram.
+    /// Zero bytes have no fixed bit, so they never parse as a packet.
+    func isTrailingPadding(_ frame: borrowing Frame) -> Bool {
+        guard let bytes = frame.span, !bytes.isEmpty else {
+            return false
+        }
+        for index in bytes.indices where bytes[index] != 0 {
+            return false
+        }
+        return true
+    }
 
-            guard reservedBits == 0 else {
-                let reason = "Reserved bits are not zero"
-                connection.log.error("\(reason)")
-                connection.close(with: .protocolViolation, reason)
-                return nil
-            }
-
-            if frame.unclaimedLength == 0 {
-                connection.log.error("Packet with no frames")
-                return packet
-            }
-
-            do throws(QUICError) {
-                try parseFrames(
+    @inline(always)
+    mutating func parse(
+        frame: inout Frame,
+        connection: QUICConnection,
+        ack: inout Ack,
+        protector: inout Protector,
+        stats: inout Statistics,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> ParsedPacket? {
+        if _slowPath(frame.unclaimedLength < Constants.minimumPacketSize) {
+            connection.log.error("Dropping short packet, len=\(frame.unclaimedLength)")
+            return nil
+        }
+        let originalLength = frame.unclaimedLength
+        var packet: Packet
+        do throws(QUICError) {
+            let firstOctet = try parseFirstOctet(&frame)
+            if _fastPath((firstOctet & 0x80) == 0) {
+                // Short header packets are always protected, so they are parsed
+                // straight into a Packet. Going through ParsedHeader would copy
+                // the Packet several times on the hottest path.
+                packet = try parseShortHeader(
                     frame: &frame,
-                    packet: &packet,
-                    connection: connection,
-                    isLastPacketInFrame: extraLength == 0
+                    firstOctet: firstOctet,
+                    dcidLength: connection.localCIDLength,
+                    originalLength: originalLength
                 )
-            } catch {
-                // Explicitly release finalize frames in case of error
-                while let frame = packet.framesReceived.popFirst() {
-                    let frameType = frame.frameType
-                    switch frameType {
-                    case .crypto:
-                        guard case .crypto(var frame) = frame else { continue }
-                        frame.frame.finalize(success: false)
-                    case .stream:
-                        guard case .stream(var frame) = frame else { continue }
-                        frame.frame.finalize(success: false)
-                    case .datagram:
-                        guard case .datagram(var frame) = frame else { continue }
-                        frame.frame.finalize(success: false)
-                    default: continue
+            } else {
+                let parsedHeader = try parseLongHeader(
+                    frame: &frame,
+                    firstOctet: firstOctet,
+                    originalLength: originalLength
+                )
+                switch consume parsedHeader {
+                case .versionNegotiation(let vn):
+                    if frame.unclaimedLength != 0 {
+                        connection.log.error("Extra data after VERSION_NEGOTIATION")
+                        return nil
                     }
+                    return .versionNegotiation(vn)
+                case .retry(let retry):
+                    if frame.unclaimedLength != 0 {
+                        connection.log.error("Extra data after RETRY integrity tag")
+                        return nil
+                    }
+                    return .retry(retry)
+                case .protected(let headerPacket):
+                    packet = headerPacket
                 }
-                throw error
             }
-            return packet
         } catch {
             return nil
         }
-    }
 
-    private func parseHeader(frame: inout Frame, dcidLength: Int) throws(QUICError) -> Packet {
-        var firstOctet: UInt8 = 0
-        let originalLength = frame.unclaimedLength
-        let result = Deserializer.deserialize(&frame, claim: true) { read throws(DeserializationError) in
-            try read.uint8(&firstOctet)
+        switch parseProtected(
+            frame: &frame,
+            packet: &packet,
+            connection: connection,
+            ack: &ack,
+            protector: &protector,
+            stats: &stats,
+            in: &eventContext
+        ) {
+        case .parsed:
+            return .protected(packet)
+        case .failedDecryption(let statelessResetToken):
+            return .failedDecryption(statelessResetToken: statelessResetToken)
+        case .dropped:
+            return nil
         }
-        try validateDeserializationResult(result)
-
-        // Common short/long header bits
-        let longHeader = (firstOctet & 0x80) != 0
-
-        var packet: Packet
-        if longHeader {
-            packet = try parseLongHeader(
-                frame: &frame,
-                firstOctet: firstOctet,
-                originalLength: originalLength
-            )
-        } else {
-            packet = try parseShortHeader(
-                frame: &frame,
-                firstOctet: firstOctet,
-                dcidLength: dcidLength,
-                originalLength: originalLength
-            )
-        }
-        packet.framesReceived.reserveCapacity(1)
-        return packet
     }
 
     private func parseLongHeader(
@@ -348,7 +489,7 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
         firstOctet: UInt8,
         originalLength: Int,
         isServer: Bool = false
-    ) throws(QUICError) -> Packet {
+    ) throws(QUICError) -> ParsedHeader {
         var rawVersion: UInt32 = 0
         var dcidLength: UInt8 = 0
         var dcidStorage = QUICConnectionIDStorage.empty
@@ -407,16 +548,20 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
                 }
             }
 
-            return Packet(
-                destinationConnectionID: destinationConnectionID,
-                sourceConnectionID: sourceConnectionID,
-                version: version,
-                versions: versions
+            return .versionNegotiation(
+                QUICVersionNegotiationPacket(
+                    firstByte: firstOctet,
+                    destinationConnectionID: destinationConnectionID,
+                    sourceConnectionID: sourceConnectionID,
+                    supportedVersions: versions
+                )
             )
-
         } else {
             let fixed = (firstOctet & 0x40) != 0
-            let packetType = (firstOctet & 0x30) >> 4
+            guard let packetType = LongPacketTypes(value: (firstOctet & 0x30) >> 4) else {
+                log.error("Long header packet type unrecognized")
+                throw QUICError.packet(QUICPacketError.deserializationError)
+            }
 
             if _slowPath(!fixed) {
                 log.error("Long header fixed bit is zero")
@@ -426,7 +571,7 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
             var payloadLength: UInt16 = 0
             var keyState: PacketKeyState
             switch packetType {
-            case 0x0:
+            case .initial:
                 // Initial Packet
                 var rawTokenLength: Int = 0
                 var tokenBuffer: [UInt8] = []
@@ -437,31 +582,33 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
                 }
                 try validateDeserializationResult(result)
                 keyState = .initial
-                return Packet(
-                    destinationConnectionID: destinationConnectionID,
-                    sourceConnectionID: sourceConnectionID,
-                    keyState: keyState,
-                    space: PacketNumberSpace.fromKeyState(keyState: keyState),
-                    version: version,
-                    token: tokenBuffer,
-                    payloadLength: payloadLength,
-                    headerLength: UInt16(originalLength - frame.unclaimedLength)
+                return .protected(
+                    Packet(
+                        destinationConnectionID: destinationConnectionID,
+                        sourceConnectionID: sourceConnectionID,
+                        keyState: keyState,
+                        space: PacketNumberSpace.fromKeyState(keyState: keyState),
+                        version: version,
+                        token: tokenBuffer,
+                        payloadLength: payloadLength,
+                        headerLength: UInt16(originalLength - frame.unclaimedLength)
+                    )
                 )
-            case 0x1:
+            case .zeroRTT:
                 // 0-RTT Packet
                 keyState = .earlyData
                 let result = Deserializer.deserialize(&frame, claim: true) { read throws(DeserializationError) in
                     try read.vle(&payloadLength)
                 }
                 try validateDeserializationResult(result)
-            case 0x2:
+            case .handshake:
                 // Handshake Packet
                 keyState = .handshake
                 let result = Deserializer.deserialize(&frame, claim: true) { read throws(DeserializationError) in
                     try read.vle(&payloadLength)
                 }
                 try validateDeserializationResult(result)
-            case 0x3:
+            case .retry:
                 // Retry Packet
                 var retryToken: [UInt8] = []
                 var retryIntegrityTag: [UInt8] = []
@@ -475,34 +622,30 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
                     )
                 }
                 try validateDeserializationResult(result)
-                keyState = .initial
-                return Packet(
-                    retryFirstOctet: firstOctet,
-                    destinationConnectionID: destinationConnectionID,
-                    sourceConnectionID: sourceConnectionID,
-                    keyState: keyState,
-                    space: PacketNumberSpace.fromKeyState(keyState: keyState),
-                    version: version,
-                    token: retryToken,
-                    tag: retryIntegrityTag,
-                    payloadLength: payloadLength,
-                    headerLength: UInt16(originalLength - frame.unclaimedLength)
+                return .retry(
+                    QUICRetryPacket(
+                        firstByte: firstOctet,
+                        version: version,
+                        destinationConnectionID: destinationConnectionID,
+                        sourceConnectionID: sourceConnectionID,
+                        token: retryToken,
+                        retryTag: retryIntegrityTag
+                    )
                 )
-
-            default:
-                throw QUICError.packet(QUICPacketError.deserializationError)
             }
             let space = PacketNumberSpace.fromKeyState(keyState: keyState)
 
             // MARK: See comment in parseHeader. Length may be different for each packet type
-            return Packet(
-                destinationConnectionID: destinationConnectionID,
-                sourceConnectionID: sourceConnectionID,
-                keyState: keyState,
-                space: space,
-                payloadLength: payloadLength,
-                headerLength: UInt16(originalLength - frame.unclaimedLength),
-                version: version
+            return .protected(
+                Packet(
+                    destinationConnectionID: destinationConnectionID,
+                    sourceConnectionID: sourceConnectionID,
+                    keyState: keyState,
+                    space: space,
+                    payloadLength: payloadLength,
+                    headerLength: UInt16(originalLength - frame.unclaimedLength),
+                    version: version
+                )
             )
         }
     }
@@ -538,28 +681,27 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
     private func openHeader(
         connection: QUICConnection,
         packet: inout Packet,
-        frame: inout Frame
+        frame: inout Frame,
+        protector: inout Protector
     ) -> Bool {
         if connection.state == .versionSent, let dcid = packet.destinationConnectionID {
-            connection.protector.deriveInitialSecrets(destinationCID: dcid)
+            protector.deriveInitialSecrets(destinationCID: dcid)
         }
-
-        if let keystate = packet.keyState,
-            !connection.protector.openKeyReady(for: keystate)
-                || (!connection.state.isConnected && (keystate == .phase0 || keystate == .phase1))
+        if !protector.openKeyReady(for: packet.keyState)
+            || (!connection.state.isConnected && (packet.keyState == .phase0 || packet.keyState == .phase1))
         {
-            if keystate == .initial || keystate == .earlyData {
+            if packet.keyState == .initial || packet.keyState == .earlyData {
                 connection.log.debug("Not queueing INITIAL/0-RTT packets")
                 return false
             }
             connection.log.debug(
-                "Either encryption level \(keystate) not ready or not yet connected. Currently \(connection.state.isConnected ? "connected" : "not connected"); queueing packet"
+                "Either encryption level \(packet.keyState) not ready or not yet connected. Currently \(connection.state.isConnected ? "connected" : "not connected"); queueing packet"
             )
             return false
         }
 
         do {
-            try connection.protector.openHeader(&packet, frame: &frame)
+            try protector.openHeader(&packet, frame: &frame)
         } catch {
             connection.log.error("Packet number undecryptable")
             return false
@@ -571,17 +713,18 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
     private func openPacket(
         packet: inout Packet,
         frame: inout Frame,
-        connection: QUICConnection
+        connection: QUICConnection,
+        protector: inout Protector
     ) throws(QUICError) {
         if _slowPath(
             (connection.keyState == .phase0 || connection.keyState == .phase1)
                 && (packet.keyState == .phase0 || packet.keyState == .phase1)
                 && connection.keyState != packet.keyState
         ) {
-            connection.protector.trafficUpdate(previousKeyState: connection.keyState)
+            protector.trafficUpdate(previousKeyState: connection.keyState)
         }
 
-        try connection.protector.open(&packet, frame: &frame)
+        try protector.open(&packet, frame: &frame)
     }
 
     private func validateDeserializationResult(
@@ -606,8 +749,9 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
             log.error("Received invalid packet")
             return false
         }
-        let packetType = (firstOctet & 0x30) >> 4
-        guard packetType == 0x0 else {
+        guard let packetType = LongPacketTypes(value: (firstOctet & 0x30) >> 4),
+            packetType == .initial
+        else {
             log.error("Received packet when expecting Initial with retry token")
             return false
         }
@@ -641,9 +785,9 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
         return firstOctet
     }
 
-    // This mirrors parseHeader() except that Short Header is purposefully not handled here.
-    func parsePrelude(frame: inout Frame) -> Packet? {
-        // This differs from parseHeader as it may NOT return a packet
+    // This mirrors the long header handling in parse(); short headers are purposefully not handled here.
+    func parsePrelude(frame: inout Frame) -> ParsedHeader? {
+        // This differs from parse() as it may NOT return a packet
         // parsePrelude is also not designed to parse short header packets
         // parsePrelude will only be called from a server context.
         do {
@@ -652,15 +796,13 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
             // Common short/long header bits
             let longHeader = (firstOctet & 0x80) != 0
 
-            var packet: Packet
             if longHeader {
-                packet = try parseLongHeader(
+                return try parseLongHeader(
                     frame: &frame,
                     firstOctet: firstOctet,
                     originalLength: originalLength,
                     isServer: true
                 )
-                return packet
             }
             // parsePrelude does not handle short headers
             log.datapath("Ignoring short header")
@@ -714,13 +856,13 @@ extension Deserializer where Factory: ~Escapable {
             value = PacketNumber(Int64(pn))
         case 3:
             // 3 bytes
-            var packetNumberBytes = [UInt8](repeating: 0, count: 3)
-            try self.uint8(&packetNumberBytes[2])
-            try self.uint8(&packetNumberBytes[1])
-            try self.uint8(&packetNumberBytes[0])
-            let pn =
-                UInt32(packetNumberBytes[2]) << 16 | UInt32(packetNumberBytes[1]) << 8
-                | UInt32(packetNumberBytes[0])
+            var high: UInt8 = 0
+            var middle: UInt8 = 0
+            var low: UInt8 = 0
+            try self.uint8(&high)
+            try self.uint8(&middle)
+            try self.uint8(&low)
+            let pn = UInt32(high) << 16 | UInt32(middle) << 8 | UInt32(low)
             value = PacketNumber(Int64(pn))
         case 4:
             // 4 bytes
@@ -737,10 +879,18 @@ extension Deserializer where Factory: ~Escapable {
         _ value: inout QUICConnectionIDStorage,
         length: Int
     ) throws(DeserializationError) {
-        guard length <= QUICConnectionID.maximumSize else {
+        guard length >= 0, length <= QUICConnectionID.maximumSize else {
             try invalidate(.parsingFailed)
         }
         var mutableBytes = value.mutableSpan
+        // Connection IDs are at most 20 bytes, and the default length is 8 bytes. Copy with unaligned 8/4/2/1 byte
+        // loads and stores to avoid a variable-length memmove for every packet received. The fast path is only
+        // taken when both ranges are in bounds.
+        var destination = mutableBytes.mutableBytes
+        if destination.copyIfInBounds(from: currentSpan, sourceOffset: cursor, count: length) {
+            moveCursorUnchecked(length)
+            return
+        }
         try self.span(&mutableBytes, length: length)
     }
 }

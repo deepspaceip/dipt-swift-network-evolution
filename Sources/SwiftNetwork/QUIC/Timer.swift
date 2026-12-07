@@ -22,6 +22,12 @@ internal import DequeModule
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -29,13 +35,13 @@ internal import os
 @available(Network 0.1.0, *)
 protocol TimerUser {
     var timerID: Timer.TimerID? { get set }
-    func timerFired(timeNow: NetworkClock.Instant)
+    func timerFired(at timeNow: NetworkClock.Instant, in eventContext: inout NetworkContext.EventContext)
 }
 
 @available(Network 0.1.0, *)
 protocol NonCopyableTimerUser: ~Copyable {
     var timerID: Timer.TimerID? { get set }
-    mutating func timerFired(timeNow: NetworkClock.Instant)
+    mutating func timerFired(at timeNow: NetworkClock.Instant, in eventContext: inout NetworkContext.EventContext)
 }
 
 @available(Network 0.1.0, *)
@@ -43,9 +49,13 @@ private struct TimerEntry: ~Copyable {
     let identifier: Timer.TimerID
     var deadline: NetworkClock.Instant = .zero
     let description: String
-    let closure: () -> Void
+    let closure: (NetworkClock.Instant, inout NetworkContext.EventContext) -> Void
 
-    init(identifier: Timer.TimerID, description: String, closure: @escaping () -> Void) {
+    init(
+        identifier: Timer.TimerID,
+        description: String,
+        closure: @escaping (NetworkClock.Instant, inout NetworkContext.EventContext) -> Void
+    ) {
         self.identifier = identifier
         self.description = description
         self.closure = closure
@@ -56,7 +66,9 @@ private struct TimerEntry: ~Copyable {
     mutating func disable() {
         deadline = .zero
     }
-    mutating func schedule(fromNow: NetworkDuration, timerNow: NetworkClock.Instant = .now) {
+    mutating func schedule(fromNow: NetworkDuration, timerNow: NetworkClock.Instant) {
+        // `.zero` is the disabled sentinel that `isEnabled` reads, so it cannot also mean a
+        // deadline.
         precondition(fromNow != .zero)
         self.deadline = timerNow.advanced(by: fromNow)
     }
@@ -65,10 +77,12 @@ private struct TimerEntry: ~Copyable {
 // TODO: convert timer to ~Copyable
 @available(Network 0.1.0, *)
 final class Timer: PrefixedLoggable {
-    typealias TimerID = UInt8
+    typealias TimerID = UInt16
 
     var log: LogPrefixer
-    private var reference: ProtocolInstanceReference? = nil
+    private var identifier: InstanceIdentifier? = nil
+    private var context: NetworkContext? = nil
+    private var timerReference: TimerReference
     private var nextID: TimerID = 1
     private var timerCancelled = false
     private var avoidRecalculate = false
@@ -78,23 +92,57 @@ final class Timer: PrefixedLoggable {
     #else
     private let extraDebugging = false
     #endif
-    private(set) var nextDeadline: NetworkClock.Instant = .zero
+    var nextDeadline: NetworkClock.Instant {
+        switch wakeup {
+        case .armed(let instant):
+            return instant
+        case .idle:
+            return .zero
+        }
+    }
+    private var wakeup: WakeupState = .idle
 
-    static let timerThreshold = NetworkDuration.milliseconds(1)
+    private var wakeupCompletion: ((inout NetworkContext.EventContext) -> Void)? = nil
 
-    init(reference: ProtocolInstanceReference, logPrefixer: LogPrefixer) {
-        self.log = logPrefixer
-        self.reference = reference
+    private enum WakeupState {
+        case idle
+        case armed(NetworkClock.Instant)
     }
 
-    internal init(logPrefixer: LogPrefixer) {
+    /// How far a deadline may move before the pending wakeup is re-armed.
+    ///
+    /// A deadline that shifts from e.g. 5ms out to 4.5ms out keeps the wakeup it already has, so this
+    /// bounds re-arm precision independently of what the scheduler can express: the scheduler takes
+    /// a `NetworkDuration` and so resolves nanoseconds, but a *revision* smaller than this is still
+    /// ignored. Tightening it trades re-arms for precision and wants a benchmark behind it.
+    ///
+    /// It also decides whether that coalescing is attempted at all. A deadline nearer than this
+    /// always re-arms, because tolerating up to a millisecond of error would dominate it: half a
+    /// millisecond out, a coalesced wakeup could land after the deadline had already passed.
+    static let timerThreshold = NetworkDuration.milliseconds(1)
+
+    init(
+        identifier: InstanceIdentifier,
+        context: NetworkContext,
+        timerReference: TimerReference,
+        logPrefixer: LogPrefixer
+    ) {
         self.log = logPrefixer
+        self.identifier = identifier
+        self.context = context
+        self.timerReference = timerReference
+    }
+
+    internal init(timerReference: TimerReference, logPrefixer: LogPrefixer) {
+        self.log = logPrefixer
+        self.timerReference = timerReference
     }
     func insert(
         description: String,
         fromNow: NetworkDuration = .zero,
-        timerNow: NetworkClock.Instant = .now,
-        closure: @escaping () -> Void
+        timerNow: NetworkClock.Instant,
+        in eventContext: inout NetworkContext.EventContext,
+        closure: @escaping (NetworkClock.Instant, inout NetworkContext.EventContext) -> Void
     ) -> TimerID {
         let identifier = nextID
         var entry = TimerEntry(identifier: nextID, description: description, closure: closure)
@@ -104,9 +152,9 @@ final class Timer: PrefixedLoggable {
         entries.append(entry)
         nextID += 1
         if !avoidRecalculate {
-            recalculate(timerNow)
+            recalculate(timerNow, in: &eventContext)
         }
-        log.datapath("added timer [T\(identifier)]")
+        log.datapath("Added timer [T\(identifier)]")
         return identifier
     }
 
@@ -119,22 +167,29 @@ final class Timer: PrefixedLoggable {
                 break
             }
         }
-        log.datapath("removing timer [T\(identifier)]")
+        log.datapath("Removing timer [T\(identifier)]")
     }
 
-    func stop(final: Bool = true) {
+    func stop(final: Bool = true, in eventContext: inout NetworkContext.EventContext) {
         if !timerCancelled {
             log.debug("Stopping timer")
             timerCancelled = true
-            reference?.unscheduleWakeup()
+            wakeup = .idle
+            wakeupCompletion = nil
+            if let identifier {
+                identifier.unscheduleWakeup(
+                    timerReference: timerReference,
+                    in: &eventContext
+                )
+            }
         }
         if final {
             entries.removeAll()
-            reference = nil
+            identifier = nil
         }
     }
 
-    private func recalculate(_ now: NetworkClock.Instant) {
+    private func recalculate(_ now: NetworkClock.Instant, in eventContext: inout NetworkContext.EventContext) {
         if extraDebugging {
             let entryCount = entries.count
             for i in 0..<entryCount {
@@ -144,11 +199,11 @@ final class Timer: PrefixedLoggable {
                         fromNow = now.duration(to: entries[i].deadline)
                     }
                     log.datapath(
-                        "timer [T\(entries[i].identifier)] desc \(entries[i].description) deadline \(entries[i].deadline) (\(fromNow) from now)"
+                        "Timer [T\(entries[i].identifier)] desc \(entries[i].description) deadline \(entries[i].deadline) (\(fromNow) from now)"
                     )
                 } else {
                     log.datapath(
-                        "timer [T\(entries[i].identifier)] desc \(entries[i].description) (no deadline)"
+                        "Timer [T\(entries[i].identifier)] desc \(entries[i].description) (no deadline)"
                     )
                 }
             }
@@ -168,7 +223,7 @@ final class Timer: PrefixedLoggable {
 
         guard let earliestDeadline else {
             log.debug("No more timers to run")
-            stop(final: false)
+            stop(final: false, in: &eventContext)
             return
         }
 
@@ -180,23 +235,41 @@ final class Timer: PrefixedLoggable {
         }
 
         // If the timer is over one millisecond in the future,
-        // check if it is redundant with the existing deadline (nextDeadline)
-        if nextDeadline != .zero, delta > Timer.timerThreshold {
+        // check if it is redundant with the existing deadline (nextDeadline).
+        // This optimisation is only valid if there's a pending wakeup, otherwise
+        // the timer may never fire.
+        if case .armed(let nextDeadline) = wakeup, delta > Timer.timerThreshold {
             let deadlineDifference = earliestDeadline.duration(to: nextDeadline)
             if deadlineDifference < Timer.timerThreshold && deadlineDifference > (Timer.timerThreshold * -1) {
                 // Timer is already set to within a millisecond of where it needs to be, don't schedule it
-                log.datapath("timer already scheduled")
+                log.datapath("Timer already scheduled")
                 return
             }
         }
 
         timerCancelled = false
         let oldDeadline = nextDeadline
-        nextDeadline = now + delta
+        wakeup = .armed(now + delta)
         log.datapath(
-            "arming timer for the next \(delta) (now \(now)), new deadline \(nextDeadline) old deadline \(oldDeadline)"
+            "Arming timer for the next \(delta) (now \(now)), new deadline \(nextDeadline) old deadline \(oldDeadline)"
         )
-        reference?.scheduleWakeup(milliseconds: UInt64(delta.milliseconds))
+        if let identifier, let context {
+            // The wakeup block is built once and reused for every re-arm, so re-arming costs no
+            // allocation. It captures the timer, so the timer holds itself until `stop(final:)`
+            // drops the block on teardown.
+            if wakeupCompletion == nil {
+                wakeupCompletion = { timerState in
+                    self.timerFired(at: context.now, in: &timerState)
+                }
+            }
+            identifier.scheduleWakeup(
+                context: context,
+                after: delta,
+                timerReference: timerReference,
+                in: &eventContext,
+                wakeupCompletion!
+            )
+        }
     }
 
     private func find(_ identifier: TimerID) -> Int? {
@@ -215,7 +288,8 @@ final class Timer: PrefixedLoggable {
     func reschedule(
         identifier: TimerID,
         fromNow: NetworkDuration,
-        timerNow: NetworkClock.Instant = .now
+        timerNow: NetworkClock.Instant,
+        in eventContext: inout NetworkContext.EventContext
     ) {
         guard let index = find(identifier) else {
             return
@@ -229,11 +303,17 @@ final class Timer: PrefixedLoggable {
             entries[index].schedule(fromNow: fromNow, timerNow: timerNow)
         }
         if !avoidRecalculate {
-            recalculate(timerNow)
+            recalculate(timerNow, in: &eventContext)
         }
     }
 
-    public func timerFired(timeNow: NetworkClock.Instant = .now) {
+    public func timerFired(
+        at timeNow: NetworkClock.Instant,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        // Timer fired means the kernel woke us up.
+        wakeup = .idle
+
         if _slowPath(timerCancelled) {
             log.fault("Timer fired after it was cancelled")
             return
@@ -245,14 +325,14 @@ final class Timer: PrefixedLoggable {
 
         avoidRecalculate = true
         if extraDebugging {
-            log.datapath("running quic timer, now \(now)")
+            log.datapath("Running quic timer, now \(now)")
         }
         var index = 0
         while index < entries.count {
             if extraDebugging {
                 if entries[index].isEnabled && entries[index].deadline > now {
                     log.datapath(
-                        "timer [T\(entries[index].identifier)] desc \(entries[index].description) has deadline \(entries[index].deadline) > now \(now)"
+                        "Timer [T\(entries[index].identifier)] desc \(entries[index].description) has deadline \(entries[index].deadline) > now \(now)"
                     )
                 }
             }
@@ -260,11 +340,11 @@ final class Timer: PrefixedLoggable {
             if entries[index].isEnabled && entries[index].deadline <= now {
                 if extraDebugging {
                     log.datapath(
-                        "calling timer closure for [T\(entries[index].identifier)] (\(entries[index].description)) (deadline \(entries[index].deadline) <= now \(now))"
+                        "Calling timer closure for [T\(entries[index].identifier)] (\(entries[index].description)) (deadline \(entries[index].deadline) <= now \(now))"
                     )
                 }
                 entries[index].disable()
-                entries[index].closure()
+                entries[index].closure(timeNow, &eventContext)
                 ranOne = true
             }
             index += 1
@@ -281,7 +361,7 @@ final class Timer: PrefixedLoggable {
                 "Spurious timer at \(now)), next deadline \(nextDeadline), cancelled? \(timerCancelled)"
             )
         }
-        recalculate(timeNow)
+        recalculate(timeNow, in: &eventContext)
         avoidRecalculate = false
     }
 }

@@ -14,12 +14,16 @@
 
 import XCTest
 
-#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux))
+#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux) || os(Android))
 
 #if canImport(SwiftNetwork)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import SwiftNetwork
 #elseif canImport(Network)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
+#endif
+
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
 #endif
 
 #if IMPORT_SWIFTTLS
@@ -39,6 +43,12 @@ import Crypto
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -49,42 +59,36 @@ internal import os
 final class SwiftNetworkQUICPacer: NetTestCase {
     func testQUICClientPacingMarkedPackets() throws {
         let clientOptions = QUICProtocol.options()
-        clientOptions.connectionOptions.enablePacing = true
+        clientOptions.modifyConnectionOptions { $0.enablePacing = true }
         QUICTestHarness().runQUICTest(
             blockSize: 10240,
             blockCount: 4,
             clientOptions: clientOptions,
             afterData: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate departure time")
-                harness.context.async {
+                harness.onContext {
                     XCTAssertTrue(
                         harness.state?.clientInstance.stats[.txDepartureTimestamp] ?? 0 > 0,
                         "Client Frames should be marked with departureTime"
                     )
-                    expectation.fulfill()
                 }
-                self.wait(for: [expectation], timeout: 5.0)
             }
         )
     }
 
     func testQUICServerPacingMarkedPackets() throws {
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.enablePacing = true
+        serverOptions.modifyConnectionOptions { $0.enablePacing = true }
         QUICTestHarness().runQUICTest(
             blockSize: 10240,
             blockCount: 4,
             serverOptions: serverOptions,
             afterData: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate departure time")
-                harness.context.async {
+                harness.onContext {
                     XCTAssertTrue(
                         harness.state?.serverInstance.stats[.txDepartureTimestamp] ?? 0 > 0,
                         "Server Frames should be marked with departureTime"
                     )
-                    expectation.fulfill()
                 }
-                self.wait(for: [expectation], timeout: 5.0)
             }
         )
     }
@@ -94,8 +98,7 @@ final class SwiftNetworkQUICPacer: NetTestCase {
             blockSize: 10240,
             blockCount: 4,
             afterData: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate departure time")
-                harness.context.async {
+                harness.onContext {
                     XCTAssertEqual(
                         harness.state?.clientInstance.stats[.txDepartureTimestamp],
                         0,
@@ -106,9 +109,7 @@ final class SwiftNetworkQUICPacer: NetTestCase {
                         0,
                         "Server Frames should NOT be marked with departureTime"
                     )
-                    expectation.fulfill()
                 }
-                self.wait(for: [expectation], timeout: 5.0)
             }
         )
     }

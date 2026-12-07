@@ -22,6 +22,12 @@ internal import DequeModule
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -36,7 +42,7 @@ internal import os
 
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
-public enum QUICConnectionState: CustomStringConvertible {
+public enum QUICConnectionState: CaseIterable, CustomStringConvertible {
     case invalid
 
     // Server only when parsing
@@ -79,62 +85,52 @@ public enum QUICConnectionState: CustomStringConvertible {
         }
     }
 
-    func isValidStateChange(to newState: QUICConnectionState, logIDString: String) -> Bool {
+    func canTransition(to newState: QUICConnectionState) -> Bool {
         switch (self, newState) {
-        case (.invalid, .idle),
-            (.idle, .initialReceived),
-            (.idle, .initialSent),
-            (.idle, .retrySent),
-            (.idle, .versionSent),
-            (.versionSent, .retrySent),
-            (.versionSent, .closing),
-            (.versionSent, .draining),
-            (.versionSent, .initialReceived),
-            (.versionReceived, .closing),
-            (.versionReceived, .initialSent),
-            (.versionReceived, .draining),
-            (.initialSent, .versionReceived),
-            (.initialSent, .retryReceived),
-            (.initialSent, .handshake),
-            (.initialSent, .closing),
-            (.initialSent, .draining),
-            (.initialReceived, .initialProcessed),
-            (.initialReceived, .handshake),
-            (.initialReceived, .closing),
-            (.initialReceived, .draining),
-            (.initialProcessed, .handshake),
-            (.initialProcessed, .closing),
-            (.initialProcessed, .draining),
-            (.retryReceived, .initialSent),
-            (.retryReceived, .draining),
-            (.retrySent, .initialReceived),
-            (.retrySent, .draining),
-            (.handshake, .connected),
-            (.handshake, .closing),
-            (.handshake, .draining),
-            (.connected, .closing),
-            (.connected, .draining),
-            (.closing, .draining):
+        // Setup.
+        case (.invalid, .idle):
             return true
+
+        // Client handshake.
+        case (.idle, .initialSent),  // send first Initial
+            (.initialSent, .versionReceived),  // rcv Version Negotiation (RFC 9000 §6.2)
+            (.versionReceived, .initialSent),  // resend Initial with the negotiated version
+            (.initialSent, .retryReceived),  // rcv Retry (RFC 9000 §17.2.5.2)
+            (.retryReceived, .initialSent),  // resend Initial with the Retry token
+            (.initialSent, .handshake):  // rcv server Initial
+            return true
+
+        // Server handshake.
+        case (.idle, .versionSent),  // rcv Initial with an unsupported version, snd Version Negotiation
+            (.retrySent, .versionSent),  // the same, after a Retry
+            (.idle, .retrySent),  // rcv Initial, snd Retry (RFC 9000 §8.1.2)
+            (.versionSent, .retrySent),  // rcv Initial with a supported version, snd Retry
+            (.idle, .initialReceived),  // rcv client Initial
+            (.versionSent, .initialReceived),  // rcv client Initial after Version Negotiation
+            (.retrySent, .initialReceived),  // rcv client Initial carrying the Retry token
+            (.initialReceived, .initialProcessed),  // connection IDs set, TLS started
+            (.initialReceived, .handshake),  // handshake keys installed
+            (.initialProcessed, .handshake):  // handshake keys installed
+            return true
+
+        // Handshake complete, client and server.
+        case (.handshake, .connected):
+            return true
+
+        // Termination (RFC 9000 §10.2): snd CONNECTION_CLOSE enters closing, rcv CONNECTION_CLOSE
+        // enters draining, and closing ends in draining. A connection that never left idle has
+        // nothing to close, and one already closing or draining does not close again.
+        case (.closing, .draining):
+            return true
+        case (_, .closing), (_, .draining):
+            return self != .invalid && self != .idle && !isTerminal
+
         default:
-            Logger.proto.fault(
-                "\(logIDString) Invalid connection state transition: \(self) -> \(newState)"
-            )
             return false
         }
     }
 
-    mutating func change(to newState: QUICConnectionState, logIDString: String) {
-        #if !DisableDebugLogging
-        let loggableSelf = self
-        Logger.proto.debug(
-            "\(logIDString) connection state transition: \(loggableSelf) -> \(newState)"
-        )
-        #endif
-        _ = isValidStateChange(to: newState, logIDString: logIDString)
-        self = newState
-    }
-
+    @inline(always)
     var isTerminal: Bool {
         switch self {
         case .closing, .draining:
@@ -152,40 +148,108 @@ public enum QUICConnectionState: CustomStringConvertible {
             return false
         }
     }
+
+    // On a server, no client Initial has been accepted yet.
+    var isAwaitingClientInitial: Bool {
+        switch self {
+        case .idle, .versionSent, .retrySent:
+            return true
+        default:
+            return false
+        }
+    }
+
+    // On a server, the client Initial has been accepted and the handshake keys are not installed yet.
+    var isProcessingClientInitial: Bool {
+        switch self {
+        case .initialReceived, .initialProcessed:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
 public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     ManyToManyApplicationDatagramProtocol, ManyToManyOutboundDatagramProtocol,
-    StreamListenerHandler, HeterogeneousManyToManyProtocolHandler, TimerSchedulable,
-    ProtocolInstanceContainer
+    StreamListenerHandler, HeterogeneousManyToManyProtocolHandler, TimerSchedulable
 {
-    public var inboundFlowLinkage = InboundStreamFlowLinkage()
-    public var secondaryInboundFlowLinkage = InboundDatagramFlowLinkage()
+    public var inboundFlowLinkage = UpperProtocol()
+    public var secondaryInboundFlowLinkage = SecondaryUpperProtocol()
 
-    public var multiplexedFlows = [MultiplexedFlowIdentifier: QUICStreamInstance]()
-    public var multiplexedSecondaryFlows = [MultiplexedFlowIdentifier: QUICDatagramFlow]()
-    public var multiplexingPaths = [MultiplexingPathIdentifier: QUICPath]()
+    var multiplexedFlows = MultiplexedFlowTable<Flow>()
+
+    public func withMultiplexedFlows<R: ~Copyable, E: Error>(
+        _ body: (inout MultiplexedFlowTable<Flow>) throws(E) -> R
+    ) throws(E) -> R {
+        deferredWork.beginTableBorrow(.streams)
+        defer { deferredWork.endTableBorrow(.streams) }
+        return try body(&multiplexedFlows)
+    }
+
+    public func insertFlow(_ flow: consuming Flow, for flowID: MultiplexedFlowIdentifier) {
+        multiplexedFlows.insert(flow, for: flowID)
+    }
+
+    var multiplexedSecondaryFlows = MultiplexedFlowTable<SecondaryFlow>()
+
+    public func withMultiplexedSecondaryFlows<R: ~Copyable, E: Error>(
+        _ body: (inout MultiplexedFlowTable<SecondaryFlow>) throws(E) -> R
+    ) throws(E) -> R {
+        deferredWork.beginTableBorrow(.secondary)
+        defer { deferredWork.endTableBorrow(.secondary) }
+        return try body(&multiplexedSecondaryFlows)
+    }
+
+    public func insertSecondaryFlow(_ flow: consuming SecondaryFlow, for flowID: MultiplexedFlowIdentifier) {
+        multiplexedSecondaryFlows.insert(flow, for: flowID)
+    }
+
+    var multiplexedPaths = MultiplexedPathEntries<Path>()
+
+    // Whether a path is being borrowed from the entries. See `withUnborrowedPaths`.
+    var isPathBorrowed = false
+
+    public func withUnborrowedPaths<R: ~Copyable, E: Error>(
+        _ body: (inout MultiplexedPathEntries<Path>) throws(E) -> R
+    ) throws(E) -> R? {
+        guard !isPathBorrowed else { return nil }
+        isPathBorrowed = true
+        defer { isPathBorrowed = false }
+        return try body(&multiplexedPaths)
+    }
+
+    public typealias StreamFamily = BaseStreamLinkageFamily
+    public typealias DatagramFamily = BaseDatagramLinkageFamily
 
     public typealias Flow = QUICStreamInstance
-    public typealias UpperProtocol = InboundStreamFlowLinkage
+    public typealias UpperProtocol = StreamFamily.InboundFlow
 
     public typealias SecondaryFlow = QUICDatagramFlow
-    public typealias SecondaryUpperProtocol = InboundDatagramFlowLinkage
+    public typealias SecondaryUpperProtocol = DatagramFamily.InboundFlow
 
     public typealias Path = QUICPath
 
-    public var reference: ProtocolInstanceReference { ProtocolInstanceReference(quic: self) }
+    public var identifier: InstanceIdentifier
 
     public var log = NetworkLoggerState()
     var logPrefixer: LogPrefixer
 
-    public private(set) var context: NetworkContext
+    public let context: NetworkContext
 
     public var eventManager = ProtocolEventManager()
+    public let timerReference = TimerReference()
 
-    public var state: QUICConnectionState = .invalid
+    public var state: QUICConnectionState = .invalid {
+        didSet {
+            log.debug("Connection state transition: \(oldValue) -> \(state)")
+            if !oldValue.canTransition(to: state) {
+                log.fault("Invalid connection state transition: \(oldValue) -> \(state)")
+            }
+        }
+    }
     var flowControlState = FlowControlState(isStream: false)
 
     // All the CIDs advertised to the peer
@@ -211,10 +275,32 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     var remoteMaximumUDPPayloadSize = 0
 
     var timer: Timer
-    private(set) var ack: Ack
+    var ack: Ack
     private(set) var ecn: ECN
     var recovery: Recovery
-    private(set) var migration = Migration()
+    // Replaced in `setup` once the connection knows whether it is a server.
+    private(set) var migration = Migration(isServer: false)
+    // The path whose received datagrams are being handled. Handling them uses the path and its
+    // receive queue throughout, so tearing it down waits until they all have been.
+    var receivingPathID: MultiplexingPathIdentifier?
+    var deferredTeardownPathIDs: [MultiplexingPathIdentifier] = []
+
+    // What waits for a packet's frames to have been processed
+    var migrationWork = PacketMigrationWork()
+
+    var isHandlingPacket: Bool {
+        get { migrationWork.isHandlingPacket }
+        set { migrationWork.isHandlingPacket = newValue }
+    }
+    var pendingMigrationEvents: [MigrationEvent] {
+        get { migrationWork.pendingMigrationEvents }
+        set { migrationWork.pendingMigrationEvents = newValue }
+    }
+
+    var isPathRecoveryTimerArmed = false
+
+    // RETIRE_CONNECTION_ID frames for CIDs that paths gave up, waiting for the next send.
+    var queuedRetireConnectionIDSequences: [UInt64] = []
     private(set) var crypto: QUICCrypto
 
     var protector: Protector
@@ -248,19 +334,47 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     var maxKeepaliveCount = 0
     var unackedKeepaliveCount = 0
 
-    var currentInboundReceiveTimestamp: NetworkClock.Instant?
-    var currentSendTimestamp: NetworkClock.Instant?
+    var maxPTODuration: NetworkDuration = Constants.defaultMaxPTODuration
+    var pathRecoveryTimeout: NetworkDuration = Constants.defaultPathRecoveryTimeout
+
+    /// A continuous and an absolute reading of the clock, taken back to back.
+    struct ClockSample {
+        let continuous: NetworkClock.Instant
+        let absolute: NetworkClock.Instant
+    }
+
+    /// The readings pinned by `withPinnedClock`, or `nil` outside it.
+    ///
+    /// `Pacer` converts between the two clock domains by subtracting one reading from the other, so
+    /// the pair must be sampled together. Pinning also keeps `getSendTime` from reading either clock.
+    var pinnedClock: ClockSample?
 
     @_optimize(speed)
-    @inline(__always)
+    @inline(always)
     var now: NetworkClock.Instant {
-        if let currentInboundReceiveTimestamp {
-            return currentInboundReceiveTimestamp
-        } else if let currentSendTimestamp {
-            return currentSendTimestamp
-        } else {
-            return NetworkClock.Instant.now
+        pinnedClock?.continuous ?? context.now
+    }
+
+    @_optimize(speed)
+    @inline(always)
+    var nowAbsolute: NetworkClock.Instant {
+        pinnedClock?.absolute ?? context.nowAbsolute
+    }
+
+    /// Runs `body` with the clock pinned, so everything inside it sees one pair of readings.
+    ///
+    /// The outermost call takes the pin and releases it on the way out. One nested inside
+    /// another keeps the outer call's readings, so `now` holds still for the whole batch.
+    /// Code that needs real elapsed time within a batch reads `context.now` directly.
+    @inline(always)
+    func withPinnedClock(_ body: () -> Void) {
+        if pinnedClock != nil {
+            body()
+            return
         }
+        pinnedClock = ClockSample(continuous: context.now, absolute: context.nowAbsolute)
+        defer { pinnedClock = nil }
+        body()
     }
 
     var lastPacketReceivedTimestamp: NetworkClock.Instant = .zero
@@ -296,26 +410,62 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     // List of streams that have app input data in their reassembly queue.
     var pendingReassemblyDequeue = QUICStreamList.pendingReassemblyDequeueList()
 
+    // Streams whose writers were told there is no room for more outbound data. A stream leaves
+    // this list when its room returns.
+    var streamsAwaitingOutboundRoom = QUICStreamList.awaitingOutboundRoomList()
+
+    // Keeps track of flow table and sendFrame work on the connection
+    var deferredWork = QUICDeferredWorkState()
+
     private(set) var knownFlows = [QUICStreamID: MultiplexedFlowIdentifier]()
 
-    private(set) var localCIDLength: Int = 0
+    var localCIDLength: Int = 0  // would be private(set)
     private var initialSourceConnectionID: QUICConnectionID?
     private var initialStatelessResetToken: QUICStatelessResetToken?
     private var disableAutomaticNewConnectionIDs = false
     private var resendRejectedEarlyDataAutomatically = false
+
+    /// The message identifier of every inbound stream's metadata on this connection. A stream's metadata
+    /// is not a message, so the streams of a connection share one identifier, which saves the locked
+    /// counter a fresh insecure identifier takes for each stream. It is not unique per stream, and does
+    /// not identify a stream (the stream ID does).
+    private let inboundStreamMessageIdentifier = SystemUUID(insecure: true)
 
     private(set) var allowPMTUD = false
     private(set) var pmtudIgnoreCost = false
     private(set) var pmtudInterval: NetworkDuration? = nil
 
     private(set) var earlyDataAccepted = false
+    private var earlyDataVerdictApplied = false
     private var drainingScheduled = false
 
     fileprivate var flowsHaveEverMarkedIdle = false
 
     // MARK: Path
 
-    var currentPath: QUICPath?
+    // The path the connection sends on. A path is only reached by borrowing it from the path entries, so
+    // the connection keeps its identifier, not the path.
+    var currentPathID: MultiplexingPathIdentifier?
+
+    // Set when a path changed what the migration timer waits for. The timer looks at every path, so
+    // it is reset once they are all in the path entries.
+    var migrationTimerResetPending: Bool {
+        get { migrationWork.migrationTimerResetPending }
+        set { migrationWork.migrationTimerResetPending = newValue }
+    }
+    // The time the path that asked for the reset was working at, which the reset is measured from
+    var migrationTimerResetNow: NetworkClock.Instant {
+        get { migrationWork.migrationTimerResetNow }
+        set { migrationWork.migrationTimerResetNow = newValue }
+    }
+
+    // The state as it was when work on the current path began. See `CurrentPathState`.
+    var heldCurrentPathState = CurrentPathState()
+
+    /// Used to vend criticial path information out to the connection while the path may be borrowed
+    var currentPathState: CurrentPathState {
+        withCurrentPath { (path: inout QUICPath) in path.snapshot } ?? heldCurrentPathState
+    }
 
     private(set) var initialMSS = Constants.initialMSS
     private(set) var pathPropertiesMTU = 0
@@ -324,7 +474,15 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     // before any measurement. nil means use the protocol default.
     private(set) var initialRTT: NetworkDuration?
 
-    var isPacing: Bool = false
+    /// Check to determine if packet pacing is enabled for the cuurent path after the connection goes into connected.
+    func isPacing(on path: borrowing QUICPath) -> Bool {
+        guard path.pathIdentifier == currentPathID, path.pacer.enabled,
+            state == .connected, !trafficManagementBackground
+        else {
+            return false
+        }
+        return path.ecnState.state == .capable || path.pacePackets
+    }
 
     // MARK: Logging
     public var qlogConfiguration: QLogConfiguration?
@@ -338,6 +496,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     // MARK: Flags
 
     private(set) var isServer = false
+    // Whether the peer chose a zero-length CID during the handshake, which it can never replace
+    var peerUsesZeroLengthCID = false
     private(set) var isCancelled = false
     var hasSentDataBlocked = false
     private(set) var versionReceived = false
@@ -357,8 +517,16 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     var hasAdvertisedMaxData = false
     private(set) var waitingForOutstandingKeepAliveAcks = false
     private(set) var tlsOptions: SwiftTLSProtocol.Options?
+    #if !NETWORK_STANDALONE
+    private var sessionStateUpdateHandler: (([UInt8], [UInt8]) -> Bool)?
+    #endif
     private(set) var testSendingShortPackets = false
     private(set) var migrationSupported = false
+    #if !NETWORK_EMBEDDED
+    var trafficAnalysis = TrafficAnalysisState()
+    #endif
+
+    private var pendOutboundData = false  // Don't immediately process application sends
 
     // false == IPv6, true == IPv4
     private(set) var initialAddressIsIPv4 = false
@@ -393,22 +561,26 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     // The error code and reason sent/received in an APPLICATION_CLOSE frame.
     public var applicationCloseError: QUICApplicationError?
     var receivedApplicationClose = false
+    #if NETWORK_PRIVATE
+    var privateStorage = QUICConnectionPrivateStorage()
+    #endif
 
     // The error to be reported to app when draining or
     // closing the connection.
     var errorToReport: NetworkError?
 
-    func withCurrentPath(_ block: (borrowing QUICPath) -> Void) {
-        guard let currentPath else { return }
-        block(currentPath)
+    /// Lends out the current path, in place, or returns `nil` if there is none or it is already being
+    /// borrowed. It does not look the path up in the entries.
+    func withCurrentPath<R: ~Copyable>(_ block: (inout QUICPath) -> R) -> R? {
+        guard let currentPathID else { return nil }
+        return withPath(currentPathID, block)
     }
 
-    func withCurrentPath(_ block: (borrowing QUICPath) -> Bool) -> Bool {
-        guard let currentPath else { return false }
-        return block(currentPath)
+    public convenience init(context: NetworkContext) {
+        self.init(context: context, in: &context.eventContext)
     }
 
-    public init(context: NetworkContext) {
+    public init(context: NetworkContext, in eventContext: inout NetworkContext.EventContext) {
         self.context = context
         self.logPrefixer = LogPrefixer("[C?]")
         self.packetParser = PacketParser(logPrefixer: self.logPrefixer)
@@ -419,13 +591,22 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         let dcid = QUICConnectionID(defaultServerCIDLength)
         originalDCID = dcid
         protector = Protector(isClient: true, destinationCID: dcid, logPrefixer: self.logPrefixer)
-        crypto = QUICCrypto(context: context)
+        crypto = QUICCrypto(context: context, in: &eventContext)
 
         self.recovery = Recovery(logPrefixer: self.logPrefixer)
         self.localTransportParameters = TransportParameters(logPrefixer: self.logPrefixer)
-        self.timer = Timer(logPrefixer: self.logPrefixer)
         self.ecn = ECN()
         self.stats = Statistics()
+        self.identifier = InstanceIdentifier(
+            eventManager: &self.eventManager,
+            in: &eventContext
+        )
+        self.timer = Timer(
+            identifier: self.identifier,
+            context: context,
+            timerReference: timerReference,
+            logPrefixer: logPrefixer
+        )
     }
 
     public func setup(
@@ -434,33 +615,69 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         parameters: Parameters?,
         path: PathProperties?
     ) throws(NetworkError) {
+        #if NETWORK_PRIVATE
+        self.privateStorage.setupFlowRegistration(path)
+        #endif
         self.isServer = parameters?.isServer ?? false
+        self.migration = Migration(isServer: isServer)
         self.logPrefixer.log.logPrefix = self.log.logPrefix
         self.initialInterface = path?.directInterface ?? nil
         self.logPrefixer.logIDString = ""
 
-        state.change(to: .idle, logIDString: logPrefixer.logIDString)
+        state = .idle
 
         // Setup metadata callbacks
         self.setMetadataHandlers()
 
-        self.timer = Timer(reference: self.reference, logPrefixer: logPrefixer)
-        let ackTimerID = timer.insert(description: "ACK") {
-            self.ack.timerFired(timeNow: .now)
-        }
-        self.ack = Ack(connection: self, timerID: ackTimerID, logPrefixer: logPrefixer)
+        // `setup` runs on the attach path, which deliberately does not carry the context
+        // state, so acquire it here to register the connection's timers.
+        fromExternal { eventContext in
+            let ackTimerID = timer.insert(
+                description: "ACK",
+                timerNow: self.now,
+                in: &eventContext
+            ) { firedAt, timerState in
+                self.fireDelayedAckTimer(at: firedAt, in: &timerState)
+            }
+            self.ack = Ack(connection: self, timerID: ackTimerID, logPrefixer: logPrefixer)
 
-        let recoveryTimerID = timer.insert(description: "Recovery") {
-            self.recovery.timerFired(timeNow: .now)
-        }
-        self.recovery = Recovery(
-            connection: self,
-            timerID: recoveryTimerID,
-            logPrefixer: logPrefixer
-        )
+            let recoveryTimerID = timer.insert(
+                description: "Recovery",
+                timerNow: self.now,
+                in: &eventContext
+            ) { firedAt, timerState in
+                self.fireRecoveryTimer(at: firedAt, in: &timerState)
+                if self.recovery.ptoLimitReached, !self.state.isTerminal {
+                    self.errorToReport = .posix(ETIMEDOUT)
+                    self.close(with: .noError, "PTO limit reached", in: &timerState)
+                }
+            }
+            self.recovery = Recovery(
+                connection: self,
+                timerID: recoveryTimerID,
+                logPrefixer: logPrefixer
+            )
 
-        migration.timerID = timer.insert(description: "Migration") {
-            self.migration.timerFired(connection: self)
+            migration.timerID = timer.insert(
+                description: "Migration",
+                timerNow: self.now,
+                in: &eventContext
+            ) { firedAt, timerState in
+                self.migration.timerFired(at: firedAt, connection: self, in: &timerState)
+            }
+
+            migration.pathRecoveryTimerID = timer.insert(
+                description: "Path recovery",
+                timerNow: self.now,
+                in: &eventContext
+            ) { _, timerState in
+                self.isPathRecoveryTimerArmed = false
+                if !self.state.isTerminal, self.applicationPendingItems.hasUnsentApplicationData {
+                    self.log.error("No usable path within the path recovery timeout, closing connection")
+                    self.errorToReport = .posix(ETIMEDOUT)
+                    self.close(with: .noError, "path recovery timeout", in: &timerState)
+                }
+            }
         }
 
         if let remote, case .address(let remoteAddress) = remote.type,
@@ -471,21 +688,30 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         if let path {
             pathPropertiesMTU = path.mtu
+            var headerLength = Constants.quicIPv6HeaderSize
+            if initialAddressIsIPv4 {
+                headerLength = Constants.quicIPv4HeaderSize
+            }
+            let derivedMTU = path.mtu - headerLength
+            if path.mtu > 0 && derivedMTU > Constants.initialMSS {
+                initialMSS = derivedMTU
+            }
         }
 
         if let parameters,
             let quicOptions = quicOptions(from: parameters, for: .allFlows),
             let protocolOptions = quicOptions.perProtocolOptions
         {
+            let quicConnectionOptions = protocolOptions.quicConnectionOptions
             self.logIDNumber = quicOptions.logIDNumber ?? 0
             var enableECN = true
             var enableECNEcho = true
             var enableL4s: Bool? = nil  // Default
-            enableECN = !protocolOptions.quicConnectionOptions.disableECN
-            enableECNEcho = !protocolOptions.quicConnectionOptions.disableECNEcho
-            enableL4s = protocolOptions.quicConnectionOptions.enableL4S
+            enableECN = !quicConnectionOptions.disableECN
+            enableECNEcho = !quicConnectionOptions.disableECNEcho
+            enableL4s = quicConnectionOptions.enableL4S
             if isServer {
-                retryEnabled = protocolOptions.quicConnectionOptions.retry
+                retryEnabled = quicConnectionOptions.retry
                 // Stateless Reset Token
                 let statelessResetToken = TransportParameter.statelessResetToken(
                     statelessResetToken: QUICStatelessResetToken()
@@ -493,64 +719,67 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 localTransportParameters.append(statelessResetToken)
             } else {
                 // A client can force version negotiation by setting the initial version to the negotiationPattern (0x?a?a?a?a)
-                if protocolOptions.quicConnectionOptions.forceVersionNegotiation {
+                if quicConnectionOptions.forceVersionNegotiation {
                     self.initialVersion = .negotiationPattern
                     log.info("Setting negotiation pattern")
                 }
             }
-            if let initialSCID = protocolOptions.quicConnectionOptions.initialSourceConnectionID {
+            if let initialSCID = quicConnectionOptions.initialSourceConnectionID {
                 initialSourceConnectionID = initialSCID
             }
-            if let statelessResetToken = protocolOptions.quicConnectionOptions
+            if let statelessResetToken = quicConnectionOptions
                 .initialStatelessResetToken
             {
                 initialStatelessResetToken = statelessResetToken
             }
             disableAutomaticNewConnectionIDs =
-                protocolOptions.quicConnectionOptions.disableAutomaticNewConnectionIDs
+                quicConnectionOptions.disableAutomaticNewConnectionIDs
             resendRejectedEarlyDataAutomatically =
-                protocolOptions.quicConnectionOptions.resendRejectedEarlyDataAutomatically
-            if protocolOptions.quicConnectionOptions.keepaliveCount > 0 {
-                maxKeepaliveCount = Int(protocolOptions.quicConnectionOptions.keepaliveCount)
+                quicConnectionOptions.resendRejectedEarlyDataAutomatically
+            if quicConnectionOptions.keepaliveCount > 0 {
+                maxKeepaliveCount = Int(quicConnectionOptions.keepaliveCount)
+            }
+            maxPTODuration = quicConnectionOptions.maxPTODuration
+            pathRecoveryTimeout = quicConnectionOptions.pathRecoveryTimeout
+
+            allowPMTUD = quicConnectionOptions.pmtud
+            pmtudIgnoreCost = quicConnectionOptions.pmtudIgnoreCost
+            pmtudInterval = quicConnectionOptions.pmtudUpdateInterval
+
+            // RFC 9000 - 14.1. Initial Datagram Size
+            // Datagrams containing Initial packets MAY exceed 1200 bytes if the sender
+            // believes that the network path and peer both support the size that it chooses
+            let requestedInitialPacketSize = Int(quicConnectionOptions.initialPacketSize)
+            if requestedInitialPacketSize > 0 {
+                initialMSS = requestedInitialPacketSize
             }
 
-            allowPMTUD = protocolOptions.quicConnectionOptions.pmtud
-            pmtudIgnoreCost = protocolOptions.quicConnectionOptions.pmtudIgnoreCost
-            pmtudInterval = protocolOptions.quicConnectionOptions.pmtudUpdateInterval
+            initialRTT = quicConnectionOptions.initialRTT
 
-            initialRTT = protocolOptions.quicConnectionOptions.initialRTT
-
-            pacingEnabled = protocolOptions.quicConnectionOptions.enablePacing
+            pacingEnabled = quicConnectionOptions.enablePacing
 
             testSendingShortPackets =
-                protocolOptions.quicConnectionOptions.testSendingShortPackets
+                quicConnectionOptions.testSendingShortPackets
 
-            forceUnsupportedClientVersion = protocolOptions.quicConnectionOptions.forceUnsupportedClientVersion
+            #if !NETWORK_EMBEDDED
+            trafficAnalysis.configure(quicConnectionOptions.trafficAnalysisDefenses)
+            #endif
 
-            qlogConfiguration = protocolOptions.quicConnectionOptions.qlogConfiguration
+            forceUnsupportedClientVersion = quicConnectionOptions.forceUnsupportedClientVersion
+
+            qlogConfiguration = quicConnectionOptions.qlogConfiguration
 
             datagramUseQuarterStreamID =
-                protocolOptions.quicConnectionOptions.datagramQuarterStreamID
-            datagramUseContextID = protocolOptions.quicConnectionOptions.datagramContextID
-            datagramEnableFlowID = protocolOptions.quicConnectionOptions.datagramEnableFlowID
+                quicConnectionOptions.datagramQuarterStreamID
+            datagramUseContextID = quicConnectionOptions.datagramContextID
+            datagramEnableFlowID = quicConnectionOptions.datagramEnableFlowID
 
             maximumConcurrentBidirectionalStreams =
-                protocolOptions.quicConnectionOptions.maximumConcurrentBidirectionalStreams
+                quicConnectionOptions.maximumConcurrentBidirectionalStreams
             maximumConcurrentUnidirectionalStreams =
-                protocolOptions.quicConnectionOptions.maximumConcurrentUnidirectionalStreams
+                quicConnectionOptions.maximumConcurrentUnidirectionalStreams
 
-            if let currentPath {
-                currentPath.pacePackets = pacingEnabled
-                if let initialRTT {
-                    currentPath.rtt.setInitialRTT(initialRTT)
-                }
-                currentPath.setupL4SState(l4sEnabled: enableL4s)
-                if currentPath.l4sEnabled && QUICPreferences.shared.ackCompressionEnabled {
-                    // Disable ACK compression when L4S is enabled.
-                    ack.disableAckCompression = true
-                }
-            }
-            if !protocolOptions.quicConnectionOptions.disableSpinBit {
+            if !quicConnectionOptions.disableSpinBit {
                 // RFC9000: "Even when the spin bit is not disabled by
                 // the administrator, endpoints MUST disable their use
                 // of the spin bit for a random selection of at least
@@ -568,19 +797,29 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             } else {
                 // The application has asked us to disable the spin bit.
                 spinBitEnabled = false
-                initialSpinValue = protocolOptions.quicConnectionOptions.spinBitValue
+                initialSpinValue = quicConnectionOptions.spinBitValue
             }
             // Setup ECN
             ecn = ECN(
                 echoEnabled: enableECNEcho,
                 markingEnabled: enableECN,
                 l4sEnabled: enableL4s,
-                connection: self,
                 logPrefixer: self.logPrefixer
             )
             setupLocalTransportParameters(quicOptions: quicOptions)
 
             tlsOptions = quicOptions.tlsOptions
+            #if !NETWORK_STANDALONE
+            if let tlsState = quicConnectionOptions.tlsState {
+                tlsOptions?.sessionState = tlsState
+            }
+            if let quicState = quicConnectionOptions.quicState {
+                tlsOptions?.resumedQUICTransportParameters = quicState
+            }
+            sessionStateUpdateHandler = { quicState, tlsState in
+                quicConnectionOptions.executeSessionStateUpdateBlock(quicState: quicState, tlsState: tlsState)
+            }
+            #endif
         }
         #if QlogOutput
         // There are 2 ways to setup a Qlog directory, one through the configuration and one through Preferences
@@ -589,8 +828,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
         // Only setup qlog if the directory is set
         if let qlogConfiguration {
-            self.qLog = QLog(configuration: qlogConfiguration)
-            log.info("qlog setup with configuration: \(qlogConfiguration)")
+            self.qLog = QLog(configuration: qlogConfiguration, context: context)
+            log.info("QLog setup with configuration: \(qlogConfiguration)")
         }
         #endif
         log.info("Setup QUIC connection (spin bit \(spinBitEnabled ? "enabled" : "disabled"))")
@@ -612,23 +851,44 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
 
         if protocolOptions.isDatagram {
-            guard let datagramFlow = secondaryFlow(for: flowID) else {
+            let didSetup: Void? = performOnDatagramFlow(flowID) { (datagramFlow: inout SecondaryFlow) in
+                setupNewDatagramFlow(&datagramFlow, with: protocolOptions)
+            }
+            guard didSetup != nil else {
                 throw NetworkError.posix(ENOENT)
             }
-            setupNewDatagramFlow(datagramFlow, with: protocolOptions)
         } else {
-            guard let stream = flow(for: flowID) else {
+            guard hasFlow(flowID) else {
                 throw NetworkError.posix(ENOENT)
             }
-            setupNewOutboundStream(stream, with: protocolOptions)
+            setupNewOutboundStream(flow: flowID, with: protocolOptions)
+        }
+    }
+
+    // Path events carry the path's addresses, so keep them from when the path is added.
+    public func setup(
+        path pathID: MultiplexingPathIdentifier,
+        remote: Endpoint?,
+        local: Endpoint?,
+        parameters: Parameters?,
+        path: PathProperties?
+    ) throws(NetworkError) {
+        let found: Void? = withPath(pathID) { (quicPath: inout QUICPath) in
+            quicPath.localEndpoint = local
+            quicPath.remoteEndpoint = remote
+        }
+        guard found != nil else {
+            throw NetworkError.posix(ENOENT)
         }
     }
 
     deinit {
+        // Any streams still here were never detached. Give back what they hold.
+        multiplexedFlows.forEachFlow { $0.releaseResources() }
         self.qLog = nil
     }
 
-    func setMSS(_ newMSS: Int, on path: QUICPath) {
+    func setMSS(_ newMSS: Int, on path: inout QUICPath) {
         if _slowPath(newMSS < Constants.initialMSS) {
             path.mss = Constants.initialMSS
         } else if path.maximumMSS > Constants.initialMSS && newMSS > path.maximumMSS {
@@ -639,21 +899,35 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             path.mss = newMSS
         }
         path.congestionControlMSSChanged(mss: path.mss)
-        if path == currentPath {
-            applyToAllSecondaryFlows { datagramFlow in
+        holdStateIfCurrent(path)
+        if path.pathIdentifier == currentPathID {
+            applyToAllSecondaryFlows { (datagramFlow: inout SecondaryFlow) in
                 datagramFlow.updateUsableDatagramFrameSize(connection: self, path: path)
             }
         }
     }
 
-    func setInitialMSS(on path: QUICPath) {
-        setMSS(initialMSS, on: path)
+    func setInitialMSS(on path: inout QUICPath) {
+        setMSS(initialMSS, on: &path)
     }
 
-    func updateMaxBidirectionalStreamsFromApplication(_ maximumStreams: Int) {
+    // Applies the connection's L4S setting to a path. Must run after `path.set()`, since the
+    // path's `setup()` replaces the pacer and congestion control that this configures.
+    func setupL4S(on path: inout QUICPath) {
+        path.setupL4SState(l4sEnabled: ecn.useECT1)
+        if path.l4sEnabled && QUICPreferences.shared.ackCompressionEnabled {
+            // Disable ACK compression when L4S is enabled.
+            ack.disableAckCompression = true
+        }
+    }
+
+    func updateMaxBidirectionalStreamsFromApplication(
+        _ maximumStreams: Int,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         let newMaxStreams = max(maximumStreams, self.bidirectionalStreams.localMaxStreams)
         if newMaxStreams > Constants.maxStreamLimit {
-            self.close(with: .streamLimitError, "MAX_STREAMS value over limit")
+            self.close(with: .streamLimitError, "MAX_STREAMS value over limit", in: &eventContext)
             self.log.error("Received MAX_STREAMS value too large: \(maximumStreams)")
             return
         }
@@ -668,14 +942,16 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
         self.sendMaxStreamsBidirectional()
 
-        // Trigger sending, since this is an otherwise external event
-        self.sendFrames()
+        self.sendFrames(in: &eventContext)
     }
 
-    func updateMaxUnidirectionalStreamsFromApplication(_ maximumStreams: Int) {
+    func updateMaxUnidirectionalStreamsFromApplication(
+        _ maximumStreams: Int,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         let newMaxStreams = max(maximumStreams, self.unidirectionalStreams.localMaxStreams)
         if newMaxStreams > Constants.maxStreamLimit {
-            self.close(with: .streamLimitError, "MAX_STREAMS value over limit")
+            self.close(with: .streamLimitError, "MAX_STREAMS value over limit", in: &eventContext)
             self.log.error("Received MAX_STREAMS value too large: \(maximumStreams)")
             return
         }
@@ -690,8 +966,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
         self.sendMaxStreamsUnidirectional()
 
-        // Trigger sending, since this is an otherwise external event
-        self.sendFrames()
+        self.sendFrames(in: &eventContext)
     }
 
     func setMetadataHandlers() {
@@ -700,19 +975,33 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         #if !NETWORK_EMBEDDED
         // Setup the local_max_streams_bidirectional_handler
+        // These metadata handlers are invoked by the application, so they are genuine entry
+        // points into the stack and acquire the event context here.
         self.connectionMetadata.setLocalMaxStreamsBidirectional { maxStreams in
-            self.updateMaxBidirectionalStreamsFromApplication(Int(maxStreams))
+            self.fromExternal { eventContext in
+                self.updateMaxBidirectionalStreamsFromApplication(Int(maxStreams), in: &eventContext)
+            }
         }
 
         self.connectionMetadata.setLocalMaxStreamsUnidirectional { (maxStreams: UInt64) in
-            self.updateMaxUnidirectionalStreamsFromApplication(Int(maxStreams))
+            self.fromExternal { eventContext in
+                self.updateMaxUnidirectionalStreamsFromApplication(Int(maxStreams), in: &eventContext)
+            }
         }
 
         self.connectionMetadata.setKeepalive { (keepaliveSeconds: UInt16) in
-            if keepaliveSeconds == Constants.defaultKeepaliveValue {
-                self.keepaliveConfigure(duration: Constants.defaultKeepaliveDuration)
-            } else {
-                self.keepaliveConfigure(duration: .seconds(keepaliveSeconds))
+            self.fromExternal { eventContext in
+                if keepaliveSeconds == Constants.defaultKeepaliveValue {
+                    self.keepaliveConfigure(
+                        duration: Constants.defaultKeepaliveDuration,
+                        in: &eventContext
+                    )
+                } else {
+                    self.keepaliveConfigure(
+                        duration: .seconds(keepaliveSeconds),
+                        in: &eventContext
+                    )
+                }
             }
         }
 
@@ -748,24 +1037,28 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         #endif
     }
 
-    func unsetMetadataHandlers() {
+    func unsetMetadataHandlers(
+        on metadata: QUICConnectionProtocol.QUICConnectionMetadata? = nil
+    ) {
         #if !NETWORK_EMBEDDED
+        let metadata = metadata ?? self.connectionMetadata
         // Explicitly break any strongly captured references to self from setMetadataHandlers
-        self.connectionMetadata.setKeepaliveHandler = nil
-        self.connectionMetadata.getKeepaliveHandler = nil
-        self.connectionMetadata.setLocalMaxStreamsBidirectionalHandler = nil
-        self.connectionMetadata.setLocalMaxStreamsUnidirectionalHandler = nil
-        self.connectionMetadata.getLocalMaxStreamsBidirectionalHandler = nil
-        self.connectionMetadata.getLocalMaxStreamsUnidirectionalHandler = nil
-        self.connectionMetadata.getRemoteMaxStreamsBidirectionalHandler = nil
-        self.connectionMetadata.getRemoteMaxStreamsUnidirectionalHandler = nil
-        self.connectionMetadata.getLocalConnectionIDsHandler = nil
+        metadata.setKeepaliveHandler = nil
+        metadata.getKeepaliveHandler = nil
+        metadata.setLocalMaxStreamsBidirectionalHandler = nil
+        metadata.setLocalMaxStreamsUnidirectionalHandler = nil
+        metadata.getLocalMaxStreamsBidirectionalHandler = nil
+        metadata.getLocalMaxStreamsUnidirectionalHandler = nil
+        metadata.getRemoteMaxStreamsBidirectionalHandler = nil
+        metadata.getRemoteMaxStreamsUnidirectionalHandler = nil
+        metadata.getLocalConnectionIDsHandler = nil
         #endif
     }
 
     func validateRemoteTransportParametersUpdate(
         fromEarlyData old: TransportParameters,
-        updated new: TransportParameters
+        updated new: TransportParameters,
+        in eventContext: inout NetworkContext.EventContext
     ) {
         guard earlyDataAccepted else { return }
 
@@ -788,7 +1081,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             log.error(
                 "Server reduced active_connection_id_limit from \(oldCIDLimit) to \(newCIDLimit)"
             )
-            close(with: .protocolViolation, "Server reduced active_connection_id_limit")
+            close(with: .protocolViolation, "Server reduced active_connection_id_limit", in: &eventContext)
             return
         }
 
@@ -798,7 +1091,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             log.error(
                 "Server reduced initial_max_data from \(oldInitialMaxData) to \(newInitialMaxData)"
             )
-            close(with: .protocolViolation, "Server reduced initial_max_data")
+            close(with: .protocolViolation, "Server reduced initial_max_data", in: &eventContext)
             return
         }
 
@@ -808,7 +1101,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             log.error(
                 "Server reduced initial_max_stream_data_bidi_local from \(oldInitialMaxStreamDataBidiLocal) to \(newInitialMaxStreamDataBidiLocal)"
             )
-            close(with: .protocolViolation, "Server reduced initial_max_stream_data_bidi_local")
+            close(with: .protocolViolation, "Server reduced initial_max_stream_data_bidi_local", in: &eventContext)
             return
         }
 
@@ -822,7 +1115,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             log.error(
                 "Server reduced initial_max_stream_data_bidi_remote from \(oldInitialMaxStreamDataBidiRemote) to \(newInitialMaxStreamDataBidiRemote)"
             )
-            close(with: .protocolViolation, "Server reduced initial_max_stream_data_bidi_remote")
+            close(with: .protocolViolation, "Server reduced initial_max_stream_data_bidi_remote", in: &eventContext)
             return
         }
 
@@ -832,7 +1125,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             log.error(
                 "Server reduced initial_max_stream_data_uni from \(oldInitialMaxStreamDataUni) to \(newInitialMaxStreamDataUni)"
             )
-            close(with: .protocolViolation, "Server reduced initial_max_stream_data_uni")
+            close(with: .protocolViolation, "Server reduced initial_max_stream_data_uni", in: &eventContext)
             return
         }
 
@@ -842,7 +1135,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             log.error(
                 "Server reduced initial_max_streams_bidi from \(oldInitialMaxStreamsBidi) to \(newInitialMaxStreamsBidi)"
             )
-            close(with: .protocolViolation, "Server reduced initial_max_streams_bidi")
+            close(with: .protocolViolation, "Server reduced initial_max_streams_bidi", in: &eventContext)
             return
         }
 
@@ -852,24 +1145,44 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             log.error(
                 "Server reduced initial_max_streams_uni from \(oldInitialMaxStreamsUni) to \(newInitialMaxStreamsUni)"
             )
-            close(with: .protocolViolation, "Server reduced initial_max_streams_uni")
+            close(with: .protocolViolation, "Server reduced initial_max_streams_uni", in: &eventContext)
             return
         }
     }
+
+    #if !NETWORK_STANDALONE
+    /// Pairs each ticket with the transport parameters it may resume with.
+    func reportSessionTickets(_ tickets: [[UInt8]]) {
+        guard let handler = sessionStateUpdateHandler,
+            let remoteTransportParameters,
+            !remoteTransportParametersForEarlyData,
+            let quicState = try? remoteTransportParameters.serialize(forEarlyData: true)
+        else {
+            return
+        }
+        for ticket in tickets {
+            if !handler(quicState, ticket) {
+                return
+            }
+        }
+    }
+    #endif
 
     // Set the remote transport parameter values, received as part of the TLS handshake
     // Validation and application to the connection occurs later, when
     // applyRemoteTransportParameters() is called after the handshake completes
     func setRemoteTransportParameters(
         _ remoteTransportParameters: TransportParameters,
-        earlyData: Bool
+        earlyData: Bool,
+        in eventContext: inout NetworkContext.EventContext
     ) {
         if remoteTransportParametersForEarlyData, !earlyData,
             let fromEarlyData = self.remoteTransportParameters
         {
             validateRemoteTransportParametersUpdate(
                 fromEarlyData: fromEarlyData,
-                updated: remoteTransportParameters
+                updated: remoteTransportParameters,
+                in: &eventContext
             )
         }
 
@@ -880,7 +1193,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     // Application and validation of the parameters occurs here. This checks that
     // the transport parameter values match the connection values (CIDs, etc),
     // and updates state on the connection
-    func applyRemoteTransportParameters(_ remoteTransportParameters: TransportParameters) {
+    func applyRemoteTransportParameters(
+        _ remoteTransportParameters: TransportParameters,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         // An endpoint MUST treat any of the following as a connection
         // error of type PROTOCOL_VIOLATION:
         //
@@ -896,10 +1212,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         // parameters and the value sent in the corresponding Destination or
         // Source Connection ID fields of Initial packets.
         guard let initialSCID = remoteTransportParameters[.initialSCID],
-            initialSCID.connectionID == self.currentPath?.dcid
+            initialSCID.connectionID == self.withCurrentPath({ (path: inout QUICPath) in path.dcid }) ?? nil
         else {
             log.error("Missing/invalid initial SCID")
-            close(with: .protocolViolation, "missing/invalid initial SCID TP")
+            close(with: .protocolViolation, "missing/invalid initial SCID TP", in: &eventContext)
             return
         }
 
@@ -908,7 +1224,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 originalDCID.connectionID == self.originalDCID
             else {
                 log.error("Missing/invalid original DCID")
-                close(with: .protocolViolation, "missing/invalid original DCID TP")
+                close(with: .protocolViolation, "missing/invalid original DCID TP", in: &eventContext)
                 return
             }
 
@@ -916,13 +1232,13 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             if retryReceived {
                 guard let retrySCID, retrySCID.connectionID == self.retrySCID else {
                     log.error("Missing/invalid RETRY SCID TP")
-                    close(with: .protocolViolation, "missing/invalid RETRY SCID TP")
+                    close(with: .protocolViolation, "missing/invalid RETRY SCID TP", in: &eventContext)
                     return
                 }
             } else {
                 guard retrySCID == nil else {
                     log.error("RETRY SCID TP without receiving a RETRY")
-                    close(with: .protocolViolation, "RETRY SCID TP without receiving a RETRY")
+                    close(with: .protocolViolation, "RETRY SCID TP without receiving a RETRY", in: &eventContext)
                     return
                 }
             }
@@ -942,18 +1258,15 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 || remoteTransportParameters[.statelessResetToken] != nil)
         {
             log.error("Client sent invalid transport parameters")
-            close(with: .transportParameterError, "invalid TP: ODCID/ISCID/SRT/PA")
+            close(with: .transportParameterError, "invalid TP: ODCID/ISCID/SRT/PA", in: &eventContext)
             return
         }
 
         // The peer's max_ack_delay is stored in the RTT struct where it's most
         // often used.
-        if let remoteMaxAckDelay = remoteTransportParameters[.maxAckDelay] {
-            currentPath?.rtt.remoteMaxAckDelay = .milliseconds(remoteMaxAckDelay.value)
-        } else {
-            currentPath?.rtt.remoteMaxAckDelay = .milliseconds(
-                TransportParameter.defaultValue(forType: .maxAckDelay)!
-            )
+        let remoteMaxAckDelay = remoteTransportParameters[.maxAckDelay]?.duration ?? Ack.defaultMaxDelay
+        _ = withCurrentPath { (path: inout QUICPath) in
+            path.rtt.remoteMaxAckDelay = remoteMaxAckDelay
         }
 
         if let ackDelayExponent = remoteTransportParameters[.ackDelayExponent] {
@@ -1039,7 +1352,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
     }
 
-    func setCIDsOnLocalTransportParameters(path: QUICPath) {
+    func setCIDsOnLocalTransportParameters(path: borrowing QUICPath) {
         if let scid = path.scid {
             let initialSCIDParam = TransportParameter.initialSCID(connectionID: scid)
             localTransportParameters.append(initialSCIDParam)
@@ -1138,7 +1451,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         if let qLog {
             qLog.parametersSet(
                 owner: owner,
-                transportParameters: transportParameters
+                transportParameters: transportParameters,
+                timestamp: self.now
             )
         }
         #endif
@@ -1242,7 +1556,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         )
     }
 
-    public func connect() {
+    public func connect(in eventContext: inout NetworkContext.EventContext) {
         log.debug(
             "Received connection start (isServer: \(self.isServer))"
         )
@@ -1252,7 +1566,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         defer {
             deferClosing = false
             if closeError != nil {
-                close()
+                close(in: &eventContext)
             }
         }
 
@@ -1292,22 +1606,31 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
 
         // Set up the initial path
-        if currentPath == nil, let initialPath = self.somePath {
-            initialPath.pacePackets = pacingEnabled
-            initialPath.set(interface: self.initialInterface, priority: 0, isInitial: true)
-            log.info("Packet Pacing is \(initialPath.pacePackets ? "enabled" : "disabled")")
-            do {
-                try localCIDs.insertInitialConnectionID(scid, token: statelessResetToken)
-            } catch {
-                // Not a fatal error; duplicates are not a problem for the protocol
-                log.error("Error inserting initial local CID: \(error)")
+        if currentPathID == nil, let initialPathID = self.somePathIdentifier {
+            _ = withPathWork(initialPathID, replayingSendsIn: &eventContext) {
+                (initialPath: inout QUICPath, eventContext) in
+                initialPath.pacePackets = pacingEnabled
+                if let initialRTT {
+                    initialPath.rtt.setInitialRTT(initialRTT)
+                }
+                initialPath.set(interface: self.initialInterface, priority: 0, isInitial: true)
+                setupL4S(on: &initialPath)
+                log.info("Packet Pacing is \(initialPath.pacePackets ? "enabled" : "disabled")")
+                do {
+                    try localCIDs.insertInitialConnectionID(scid, token: statelessResetToken)
+                } catch {
+                    // Not a fatal error; duplicates are not a problem for the protocol
+                    log.error("Error inserting initial local CID: \(error)")
+                }
+                initialPath.setSCID(scid)
+                if !isServer {
+                    initialPath.assignDCID(originalDCID, in: &eventContext)
+                }
+                setInitialMSS(on: &initialPath)
+                // The path becomes the current one once it is set up. Sends that waited for it are replayed
+                // after this, so they find it.
+                currentPathID = initialPathID
             }
-            initialPath.setSCID(scid)
-            if !isServer {
-                initialPath.assignDCID(originalDCID)
-            }
-            setInitialMSS(on: initialPath)
-            currentPath = initialPath
         }
 
         if isServer {
@@ -1316,48 +1639,48 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         } else {
             if state == .idle {
                 // Record handshake start time start
-                handshakeStartTime = .now
+                handshakeStartTime = self.now
 
                 // Start idle timer to terminate unresponded to connection
-                guard clientStartIdleTimer() else {
+                guard clientStartIdleTimer(in: &eventContext) else {
                     log.error("Unable to start idle timer")
-                    deliverDisconnectedEvent(flow: .allFlows, error: NetworkError.posix(EINVAL))
+                    deliverDisconnectedEvent(flow: .allFlows, error: NetworkError.posix(EINVAL), in: &eventContext)
                     return
                 }
 
                 signpostConnectInterval = QUICSignpost.connectBegin(id: signpostID)
 
-                withCurrentPath { path in
+                _ = withCurrentPath { (path: inout QUICPath) in
                     setCIDsOnLocalTransportParameters(path: path)
                 }
-                guard let tlsOptions, crypto.start(with: self, tlsOptions: tlsOptions) else {
+                guard let tlsOptions, crypto.start(with: self, tlsOptions: tlsOptions, in: &eventContext) else {
                     log.error("Client failed to start TLS")
-                    deliverDisconnectedEvent(flow: .allFlows, error: NetworkError.posix(EINVAL))
+                    deliverDisconnectedEvent(flow: .allFlows, error: NetworkError.posix(EINVAL), in: &eventContext)
                     return
                 }
 
                 // Clients will go from .idle to .initialSent when the crypto has started and
                 // sends the first packet
-                state.change(to: .initialSent, logIDString: logPrefixer.logIDString)
+                state = .initialSent
             }
         }
-        // Note: any sendFrames() is triggered from crypto, if necessary
+        // Note: any sendFrames(in: &eventContext) is triggered from crypto, if necessary
     }
 
-    func clientStartIdleTimer() -> Bool {
+    func clientStartIdleTimer(in eventContext: inout NetworkContext.EventContext) -> Bool {
         precondition(
             !isServer,
             "must only be called when acting as a client. Server connections start when clientHello is received."
         )
-        return _startIdleTimer()
+        return _startIdleTimer(in: &eventContext)
     }
 
-    func serverStartIdleTimer() -> Bool {
+    func serverStartIdleTimer(in eventContext: inout NetworkContext.EventContext) -> Bool {
         precondition(isServer, "must only be called when acting as a server.")
-        return _startIdleTimer()
+        return _startIdleTimer(in: &eventContext)
     }
 
-    private func _startIdleTimer() -> Bool {
+    private func _startIdleTimer(in eventContext: inout NetworkContext.EventContext) -> Bool {
         let value = localTransportParameters.intValue(.maxIdleTimeout)
         if value > 0 {
             idleTimeout = .milliseconds(value)
@@ -1369,15 +1692,17 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         idleTimerID = timer.insert(
             description: "Idle timeout",
-            fromNow: idleTimeout
-        ) {
-            self.idleTimeoutFired()
+            fromNow: idleTimeout,
+            timerNow: self.now,
+            in: &eventContext
+        ) { firedAt, timerState in
+            self.idleTimeoutFired(firedAt: firedAt, in: &timerState)
         }
 
         guard let idleTimerID else {
             let reason = "Failed to start idle timer"
             log.fault(reason)
-            close(with: .internalError, reason)
+            close(with: .internalError, reason, in: &eventContext)
             return false
         }
 
@@ -1407,13 +1732,12 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
     }
 
-    func idleTimeoutFired() {
+    func idleTimeoutFired(firedAt now: NetworkClock.Instant, in eventContext: inout NetworkContext.EventContext) {
         // Assumption: Timer will not be active unless:
         //   - server: initial packet received
         //   - client: initial packet sent
 
         // Check when the last activity was recorded
-        let now = NetworkClock.Instant.now
         guard now >= lastPacketReceivedTimestamp else {
             log.fault("Now should not be less than lastPacketReceivedTimestamp")
             return
@@ -1430,7 +1754,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     timer.reschedule(
                         identifier: idleTimerID,
                         fromNow: sleepDuration,
-                        timerNow: self.now
+                        timerNow: now,
+                        in: &eventContext
                     )
                 }
                 return
@@ -1442,31 +1767,47 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         )
 
         // No packets need to be sent when the idle timeout fires.
-        close(sendCloseFrame: false)
+        close(sendCloseFrame: false, in: &eventContext)
     }
 
-    public func connect(flow flowID: MultiplexedFlowIdentifier) {
+    func canConnectDuringEarlyData(flow flowID: MultiplexedFlowIdentifier) -> Bool {
+        guard !isServer, earlyDataSignalled, !hasSecondaryFlow(flowID) else { return false }
+        return withFlow(flowID) { (stream: inout Flow) in stream.streamID != nil } ?? false
+    }
+
+    public func connect(flow flowID: MultiplexedFlowIdentifier, in eventContext: inout NetworkContext.EventContext) {
         log.debug(
             "Received connection start on flow \(flowID.debugDescription) (isServer: \(self.isServer))"
         )
         // For streams (not datagram flows), ensure the stream isn't pending
-        if secondaryFlow(for: flowID) == nil {
+        if !hasSecondaryFlow(flowID) {
             // If this is a QUICStream then make sure its not in a pending state
-            guard let stream = flow(for: flowID), !stream.pendingStart else {
+            guard let pendingStart = withFlow(flowID, { (stream: inout Flow) in stream.pendingStart }),
+                !pendingStart
+            else {
                 log.error(
                     "Flow \(flowID.debugDescription) cannot go connected because it is pending (isServer: \(self.isServer))"
                 )
                 return
             }
         }
-        deliverConnectedEvent(flow: flowID)
+        deliverConnectedEvent(flow: flowID, in: &eventContext)
     }
 
-    public func teardown() {
-        close()
+    public func teardown(in eventContext: inout NetworkContext.EventContext) {
+        close(in: &eventContext)
     }
 
-    public func disconnect(error: NetworkError?) {
+    /// Tears down a connection built outside a protocol stack, for tests only.
+    public func destroyFromExternalTest() {
+        fromExternal { eventContext in
+            teardown(in: &eventContext)
+            destroyAllPaths(in: &eventContext)
+            unregisterEventManager(in: &eventContext)
+        }
+    }
+
+    public func disconnect(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
         if let error {
             if closeError == nil, let transportError = error.quicTransportError {
                 closeError = QUICTransportError(transportError, error.description)
@@ -1479,19 +1820,19 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 )
             }
         }
-        close()
+        close(in: &eventContext)
     }
 
-    public func teardown(flow: MultiplexedFlowIdentifier) {
-        disconnect(flow: flow, direction: .both)
+    public func teardown(flow: MultiplexedFlowIdentifier, in eventContext: inout NetworkContext.EventContext) {
+        disconnect(flow: flow, direction: .both, in: &eventContext)
     }
 
-    public func disconnect(flow: MultiplexedFlowIdentifier, error: NetworkError?) {
-        disconnect(flow: flow, direction: .both, error: error)
-    }
-
-    func outboundDataFinished(flow: MultiplexedFlowIdentifier) {
-        disconnect(flow: flow, direction: .outbound)
+    public func disconnect(
+        flow: MultiplexedFlowIdentifier,
+        error: NetworkError?,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        disconnect(flow: flow, direction: .both, error: error, in: &eventContext)
     }
 
     enum FlowStopDirection {
@@ -1503,100 +1844,266 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     func disconnect(
         flow flowID: MultiplexedFlowIdentifier,
         direction: FlowStopDirection,
-        error: NetworkError? = nil
+        error: NetworkError? = nil,
+        in eventContext: inout NetworkContext.EventContext
     ) {
         log.debug(
             "Stopping flow \(flowID.debugDescription) (direction: \(direction))"
         )
 
-        if let error, let applicationError = error.quicApplicationError,
-            let stream = flow(for: flowID)
-        {
-            switch direction {
-            case .inbound:
-                stream.inboundApplicationError = UInt64(applicationError)
-            case .outbound:
-                stream.outboundApplicationError = UInt64(applicationError)
-            case .both:
-                stream.inboundApplicationError = UInt64(applicationError)
-                stream.outboundApplicationError = UInt64(applicationError)
-            }
+        let stopped: Void? = performOnStream(flowID, in: &eventContext) {
+            (stream: inout Flow, ctx: inout NetworkContext.EventContext) in
+            disconnect(stream: &stream, direction: direction, error: error, in: &ctx)
         }
-        if let stream = flow(for: flowID) {
-            switch direction {
-            case .both:
-                handleStopRead(for: stream)
-                stream.writeClosed = handleStopWrite(for: stream)
-                stream.readClosed = true
-            case .inbound:
-                handleStopRead(for: stream)
-                stream.readClosed = true
-            case .outbound:
-                stream.writeClosed = handleStopWrite(for: stream)
-            }
-            if stream.readClosed, stream.writeClosed {
-                stream.close(errorCode: nil)
-                stream.log.debug("Closed stream")
+        if stopped == nil {
+            if hasSecondaryFlow(flowID) {
+                deliverDisconnectedEvent(flow: flowID, error: nil, in: &eventContext)
             } else {
-                stream.log.debug(
-                    "stream.readClosed \(stream.readClosed), stream.writeClosed \(stream.writeClosed)"
-                )
-
+                log.error("No stream for \(flowID), cannot close")
             }
-        } else if let _ = secondaryFlow(for: flowID) {
-            deliverDisconnectedEvent(flow: flowID, error: nil)
-        } else {
-            log.error("No stream for \(flowID), cannot close")
-        }
 
-        if state == .connected {
-            //  Possibly send CONNECTION_CLOSE, STOP_SENDING and/or RESET_STREAM, STREAM FIN
-            sendFrames()
+            if state == .connected {
+                //  Possibly send CONNECTION_CLOSE, STOP_SENDING and/or RESET_STREAM, STREAM FIN
+                sendFrames(in: &eventContext)
+            }
         }
     }
 
-    public func serviceReceivedDatagrams(path pathID: MultiplexingPathIdentifier) {
-        let inboundInterval = QUICSignpost.inboundStarting(id: signpostID)
-
-        // Save a timestamp to avoid calculating `now` again during processing
-        currentInboundReceiveTimestamp = .now
-
-        // Start anew with pendingItems
-        // Detect if any received packet contains a QUIC Frame that unblocks
-        // all streams, such as a new MAX_DATA. Includes setting
-        // triggerAllStreamsUnblocked = false
-        initialPendingItems.inboundStarting()
-        handshakePendingItems.inboundStarting()
-        applicationPendingItems.inboundStarting()
-
-        // Tell recovery that a batch of packets is starting to be processed; suppress timer updates.
-        // Ending recovery is deferred until servicing is done.
-        recovery.startBatch()
-        defer {
-            recovery.endBatch(connection: self)
-            currentInboundReceiveTimestamp = nil
-        }
-
-        if !pendingReassemblyDequeue.isEmpty {
-            log.fault("Pending Reassembly Dequeue is not empty")
-        }
-
-        accessReceivedDatagrams(path: pathID) { datagrams in
-            while let frame = datagrams.popFirst() {
-                handleInbound(frame: frame, from: pathID)
+    // Stops one or both directions of a stream that is already borrowed from the flow table.
+    func disconnect(
+        stream: inout Flow,
+        direction: FlowStopDirection,
+        error: NetworkError? = nil,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        if let error, let applicationError = error.quicApplicationError {
+            switch direction {
+            case .inbound:
+                stream.inboundApplicationError = UInt64(applicationError)
+            case .outbound:
+                stream.outboundApplicationError = UInt64(applicationError)
+            case .both:
+                stream.inboundApplicationError = UInt64(applicationError)
+                stream.outboundApplicationError = UInt64(applicationError)
             }
         }
+        switch direction {
+        case .both:
+            handleStopRead(for: &stream)
+            stream.writeClosed = handleStopWrite(for: &stream)
+            stream.readClosed = true
+        case .inbound:
+            handleStopRead(for: &stream)
+            stream.readClosed = true
+        case .outbound:
+            stream.writeClosed = handleStopWrite(for: &stream)
+        }
+        if stream.readClosed, stream.writeClosed {
+            stream.close(errorCode: nil, in: &eventContext)
+            stream.log.debug("Closed stream")
+        } else {
+            stream.log.debug(
+                "stream.readClosed \(stream.readClosed), stream.writeClosed \(stream.writeClosed)"
+            )
 
-        // Note: inboundStopping() triggers any sendFrames*() as necessary due
-        // to this external event
-        QUICSignpost.inboundStopping(inboundInterval)
-        inboundStopping(path: pathID)
-        checkConnectionIdle()
+        }
+        if state == .connected {
+            //  Possibly send CONNECTION_CLOSE, STOP_SENDING and/or RESET_STREAM, STREAM FIN
+            sendFrames(in: &eventContext)
+        }
+    }
+
+    public func serviceReceivedDatagrams(
+        path pathID: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        let inboundInterval = QUICSignpost.inboundStarting(id: signpostID)
+
+        // Pin the clock so the whole batch is timed against one value rather than reading the
+        // clock again per datagram
+        withPinnedClock {
+            // Start anew with pendingItems for applicationPendingItems
+            // Detect if any received packet contains a QUIC Frame that unblocks
+            // all streams, such as a new MAX_DATA. Includes setting
+            // triggerAllStreamsUnblocked = false
+            applicationPendingItems.triggerAllStreamsUnblocked = false
+
+            // Tell recovery that a batch of packets is starting to be processed; suppress timer updates.
+            // Ending recovery is deferred until servicing is done.
+            recovery.startBatch()
+            defer {
+                recovery.endBatch(connection: self, in: &eventContext)
+            }
+
+            if !pendingReassemblyDequeue.isEmpty {
+                log.fault("Pending Reassembly Dequeue is not empty")
+            }
+
+            // The PTO timer is not armed while the server cannot send, and receiving bytes raises the
+            // budget; the timer must be set again once they are counted.
+            let wasLimitedByAntiAmplification = isAtAntiAmplificationLimit(
+                initialPacketsOnly: recovery.hasOnlyInitialAckElicitingPacketsInFlight
+            )
+            receivingPathID = pathID
+            // Handling the datagrams reaches the application, the handshake and the other paths, any
+            // of which can look at this path, so the path is not borrowed for the whole of it. Take
+            // the datagrams out of the path, and borrow the path for the moments it is needed.
+            var datagrams = FrameArray()
+            let tookDatagrams: Void? = withPath(pathID) { (path: inout QUICPath) in
+                swap(&datagrams, &path.lowerReceiveQueue)
+            }
+            if tookDatagrams != nil {
+                let isServerConnection: Bool = isServer
+                let inConnectedState = state == .connected
+                var receivedBytes: Int = 0
+                var receivedPackets: Int = 0
+                datagrams.iterateMutableFrames { frame in
+                    if state.isTerminal {
+                        log.debug(
+                            "Ignoring incoming packets for connection in terminal state"
+                        )
+                        frame.finalize(success: false)
+                        return .removeFrameAndContinue
+                    }
+                    receivedPackets &+= 1
+                    receivedBytes &+= frame.unclaimedLength
+                    let frameLength = frame.unclaimedLength
+                    // Count the bytes on the path before handling the packet: replies sent while
+                    // handling it are limited by what has been received on an unvalidated path.
+                    // Only a server limits what it sends by what it has received on a path, so a client counts
+                    // the bytes with the rest of the batch below, and does not borrow the path for each packet.
+                    let unvalidatedPath: Bool
+                    if isServerConnection {
+                        unvalidatedPath =
+                            withPath(pathID) { (path: inout QUICPath) -> Bool in
+                                path.pathStatistics.increment(.rxBytes, by: frameLength)
+                                // The migration strategy decides whether to validate a new path once the
+                                // packet has been processed. Whatever it decides, any PATH_RESPONSE the
+                                // packet calls for is sent then.
+                                return !path.isValidated && path.pathIdentifier != currentPathID
+                            } ?? false
+                    } else {
+                        unvalidatedPath = false
+                    }
+                    handleInbound(
+                        frame: &frame,
+                        from: pathID,
+                        unvalidatedPath: unvalidatedPath,
+                        inConnectedState: inConnectedState,
+                        isServerConnection: isServerConnection,
+                        packetParser: &packetParser,
+                        in: &eventContext
+                    )
+                    return .removeFrameAndContinue
+                }
+                // Give the path its queue back, which now holds nothing but the room it grew, unless
+                // more datagrams arrived while these were handled.
+                _ = withPath(pathID) { (path: inout QUICPath) in
+                    if path.lowerReceiveQueue.isEmpty {
+                        swap(&datagrams, &path.lowerReceiveQueue)
+                    }
+                    if !isServerConnection {
+                        path.pathStatistics.increment(.rxBytes, by: receivedBytes)
+                    }
+                    recordRxPackets(
+                        totalRxBytes: receivedBytes,
+                        totalPackets: receivedPackets,
+                        pathStatistics: &path.pathStatistics,
+                        connectionStatistics: &stats
+                    )
+                }
+            }
+            if wasLimitedByAntiAmplification {
+                recovery.requestTimerReset()
+            }
+            finishReceiving(in: &eventContext)
+
+            // Note: inboundStopping() triggers any sendFrames*() as necessary due
+            // to this external event
+            QUICSignpost.inboundStopping(inboundInterval)
+            inboundStopping(path: pathID, in: &eventContext)
+            checkConnectionIdle(unackedPacketCount: self.ack.unackedPacketCount, in: &eventContext)
+        }
+    }
+
+    // After receiving packets from an address that is not yet validated,
+    // an endpoint MUST limit the amount of data it sends to the unvalidated
+    // address to three times the amount of data received from that address.
+    // This limit on the size of responses is known as the anti-amplification limit.
+    private func remainingAmplificationBudget(on path: borrowing QUICPath, isServer: Bool) -> Int? {
+        guard isServer, !path.isValidated else { return nil }
+        let sendLimit = path.pathStatistics[.rxBytes] * Constants.antiAmplificationFactor
+        let alreadySent = path.pathStatistics[.txBytes]
+        return max(sendLimit - alreadySent, 0)
+    }
+
+    // Until a server has received a Handshake packet it has not validated the client's address, and the
+    // connection as a whole may send at most three times the bytes it has received. This is the number of
+    // bytes it may still send, or nil when no such limit applies.
+    var antiAmplificationBudget: Int? {
+        // Reading `stats` through `self` costs a dynamic exclusivity check on every call, so only
+        // pay it when the limit applies: not for a client or for a server that has validated it.
+        if isServer, !receivedHandshakePacket {
+            return Self.antiAmplificationBudget(receivedBytes: stats[.rxBytes], sentBytes: stats[.txBytes])
+        }
+        return nil
+    }
+
+    // The bytes a server may still send before it has validated the client's address. It takes the two
+    // counts rather than the whole `Statistics`, which would be copied onto the stack at call sites where
+    // this is not inlined.
+    private static func antiAmplificationBudget(receivedBytes: Int, sentBytes: Int) -> Int {
+        max(receivedBytes * Constants.antiAmplificationFactor - sentBytes, 0)
+    }
+
+    // Whether a server is unable to send a probe because of the anti-amplification limit. A probe in the
+    // Initial space is padded to a full datagram, which the sender refuses unless the budget covers the
+    // path's MSS. A probe in any other space is not padded, so it can be sent with any budget left.
+    // `initialPacketsOnly` says that every ack-eliciting packet in flight is in the Initial space. It is
+    // an autoclosure because working it out walks every recovery state, and only a server that has not
+    // validated the client needs it.
+    func isAtAntiAmplificationLimit(initialPacketsOnly: @autoclosure () -> Bool) -> Bool {
+        guard let budget = antiAmplificationBudget else { return false }
+        if initialPacketsOnly() {
+            let pathMSS = currentPathState.mss
+            return budget < (pathMSS > 0 ? pathMSS : initialMSS)
+        }
+        return budget == 0
+    }
+
+    // A server that follows the peer onto a new path sends everything there, not only path
+    // frames, under the same limit until the path is validated (RFC 9000 9.3). Only a path that is
+    // being probed is limited: until the handshake is confirmed, the path it runs on is neither
+    // probed nor validated, and the handshake enforces its own limit there. `alreadySent` counts
+    // what this send has built so far, which the path's statistics do not include yet.
+    func currentPathAmplificationBudget(on path: borrowing QUICPath, alreadySent: Int) -> Int? {
+        guard isServer, path.isProbing, path.pathIdentifier == currentPathID,
+            let remaining = remainingAmplificationBudget(on: path, isServer: true)
+        else {
+            return nil
+        }
+        return max(remaining - alreadySent, 0)
+    }
+
+    func recordRxPackets(
+        totalRxBytes: Int,
+        totalPackets: Int,
+        pathStatistics: inout Statistics,
+        connectionStatistics: inout Statistics
+    ) {
+        connectionStatistics.increment(.rxBytes, by: totalRxBytes)
+        connectionStatistics.increment(.rxPackets, by: totalPackets)
+        pathStatistics.increment(.rxPackets, by: totalPackets)
     }
 
     func handleInbound(
-        frame: consuming Frame,
-        from pathID: MultiplexingPathIdentifier
+        frame: inout Frame,
+        from pathID: MultiplexingPathIdentifier,
+        unvalidatedPath: Bool,
+        inConnectedState: Bool,
+        isServerConnection: Bool,
+        packetParser: inout PacketParser,
+        in eventContext: inout NetworkContext.EventContext
     ) {
         deferClosing = true
         defer {
@@ -1607,35 +2114,24 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         let dataLength = frame.unclaimedLength
         QUICSignpost.inbound(id: signpostID, length: dataLength)
 
-        if state.isTerminal {
-            log.debug(
-                "Ignoring incoming packet (length: \(dataLength)) for connection in terminal state"
-            )
-            return
-        }
-
-        stats.increment(.rxBytes, by: dataLength)
         guard dataLength <= UInt16.max else {
             log.info("Refusing to parse packet with size \(dataLength)")
             return
         }
 
+        // RFC 9000, Section 14.1: an Initial packet must arrive in a datagram of at least 1200 bytes.
+        // The limit is on the datagram, since a client may reach it by coalescing packets, so it is
+        // measured here. The first packet is checked before the server replies or derives keys, and
+        // each later Initial in the datagram once it has been decrypted.
+        let undersizedForInitial = isServerConnection && dataLength < Constants.minimumInitialDatagramSize
+
+        #if DatapathLogging
+        // Avoid accessing log as a instance property to avoid per-packet being / end access
         log.datapath("Handling inbound packet (length: \(dataLength))")
-
-        guard let path = path(for: pathID) else {
-            log.error("Dropping packet from unknown path \(pathID.description)")
-            return
-        }
-
-        var unvalidatedPath = false
-        // Attempt path validation if this is the first packet that we have received on this path.
-        if isServer, path != currentPath, !path.isValidated {
-            unvalidatedPath = true
-            path.beginValidation()
-        }
+        #endif
 
         // If we haven't derived the INITIAL keys, try to do that now.
-        if isServer, state == .idle || state == .versionSent || state == .retrySent {
+        if isServerConnection, !inConnectedState, state.isAwaitingClientInitial {
             if state == .retrySent {
                 // If the retry has been sent, preflight if this is an initial packet with a token.
                 // If so, allow it to proceed through the normal handshake / parsing process
@@ -1644,50 +2140,87 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     return
                 }
             }
-            guard let packet = packetParser.parsePrelude(frame: &frame) else {
+            guard let parsedHeader = packetParser.parsePrelude(frame: &frame) else {
                 log.datapath("Unable to parse a packet from the frame")
                 return
             }
-
-            if !preDecryption(frame: &frame, path: path, packet: packet) {
+            switch parsedHeader {
+            case .versionNegotiation:
+                log.error("Dropping VN from a client")
                 return
-            }
-
-            // Change state from idle to initial received with key state = handshake
-            state.change(to: .initialReceived, logIDString: logPrefixer.logIDString)
-            keyState = .handshake
-            handshakeStartTime = self.now
-            signpostConnectInterval = QUICSignpost.connectBegin(id: signpostID)
-
-            guard serverStartIdleTimer() else {
-                let error = "Unable to start server idle timer"
-                log.error(error)
-                close(with: .internalError, error)
+            case .retry:
+                log.error("Dropping RETRY from a client")
                 return
-            }
+            case .protected(let packet):
+                // Drop it before anything is set up for it: no Version Negotiation, RETRY or keys.
+                if undersizedForInitial, packet.keyState == .initial {
+                    log.error("Dropping Initial packet in a \(dataLength) byte datagram")
+                    return
+                }
+                if !preDecryption(frame: &frame, pathID: pathID, packet: packet, in: &eventContext) {
+                    return
+                }
+                if state == .retrySent {
+                    // The token was validated and is no longer needed.
+                    self.initialToken = nil
+                }
+                state = .initialReceived
+                keyState = .handshake
+                handshakeStartTime = self.now
+                #if SignpostOutput
+                signpostConnectInterval = QUICSignpost.connectBegin(id: signpostID)
+                #endif
 
-            guard frame.unclaim(fromStart: Int(packet.headerLength), fromEnd: 0) else {
-                return
+                guard serverStartIdleTimer(in: &eventContext) else {
+                    let error = "Unable to start server idle timer"
+                    log.error(error)
+                    close(with: .internalError, error, in: &eventContext)
+                    return
+                }
+
+                guard frame.unclaim(fromStart: Int(packet.headerLength), fromEnd: 0) else {
+                    return
+                }
             }
         }
 
         var coalesced = false
         while frame.unclaimedLength > 0 {
+            // Check for the rest of the datagram to be trailing padding
+            if frame.firstUnclaimedByteIsZero, packetParser.isTrailingPadding(frame) {
+                log.debug("Discarding \(frame.unclaimedLength) bytes of trailing zero padding")
+                frame.finalize(success: true)
+                return
+            }
             let continueProcessing = handleInboundPacket(
                 frame: &frame,
-                path: path,
+                pathID: pathID,
                 ecnFlags: frame.ecnFlag,
                 unvalidatedPath: unvalidatedPath,
-                coalesced: coalesced
+                coalesced: coalesced,
+                isServerConnection: isServerConnection,
+                undersizedForInitial: undersizedForInitial,
+                packetParser: &packetParser,
+                in: &eventContext
             )
-            if !continueProcessing {
-                frame.finalize(success: true)
-                break
+
+            // Check the errors first and close the connection in that case.
+            if closeError != nil || state.isTerminal {
+                // Besides a locally-detected error (closeError), the peer may
+                // have gracefully closed the connection (CONNECTION_CLOSE
+                // with NO_ERROR, or an APPLICATION_CLOSE frame, neither of
+                // which set closeError) while processing this packet's
+                // frames. Either way, `close()` has already torn down crypto
+                // and other per-connection state (see closeTLSFlow()), so we
+                // must not hand any further coalesced packets in this
+                // datagram to that torn-down state.
+                frame.finalize(success: false)
+                close(in: &eventContext)
+                return
             }
 
-            if closeError != nil {
-                frame.finalize(success: false)
-                close()
+            if !continueProcessing {
+                frame.finalize(success: true)
                 return
             }
 
@@ -1700,154 +2233,272 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 coalesced = true
             }
         }
-        frame.finalize(success: true)
+    }
+
+    @inline(always)
+    func withAckState<Result: ~Copyable>(_ body: (inout Ack) -> Result) -> Result {
+        body(&ack)
+    }
+
+    @inline(always)
+    func withPacketParsingState<Result: ~Copyable>(
+        _ body: (inout Ack, inout Statistics, inout Protector) -> Result
+    ) -> Result {
+        body(&ack, &stats, &protector)
     }
 
     private func handleInboundPacket(
         frame: inout Frame,
-        path: QUICPath,
+        pathID: MultiplexingPathIdentifier,
         ecnFlags: IPProtocol.ECN,
         unvalidatedPath: Bool,
-        coalesced: Bool
+        coalesced: Bool,
+        isServerConnection: Bool,
+        undersizedForInitial: Bool,
+        packetParser: inout PacketParser,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
-        let packet = packetParser.parse(frame: &frame, connection: self, path: path, ecn: ecnFlags)
-        guard var packet else {
+        var ceMarked = false
+        var continueProcessing = false
+        // Set when a short header packet was found to match the path, and counted for the bandwidth-delay product
+        var shortHeaderMatchesPath = false
+
+        let parsedPacket = withPacketParsingState { (ack, stats, protector) -> PacketParser.ParsedPacket? in
+            let parsedPacket = packetParser.parse(
+                frame: &frame,
+                connection: self,
+                ack: &ack,
+                protector: &protector,
+                stats: &stats,
+                in: &eventContext
+            )
+            guard let parsedPacket else {
+                return nil
+            }
+            switch parsedPacket {
+            case .versionNegotiation:
+                continueProcessing = false
+            case .retry:
+                continueProcessing = false
+            case .failedDecryption:
+                continueProcessing = false
+            case .protected(let packet):
+                // Process ECN for all packets, this should be done
+                // before packet is appended for ACK below.
+                //
+                // A short header packet, which is nearly every packet, also has its destination CID checked
+                // against the path's and its size counted for the bandwidth-delay product in the same borrow,
+                // since each borrow of the path costs a checked access.
+                let isLongHeader = packet.longHeader
+                let destinationConnectionID = packet.destinationConnectionID
+                let packetLength = packet.totalLength
+                let receivedTime = self.now
+                let numberSpace = packet.numberSpace
+                // The spin bit is judged against the largest packet number received before this one, which the
+                // packet being added to the ACK state does not change until it is processed. A packet that matches
+                // the path sets it in this borrow too (`handleInboundShortHeader` does so for one that does not).
+                var spinValueToSet: Bool?
+                if !isLongHeader, spinBitEnabled,
+                    let largestReceivedPacketNumber = ack.getLargestReceivedPacketNumber(
+                        packetNumberSpace: .applicationData
+                    ),
+                    packet.number > largestReceivedPacketNumber
+                {
+                    // The server reflects the spin value received, while the client "spins" it after one RTT
+                    spinValueToSet = isServer ? packet.spinValue : !packet.spinValue
+                }
+                let handled =
+                    withPath(pathID) { (path: inout QUICPath) -> (ceMarked: Bool, scidMatches: Bool) in
+                        let ceMarked = ECN.processIPCodpoint(
+                            ecn: self.ecn,
+                            ecnState: &path.ecnState,
+                            stats: &stats,
+                            packetNumberSpace: numberSpace,
+                            flag: ecnFlags
+                        )
+                        guard !isLongHeader, destinationConnectionID == path.scid else {
+                            return (ceMarked, false)
+                        }
+                        path.updateBDP(length: packetLength, now: receivedTime)
+                        if let spinValueToSet {
+                            path.spinValue = spinValueToSet
+                        }
+                        return (ceMarked, true)
+                    }
+                ceMarked = handled?.ceMarked ?? false
+                shortHeaderMatchesPath = handled?.scidMatches ?? false
+                if packet.longHeader {
+                    continueProcessing = handleInboundLongHeader(
+                        packet,
+                        isServerConnection: isServerConnection,
+                        undersizedForInitial: undersizedForInitial,
+                        ack: &ack,
+                        protector: &protector,
+                        in: &eventContext
+                    )
+                } else {
+                    continueProcessing = handleInboundShortHeader(
+                        packet,
+                        pathID: pathID,
+                        matchesPath: shortHeaderMatchesPath,
+                        ack: &ack,
+                        in: &eventContext
+                    )
+                }
+            }
+            return parsedPacket
+        }
+        guard let parsedPacket else {
             if state == .connected {
                 log.error("Unable to parse packet")
             } else {
                 log.info("Unable to parse packet (decryption keys may not be ready)")
             }
-            if self.closeError != nil {
-                close()
-                return false
-            }
             return false
         }
-
         defer {
             // Make sure to always clean up any unprocessed frames when exiting
-            packet.cleanupReceivedFrames()
+            packetParser.cleanupReceivedFrames()
         }
+        log(parsedPacket: parsedPacket, coalesced: coalesced)
 
-        log(packet: &packet, coalesced: coalesced, outbound: false)
-        path.updateBDP(length: packet.totalLength, now: self.now)
-
-        /*
-         * Both VN and Retry packets are special.
-         * While processing these packets themselves, we should discard
-         * these when they are not valid. We MUST not close the
-         * connection while processing these packets as their fields are
-         * not protected. We may do so when validating version
-         * negotiation or retry later while parsing through transport
-         * parameters.
-         */
-        if packet.versionNegotiation {
-            handleInboundVersionNegotiation(packet)
+        var packet: Packet
+        switch consume parsedPacket {
+        case .versionNegotiation(let vn):
+            handleInboundVersionNegotiation(vn, in: &eventContext)
             return true
-        } else if packet.retry {
-            handleInboundRetry(packet)
+        case .retry(let retry):
+            handleInboundRetry(retry, in: &eventContext)
             return true
-        } else if packet.failedDecryption {
-            failedDecryption(packet)
+        case .failedDecryption(let statelessResetToken):
+            failedDecryption(statelessResetToken, in: &eventContext)
             return false
-        }
-
-        // Process ECN for all packets, this should be done
-        // before packet is appended for ACK below.
-        let ceMarked = ECN.processIPCodpoint(
-            ecn: self.ecn,
-            path: currentPath,
-            stats: &stats,
-            packetNumberSpace: packet.numberSpace,
-            flag: ecnFlags
-        )
-        let continueProcessing: Bool
-        if packet.longHeader {
-            continueProcessing = handleInboundLongHeader(packet)
-        } else {
-            continueProcessing = handleInboundShortHeader(packet, path: path)
+        case .protected(let protectedPacket):
+            packet = protectedPacket
+            // Now that we had a chance to log the frames, release the memory.
+            packet.shorthandFrames?.removeAll()
         }
         if !continueProcessing {
             return true
         }
-
+        let packetLength = packet.totalLength
+        let packetReceivedTime = self.now
+        if !shortHeaderMatchesPath {
+            _ = withPath(pathID) { (path: inout QUICPath) in
+                path.updateBDP(length: packetLength, now: packetReceivedTime)
+            }
+        }
         var isAckEliciting = false
         var isNonProbing = false
 
-        while let quicFrame = packet.framesReceived.popFirst() {
-            if state == .initialReceived {
-                if !QUICFrame.isValidInInitial(frame: quicFrame) {
-                    close(
-                        with:
-                            .protocolViolation,
-                        "Client sent initial packet with invalid QUIC frames"
-                    )
-                    return false
-                }
+        migrationWork.isHandlingPacket = true
+        // The packet is normally ended by `finishHandlingPacket`, which clears this. Only an early return
+        // leaves something to clean up, so the normal path does not look at the state again.
+        var packetFinished = false
+        defer {
+            if !packetFinished {
+                migrationWork.abandonPacket()
             }
-            if QUICFrame.isAckEliciting(frame: quicFrame) {
-                isAckEliciting = true
-                /*
-                 * Mark it as transmittable here so we have a chance
-                 * to bundle it with any outgoing frame that might
-                 * be generated during processFrame().
-                 */
-                ack.shouldTransmit(packetNumberSpace: packet.numberSpace)
-            }
-            if !QUICFrame.isProbing(frame: quicFrame) {
-                isNonProbing = true
-            }
-            if let packetKeystate = packet.keyState,
-                packetKeystate == .initial || packetKeystate == .handshake,
-                !QUICFrame.isAllowedDuringHandshake(frame: quicFrame)
-            {
+        }
+        while !packetParser.framesReceived.isEmpty {
+            let quicFrame = packetParser.framesReceived.removeFirst()
+            let packetKeystate = packet.keyState
+            if packetKeystate == .initial || packetKeystate == .handshake, !quicFrame.isAllowedInHandshake {
                 log.error("Invalid frame type during the handshake: \(quicFrame.frameType)")
                 closeFrameType = quicFrame.frameType
-                close(with: .protocolViolation, "invalid frame type during the handshake")
+                close(with: .protocolViolation, "invalid frame type during the handshake", in: &eventContext)
+                QUICFrame.discard(quicFrame)
+                return false
+            } else if packetKeystate == .earlyData, !quicFrame.isAllowedIn0RTT {
+                log.error("Invalid frame type in 0-RTT: \(quicFrame.frameType)")
+                closeFrameType = quicFrame.frameType
+                close(with: .protocolViolation, "invalid frame type in 0-RTT", in: &eventContext)
+                QUICFrame.discard(quicFrame)
+                return false
             }
-            if !processFrame(quicFrame, packetNumberSpace: packet.numberSpace, path: path) {
+            if quicFrame.isAckEliciting {
+                isAckEliciting = true
+                // Mark it as transmittable here so we have a chance
+                // to bundle it with any outgoing frame that might
+                // be generated during processFrame().
+                ack.shouldTransmit(packetNumberSpace: packet.numberSpace)
+            }
+            if !quicFrame.isProbing {
+                isNonProbing = true
+            }
+            if !processFrame(quicFrame, packetNumberSpace: packet.numberSpace, pathID: pathID, in: &eventContext) {
+                if state.isTerminal { return false }
                 break
             }
-        }
-
-        if unvalidatedPath {
-            sendFrames(on: path)
-        }
-
-        if isServer, isNonProbing, path != currentPath {
-            migration.migrate(to: path, connection: self)
-        }
-        if isAckEliciting {
-            ack.unackedPacketCount += 1
-            let reordering = processReordering(packet: packet)
-            let ackAggressively = ceMarked || reordering
-            if ackAggressively {
-                // Force ACKs for the next several packets.
-                ack.ackAgressively()
-            } else if packet.numberSpace == .initial || packet.numberSpace == .handshake {
-                // Force an ACK for this packet.
-                ack.ackImmediately()
+            if state.isTerminal {
+                // Some frame handlers (e.g. CONNECTION_CLOSE, APPLICATION_CLOSE)
+                // call close() - which tears down crypto and other per-connection
+                // state - but still report success (return true) for the frame
+                // itself. Stop processing any further frames from this packet
+                // once that happens, rather than continuing to hand already
+                // torn-down state to later frames (e.g. a coalesced CRYPTO
+                // frame after a CONNECTION_CLOSE). Return rather than break:
+                // close() may have cleared currentPath, so the path validation
+                // and migration below would start probing on a closed connection.
+                return false
             }
         }
 
-        // Update largest Packet Number
-        ack
-            .updateLargestPacketNumber(
-                packetNumber: packet.number,
-                packetNumberSpace: packet.numberSpace
-            )
-        if isAckEliciting {
+        withAckState { ack in
+            if isAckEliciting {
+                ack.unackedPacketCount += 1
+                let reordering = processReordering(packet: packet, ack: &ack)
+                let ackAggressively = ceMarked || reordering
+                if ackAggressively {
+                    // Force ACKs for the next several packets.
+                    ack.ackAgressively()
+                } else if packet.numberSpace == .initial || packet.numberSpace == .handshake {
+                    // Force an ACK for this packet.
+                    ack.ackImmediately()
+                }
+            }
+
+            // Update largest Packet Number
+
             ack
-                .updateLargestAckElicitingPacketNumber(
+                .updateLargestPacketNumber(
                     packetNumber: packet.number,
                     packetNumberSpace: packet.numberSpace
                 )
+            if isAckEliciting {
+                ack
+                    .updateLargestAckElicitingPacketNumber(
+                        packetNumber: packet.number,
+                        packetNumberSpace: packet.numberSpace
+                    )
+            }
+        }
+
+        // Packet numbers are only comparable within a space, and the peer can only migrate once
+        // the handshake is confirmed, so only 1-RTT packets can move the server.
+        if isServerConnection {
+            peerSentPacket(
+                number: packet.number,
+                isNonProbing: isNonProbing && packet.numberSpace == .applicationData,
+                on: pathID,
+                in: &eventContext
+            )
+        }
+        // The migration strategy runs last.
+        packetFinished = true
+        finishHandlingPacket(in: &eventContext)
+
+        if unvalidatedPath {
+            sendFrames(on: pathID, in: &eventContext)
         }
 
         return true
     }
 
-    private func handleInboundVersionNegotiation(_ packet: borrowing Packet) {
+    private func handleInboundVersionNegotiation(
+        _ packet: borrowing QUICVersionNegotiationPacket,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         if isServer {
             // Version negotiation packets can only be sent by the server.
             log.error("Received a VN packet from a client")
@@ -1860,11 +2511,16 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             return
         }
 
-        guard let packetDCID = packet.destinationConnectionID,
-            let packetSCID = packet.sourceConnectionID,
-            let currentPath = self.currentPath,
-            let currentSCID = currentPath.scid,
-            let currentDCID = currentPath.dcid
+        let packetDCID = packet.destinationConnectionID
+        let packetSCID = packet.sourceConnectionID
+        guard
+            let (currentSCID, currentDCID) = withCurrentPath({ (path: inout QUICPath) in (path.scid, path.dcid) })
+                .flatMap({
+                    scid,
+                    dcid -> (QUICConnectionID, QUICConnectionID)? in
+                    guard let scid, let dcid else { return nil }
+                    return (scid, dcid)
+                })
         else {
             log.error("Could not process VN packet, CIDs not available")
             return
@@ -1877,10 +2533,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             log.error("VN with invalid SCID: \(packetSCID) != \(currentDCID)")
             return
         }
-        guard let packetVersions = packet.versions else {
-            log.error("No versions available from inbound packet")
-            return
-        }
+        let packetVersions = packet.supportedVersions
         var matchedVersion: QUICVersion?
         for packetVersion in packetVersions {
             // A client MUST ignore a Version Negotiation packet
@@ -1893,46 +2546,48 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         // At this point, it is safe to say that client has received
         // a valid VN and will act on it
-        state.change(to: .versionReceived, logIDString: logPrefixer.logIDString)
+        state = .versionReceived
         versionReceived = true
         guard let version = matchedVersion else {
-            close(with: .internalError, "unsupported version")
+            close(with: .internalError, "unsupported version", in: &eventContext)
             return
         }
         negotiatedVersion = version
         recovery.resetPNSpace(packetNumberSpace: .initial, connection: self)
         recovery.resetPNSpace(packetNumberSpace: .handshake, connection: self)
         // Resetting congestion control will reset the pacer too
-        currentPath.resetCongestionControl()
+        _ = withCurrentPath { (path: inout QUICPath) in path.resetCongestionControl() }
         log.info("Retransmitting INITIAL with version \(version.rawValue)")
+        guard let tlsOptions else {
+            log.error("Failed to start TLS: missing TLS options")
+            return
+        }
         // Resetting crypto here will guarantee the initial is sent again
-        crypto.stop()
-        crypto = QUICCrypto(context: context)
-        guard let tlsOptions, crypto.start(with: self, tlsOptions: tlsOptions) else {
+        crypto.stop(in: &eventContext)
+        crypto = QUICCrypto(context: context, in: &eventContext)
+        guard crypto.start(with: self, tlsOptions: tlsOptions, in: &eventContext) else {
             log.error("Failed to start TLS")
             return
         }
-        state.change(to: .initialSent, logIDString: logPrefixer.logIDString)
+        state = .initialSent
     }
 
-    private func handleInboundRetry(_ packet: borrowing Packet) {
+    private func handleInboundRetry(
+        _ retryPacket: borrowing QUICRetryPacket,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         guard !isServer else {
             // Retry packets can only be sent by the server.
             log.error("Received a RETRY packet from a client")
             return
         }
-        guard packet.tokenLength > 0,
-            packet.tokenLength <= Constants.retryTokenMaxLength
+        guard retryPacket.token.count > 0,
+            retryPacket.token.count <= Constants.retryTokenMaxLength
         else {
             log.error("Discarding RETRY with a bad length token")
             return
         }
-        guard let token = packet.token,
-            let tag = packet.tag
-        else {
-            log.error("Discarding RETRY could not parse token or tag")
-            return
-        }
+        let token = retryPacket.token
         guard state == .initialSent else {
             log.error("Received RETRY in state \(state)")
             return
@@ -1944,108 +2599,106 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             log.error("Received second RETRY")
             return
         }
-
-        guard let path = currentPath,
-            let pathDCID = path.dcid,
-            let pathSCID = path.scid,
-            let firstOctet = packet.retryFirstOctet
+        guard
+            let (pathDCID, pathSCID) = withCurrentPath({ (path: inout QUICPath) in (path.dcid, path.scid) }).flatMap({
+                dcid,
+                scid -> (QUICConnectionID, QUICConnectionID)? in
+                guard let dcid, let scid else { return nil }
+                return (dcid, scid)
+            })
         else {
             log.error("Received RETRY with path in a bad state")
             return
         }
-        guard let version = packet.version else {
-            log.error("Received RETRY without a version")
+        let version = retryPacket.version
+        guard version == .v1 else {
+            log.error("Received RETRY for non v1 version")
             return
         }
-        guard let dcid = packet.destinationConnectionID,
-            let scid = packet.sourceConnectionID
-        else {
-            log.error("Received RETRY with bad CIDs")
+        guard retryPacket.open(originalDCID: pathDCID) else {
+            log.error("Unable to authenticate retry")
             return
         }
-        // From a clients perspective:
-        // The value in the Unused field is set to an arbitrary value by the server;
-        // So the packet's first octet here needs to be captured from the server
-        let pseudoRetry = QUICPseudoRetry.assemble(
-            firstByte: firstOctet,
-            version: version,
-            destinationCID: dcid,
-            sourceCID: scid,
-            originalDCID: pathDCID,
-            token: token
-        )
-        do throws(QUICError) {
-            try Protector.openRetry(retryPseudo: pseudoRetry.span.bytes, retryTag: tag.span.bytes)
-        } catch {
-            log.error("Unable to authenticate retry with error: \(error)")
+        guard retryPacket.destinationConnectionID == pathSCID else {
+            log.error("RETRY with invalid DCID: \(retryPacket.destinationConnectionID) != \(pathSCID)")
             return
         }
-        guard dcid == pathSCID else {
-            log.error("RETRY with invalid DCID: \(dcid) != \(pathSCID)")
-            return
-        }
-        state.change(to: .retryReceived, logIDString: logIDString)
+        state = .retryReceived
         retryReceived = true
-        retrySCID = scid
-        path.assignDCID(scid)
+        retrySCID = retryPacket.sourceConnectionID
+        _ = withCurrentPath { (path: inout QUICPath) in
+            path.assignDCID(retryPacket.sourceConnectionID, in: &eventContext)
+        }
         // NOTE: similar to packet builder setting the token to be used with initial / LH packets
         initialToken = token
         recovery.resetPNSpace(packetNumberSpace: .initial, connection: self)
         recovery.resetPNSpace(packetNumberSpace: .handshake, connection: self)
         // Resetting congestion control will reset the pacer too
-        path.resetCongestionControl()
+        _ = withCurrentPath { (path: inout QUICPath) in path.resetCongestionControl() }
 
         // The protector needs to derive new initial keys using the RETRY's SCID as the new DCID
-        protector.deriveInitialSecrets(destinationCID: scid)
+        protector.deriveInitialSecrets(destinationCID: retryPacket.sourceConnectionID)
 
-        log.info("Retransmitting INITIAL with token len: \(packet.tokenLength)")
+        log.info("Retransmitting INITIAL with token len: \(retryPacket.token.count)")
+        guard let tlsOptions else {
+            log.error("Failed to start TLS: missing TLS options")
+            return
+        }
         // Resetting crypto here will guarantee the initial is sent again
-        crypto.stop()
-        crypto = QUICCrypto(context: context)
-        guard let tlsOptions, crypto.start(with: self, tlsOptions: tlsOptions) else {
+        crypto.stop(in: &eventContext)
+        crypto = QUICCrypto(context: context, in: &eventContext)
+        guard crypto.start(with: self, tlsOptions: tlsOptions, in: &eventContext) else {
             log.error("Failed to start TLS")
             return
         }
-        state.change(to: .initialSent, logIDString: logPrefixer.logIDString)
+        state = .initialSent
     }
 
-    private func handleInboundLongHeader(_ packet: borrowing Packet) -> Bool {
+    private func handleInboundLongHeader(
+        _ packet: borrowing Packet,
+        isServerConnection: Bool,
+        undersizedForInitial: Bool,
+        ack: inout Ack,
+        protector: inout Protector,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        // RFC 9000, Section 14.1: a server MUST discard an Initial packet carried in a datagram smaller
+        // than 1200 bytes. It does not close the connection, which it MAY do: Initial keys are derived from
+        // a connection ID sent in the clear, so anyone on the path could then end a handshake in progress.
+        // This runs before the state machine, so the packet sets nothing up and its frames are not processed.
+        if isServerConnection, undersizedForInitial, packet.keyState == .initial {
+            log.error(
+                "Dropping Initial packet in a datagram smaller than \(Constants.minimumInitialDatagramSize) bytes"
+            )
+            return false
+        }
+
         switch state {
         case .idle:
-            if !isServer {
+            if !isServerConnection {
                 let error = "invalid state for client: idle"
                 log.fault(error)
-                close(with: .internalError, error)
+                close(with: .internalError, error, in: &eventContext)
                 return false
             }
             if packet.keyState != .initial {
                 let error = "first packet received from the client was not INITIAL"
                 log.error(error)
-                close(with: .protocolViolation, error)
-                return false
-            }
-            // NOTE: A server MAY send a CONNECTION_CLOSE frame with error
-            // code PROTOCOL_VIOLATION in response to the first Initial
-            // packet it receives from a client if the UDP datagram is
-            // smaller than 1200 octets.
-            if isServer && packet.keyState == .initial && packet.totalLength < 1200 {
-                let error = "first packet received from the client was smaller than 1200 octets"
-                log.error(error)
-                close(with: .protocolViolation, error)
+                close(with: .protocolViolation, error, in: &eventContext)
                 return false
             }
             // Server must set the negotiated version to the version that
             // it accepts on INITIAL packet
             negotiatedVersion = packet.version
-            state.change(to: .initialReceived, logIDString: logPrefixer.logIDString)
+            state = .initialReceived
             keyState = .handshake
             break
 
         case .initialReceived:
-            if !isServer {
+            if !isServerConnection {
                 let error = "invalid state for client: initialReceived"
                 log.fault(error)
-                close(with: .internalError, error)
+                close(with: .internalError, error, in: &eventContext)
                 return false
             }
 
@@ -2078,30 +2731,30 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     initialDCID = peerDestinationConnectionID
                 }
 
-                withCurrentPath { path in
+                _ = withCurrentPath { (path: inout QUICPath) in
                     // Use the client's SCID as our DCID.
-                    path.assignDCID(peerSourceConnectionID)
+                    path.assignDCID(peerSourceConnectionID, in: &eventContext)
 
                     // The server SCID should already be set
                     setCIDsOnLocalTransportParameters(path: path)
-                    return
                 }
 
-                guard let tlsOptions, crypto.start(with: self, tlsOptions: tlsOptions)
+                guard let tlsOptions,
+                    crypto.start(with: self, tlsOptions: tlsOptions, in: &eventContext)
                 else {
                     log.error("Server failed to start TLS")
                     return false
                 }
             }
 
-            state.change(to: .initialProcessed, logIDString: logPrefixer.logIDString)
+            state = .initialProcessed
             break
 
         case .versionSent:
             if packet.keyState != .initial {
-                close(with: .protocolViolation, "non-initial packet during VN")
+                close(with: .protocolViolation, "non-initial packet during VN", in: &eventContext)
                 log.error(
-                    "Bogus server first packet \(packet.keyState?.description ?? "nil"), expecting version negotiation"
+                    "Bogus server first packet \(packet.keyState.description), expecting version negotiation"
                 )
                 return false
             }
@@ -2117,16 +2770,16 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     return false
                 }
                 negotiatedVersion = packet.version
-                state.change(to: .initialReceived, logIDString: logPrefixer.logIDString)
+                state = .initialReceived
                 keyState = .handshake
 
                 log.info("New SCID: \(scid)")
-                currentPath?.setSCID(scid)
+                _ = withCurrentPath { (path: inout QUICPath) in path.setSCID(scid) }
                 log.info("New DCID: \(dcid)")
-                currentPath?.assignDCID(dcid)
+                _ = withCurrentPath { (path: inout QUICPath) in path.assignDCID(dcid, in: &eventContext) }
                 protector.deriveInitialSecrets(destinationCID: dcid)
             } else {
-                close(with: .internalError, "version negotiation failed")
+                close(with: .internalError, "version negotiation failed", in: &eventContext)
                 log.error("Version negotiation failed")
                 return false
             }
@@ -2134,26 +2787,28 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         case .initialSent:
             guard packet.keyState == .initial else {
-                close(with: .protocolViolation, "bogus server first packet")
+                close(with: .protocolViolation, "bogus server first packet", in: &eventContext)
                 log.error(
-                    "Bogus server first packet \(packet.keyState?.description ?? "nil")"
+                    "Bogus server first packet \(packet.keyState.description)"
                 )
                 return false
             }
-            self.state.change(to: .handshake, logIDString: logPrefixer.logIDString)
+            self.state = .handshake
             self.keyState = .handshake
 
             // Peer's DCID will be saved to the array once we are
             // connected.
             if let peerSourceConnectionID = packet.sourceConnectionID {
-                withCurrentPath { $0.assignDCID(peerSourceConnectionID) }
+                _ = withCurrentPath { (path: inout QUICPath) in
+                    path.assignDCID(peerSourceConnectionID, in: &eventContext)
+                }
             }
         // NOTE: clients that receive an Initial packet
         // with a non-zero Token Length field MUST
         // either discard the packet or generate a
         // connection error of type PROTOCOL_VIOLATION.
 
-        // Note: sendFrames() are still driven from crypto, as needed
+        // Note: sendFrames(in: &eventContext) are still driven from crypto, as needed
 
         case .initialProcessed, .handshake, .connected, .retryReceived, .versionReceived,
             .retrySent:
@@ -2167,7 +2822,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         case .invalid:
             let error = "invalid state: \(state)"
             log.fault(error)
-            close(with: .internalError, error)
+            close(with: .internalError, error, in: &eventContext)
             return false
         }
 
@@ -2179,36 +2834,31 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 // packet.
                 // Endpoints MUST NOT send Initial packets after
                 // this point.
-                discardKeys(keyState: .initial)
+                discardKeys(keyState: .initial, ack: &ack, protector: &protector)
                 initialKeysDiscarded = true
             }
         }
 
         // Note: the sending of this ACK is still driven by crypto doing
         // sendFrames*() and sent together with any CRYPTO frames
-        self.ack.append(
+        ack.append(
             packetNumberSpace: packet.numberSpace,
             packetNumber: packet.identifier.number,
             now: self.now
         )
-        let packetLength = packet.totalLength
-        stats.increment(.rxPackets)
-        stats.increment(.rxBytes, by: packetLength)
-        withCurrentPath { (path: borrowing QUICPath) -> Void in
-            path.pathStatistics[.rxPackets] += 1
-            path.pathStatistics[.rxBytes] += Int(packetLength)
-        }
+
         return true
     }
 
     private func validateDCIDFromInboundPacket(
         _ packet: borrowing Packet,
-        on path: QUICPath
+        on pathID: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
         let packetDCID = packet.destinationConnectionID
         guard let packetDCID, let localCIDEntry = localCIDs.find(connectionID: packetDCID) else {
             log.error(
-                "DCID mismatch: \(packetDCID?.description ?? "<nil>") != \(currentPath?.scid?.description ?? "<nil>")"
+                "DCID mismatch: \(packetDCID?.description ?? "<nil>") != \((withCurrentPath { (path: inout QUICPath) in path.scid } ?? nil)?.description ?? "<nil>")"
             )
             return false
         }
@@ -2228,7 +2878,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             "CID seq=\(localCIDEntry.sequenceNumber) newly used (\(activeCount) active, limit \(cidLimit))"
         )
         if activeCount < cidLimit {
-            announceNewConnectionIDs(count: 1)
+            announceNewConnectionIDs(count: 1, in: &eventContext)
         } else {
             log.info("Not issuing new CID because peer is already at limit")
         }
@@ -2240,22 +2890,64 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         // we also need to pick a new CID from the peer's list
         // of issued CIDs.
         log.notice("Using new SCID: \(packetDCID)")
-        let hadPreviousSCID = path.scid != nil
-        path.setSCID(packetDCID)
+        let hadPreviousSCID =
+            withPath(pathID) { (path: inout QUICPath) -> Bool in
+                let hadPreviousSCID = path.scid != nil
+                path.setSCID(packetDCID)
+                return hadPreviousSCID
+            } ?? false
         guard hadPreviousSCID else {
             return true
         }
 
-        if assignNewDCID(to: path), let pathDCID = path.dcid {
+        if let pathDCID = withPath(
+            pathID,
+            { (path: inout QUICPath) -> QUICConnectionID? in
+                assignNewDCID(to: &path, in: &eventContext) ? path.dcid : nil
+            }
+        ) ?? nil {
             log.notice("Using new DCID: \(pathDCID)")
         }
 
-        announceNewConnectionIDs(count: 1)
+        announceNewConnectionIDs(count: 1, in: &eventContext)
 
         return true
     }
 
-    func assignNewDCID(to path: QUICPath) -> Bool {
+    // Tells the migration strategy about a packet from the peer when it matters: a non-probing
+    // packet that moved the peer to another path, or any packet on a path that is not validated
+    // yet. Packets on the current path, which are almost all of them, stop at the first check.
+    func peerSentPacket(
+        number: PacketNumber,
+        isNonProbing: Bool,
+        on pathID: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        if isNonProbing {
+            if migration.notePeerPacket(number: number, on: pathID) == .peerMovedToPath {
+                runMigrationStrategy(events: [.pathChanged(pathID)], in: &eventContext)
+                return
+            }
+        }
+        guard pathID != currentPathID else { return }
+        let isAwaitingProbe =
+            withPath(pathID) { (path: inout QUICPath) -> Bool in
+                path.state == .routeEstablished || path.state == .cidAssigned
+            } ?? false
+        if isAwaitingProbe {
+            runMigrationStrategy(events: [.peerProbed(pathID)], in: &eventContext)
+        }
+    }
+
+    @discardableResult
+    func assignNewDCID(to path: inout QUICPath, in eventContext: inout NetworkContext.EventContext) -> Bool {
+        // A peer that chose a zero-length CID is reached with it on every path
+        if isServer, peerUsesZeroLengthCID, path.pathIdentifier != currentPathID {
+            log.notice("Using zero length CIDs during migration")
+            path.assignDCID(QUICConnectionID(0), in: &eventContext)
+            return true
+        }
+
         var eligibleCID: ManagedConnectionID?
 
         // Look for the preferred address CID if applicable
@@ -2285,53 +2977,44 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             return false
         }
         remoteCIDs.markUsed(eligibleCID)
-        path.assignDCID(eligibleCID.connectionID)
+        path.assignDCID(eligibleCID.connectionID, in: &eventContext)
         return true
     }
 
-    private func handleInboundShortHeader(_ packet: borrowing Packet, path: QUICPath) -> Bool {
-        guard let packetKeyState = packet.keyState else {
-            log.error("Received short header without keystate set")
-            return false
+    private func handleInboundShortHeader(
+        _ packet: borrowing Packet,
+        pathID: MultiplexingPathIdentifier,
+        matchesPath: Bool,
+        ack: inout Ack,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        if packet.keyState != keyState {
+            log.notice("Switching to keyState \(packet.keyState)")
+            keyState = packet.keyState
         }
-        if packetKeyState != keyState {
-            log.notice("Switching to keystate \(packetKeyState)")
-            keyState = packetKeyState
-        }
-
-        let packetLength = packet.totalLength
-        stats.increment(.rxPackets)
-        stats.increment(.rxBytes, by: packetLength)
-        withCurrentPath { (path: borrowing QUICPath) -> Void in
-            path.pathStatistics[.rxPackets] += 1
-            path.pathStatistics[.rxBytes] += Int(packetLength)
-        }
-        self.ack.append(
+        ack.append(
             packetNumberSpace: packet.numberSpace,
             packetNumber: packet.number,
             now: self.now
         )
 
-        guard
-            packet.destinationConnectionID == path.dcid
-                || validateDCIDFromInboundPacket(packet, on: path)
-        else {
+        guard matchesPath || validateDCIDFromInboundPacket(packet, on: pathID, in: &eventContext) else {
             return false
         }
 
-        if let largestReceivePacketNumber = ack.getLargestReceivedPacketNumber(
-            packetNumberSpace: .applicationData
-        ) {
+        // A packet that matched the path has already had its spin value applied, in the borrow that checked it
+        if !matchesPath,
+            let largestReceivePacketNumber = ack.getLargestReceivedPacketNumber(
+                packetNumberSpace: .applicationData
+            )
+        {
             if spinBitEnabled && packet.number > largestReceivePacketNumber {
                 // The server reflects the spin value received, while the client "spins" it after one RTT.
-                if isServer {
-                    // Reflect the spin bit.
-                    let spinValue = packet.spinValue
-                    path.spinValue = spinValue
-                } else {
-                    // Spin it!
-                    let spinValue = packet.spinValue
-                    path.spinValue = !spinValue
+                let spinValue = packet.spinValue
+                let isServer = self.isServer
+                _ = withPath(pathID) { (path: inout QUICPath) in
+                    // The server reflects the spin bit, the client spins it
+                    path.spinValue = isServer ? spinValue : !spinValue
                 }
             }
         }
@@ -2340,76 +3023,123 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
     // All the handleInbound() has been done for now, we can deliver any input
     // data to application in bulk
-    func inboundStopping(path: MultiplexingPathIdentifier) {
+    func inboundStopping(path: MultiplexingPathIdentifier, in eventContext: inout NetworkContext.EventContext) {
 
         // Send pending acks
+        var sendAckImmediately = false
         if !state.isTerminal {
-            _ = ack.processPending(
-                connectionWindow: Int(availableRemoteReceiveWindow),
+            sendAckImmediately = ack.processPending(
+                connectionWindow: Int(self.flowControlState.remainingOutboundBytesAllowed),
                 isAckSet: isAckSet,
                 setAckFrame: scheduleAckFrame,
-                ecn: ecn
+                ecn: ecn,
+                in: &eventContext
             )
         }
 
         // Try to send more data on all streams due to a received MAX_DATA or ACK
         if applicationPendingItems.triggerAllStreamsUnblocked {
             applyToAllFlows { stream in
-                applicationPendingItems.prependStreamToService(stream)
+                applicationPendingItems.prependStreamToService(&stream)
             }
-            sendFrames()
+            // The streams are queued to be serviced; under a batch the send waits for the batch's end.
+            if !pendOutboundData {
+                sendFrames(in: &eventContext)
+            }
             // We've already processed all the unblocked streams
-            applicationPendingItems.unblockedSendStreams.removeAll(connection: self)
+            let unblockedMembership = applicationPendingItems.unblockedSendStreams.membership
+            for flowID in applicationPendingItems.unblockedSendStreams.removeAllIdentifiers() {
+                _ = withFlow(flowID) { (stream: inout Flow) in
+                    stream.listMembership.remove(unblockedMembership)
+                }
+            }
         } else {
-            while let stream = applicationPendingItems.unblockedSendStreams.removeFirst(
-                connection: self
-            ) {
+            let unblockedMembership = applicationPendingItems.unblockedSendStreams.membership
+            while let flowID = applicationPendingItems.unblockedSendStreams.removeFirstIdentifier() {
                 // Try to send data on just a single stream due
                 // to a new MAX_STREAM_DATA frame.
-                applicationPendingItems.prependStreamToService(stream)
-                sendFrames()
+                let prepended: Void? = withFlow(flowID) { (stream: inout Flow) in
+                    stream.listMembership.remove(unblockedMembership)
+                    applicationPendingItems.prependStreamToService(&stream)
+                }
+                guard prepended != nil else { continue }
+                if !pendOutboundData {
+                    sendFrames(in: &eventContext)
+                }
 
-                stream.updateOutboundFlowControlCredit(connection: self)
+                performOnStream(flowID, in: &eventContext) {
+                    (stream: inout Flow, ctx: inout NetworkContext.EventContext) in
+                    stream.updateOutboundFlowControlCredit(connection: self)
+                }
             }
         }
+
+        // An acknowledgment or flow-control update may have opened room even when there was
+        // nothing to send.
+        deliverQueuedOutboundRoomAvailableEvents(in: &eventContext)
 
         // Service streams that are pending application reads
-        while let stream = pendingReassemblyDequeue.removeFirst(connection: self) {
-            let flowID = stream.identifier
-            guard let frameArray = stream.dequeueReassembledData(connection: self) else {
-                continue
-            }
-
-            try? enqueueInboundStreamData(flow: flowID, streamData: frameArray)
-            try? deliverEnqueuedInboundStreamData(flow: flowID)
-
-            // When the stream is already in `resetReceived` state,
-            // it should be closed when we receive STOP_SENDING, so we
-            // only need to handle the `dataRead` state here.
-            if stream.receiveState == .dataRead, stream.receivedStopSending {
-                stream.close(errorCode: nil)
-            } else if !stream.closed, stream.sendState == .dataReceived, stream.receiveState == .dataRead {
-                // If both directions are closed, and all data is read, close the stream
-                stream.close(errorCode: nil)
+        let reassemblyMembership = pendingReassemblyDequeue.membership
+        while let flowID = pendingReassemblyDequeue.removeFirstIdentifier() {
+            performOnStream(flowID, in: &eventContext) {
+                (stream: inout Flow, ctx: inout NetworkContext.EventContext) in
+                stream.listMembership.remove(reassemblyMembership)
+                guard let frameArray = stream.dequeueReassembledData(connection: self) else {
+                    return
+                }
+                try? deliverInboundStreamData(
+                    flow: &stream,
+                    streamData: frameArray,
+                    in: &ctx
+                )
+                // When the stream is already in `resetReceived` state,
+                // it should be closed when we receive STOP_SENDING, so we
+                // only need to handle the `dataRead` state here. Otherwise,
+                // close once both directions are closed and all data is read.
+                let receiveIsDataRead = stream.receiveState == .dataRead
+                let shouldCloseStream =
+                    receiveIsDataRead
+                    && (stream.receivedStopSending
+                        || (!stream.closed && stream.sendState.isTerminal))
+                if shouldCloseStream {
+                    stream.close(errorCode: stream.closeError, in: &ctx)
+                }
             }
         }
-
-        sendFrames()
-
-        initialPendingItems.inboundStopped()
-        handshakePendingItems.inboundStopped()
-        applicationPendingItems.inboundStopped()
+        synchronizeStats()
+        // While the application batches its sends, whatever is pending (an ACK for the datagrams just
+        // received, say) goes out with the batch, when the application ends it: sending it now would
+        // put a datagram of its own on the wire just ahead of the data the application is about to
+        // write. If processPending() decided to ACK immediately, the ACK frame is already queued:
+        // bypass the ACK-only early return in sendFrames() so it is not held back until the delayed
+        // ACK timer fires.
+        if !pendOutboundData {
+            sendFrames(delayedACK: sendAckImmediately, in: &eventContext)
+        }
     }
 
     // Handle an outbound write to stream, queue the data for sending in the
     // send buffer and kick off sending from it. There is just one call with all
     // the written data.
-    public func serviceStreamDataToSend(flow flowID: MultiplexedFlowIdentifier) {
-        guard let stream = flow(for: flowID) else {
-            log.error("Unable to access state for flow \(flowID)")
-            return
+    public func serviceStreamDataToSend(
+        flow flowID: MultiplexedFlowIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        let serviced: Void? = performOnStream(flowID, in: &eventContext) {
+            (stream: inout Flow, ctx: inout NetworkContext.EventContext) in
+            serviceStreamDataToSend(stream: &stream, in: &ctx)
         }
+        if serviced == nil {
+            log.error("Unable to access state for flow \(flowID)")
+        }
+    }
 
+    // The stream is already borrowed from the flow table, so everything here works from the stream
+    // itself. Sending frames looks at streams and so is held back until the borrow ends.
+    public func serviceStreamDataToSend(
+        stream: inout Flow,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         guard let streamID = stream.streamID else {
             log.debug("Outbound packet is for an unknown stream ID")
             return
@@ -2417,16 +3147,15 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         let outboundInterval = QUICSignpost.outboundStarting(id: signpostID)
 
-        // Save a timestamp to avoid calculating `now` again during processing
-        currentSendTimestamp = .now
-        defer {
-            // Always reset
-            QUICSignpost.outboundStopping(outboundInterval)
-            currentSendTimestamp = nil
-        }
+        // Pin the clock so the whole batch is timed against one value rather than reading the
+        // clock again per packet
+        withPinnedClock {
+            defer {
+                QUICSignpost.outboundStopping(outboundInterval)
+            }
 
-        accessStreamDataToSend(flow: flowID) { streamData in
-            while var frame = streamData.popFirst() {
+            while !stream.upperSendQueue.isEmpty {
+                let frame = stream.upperSendQueue.removeFirst()
 
                 // If the connection is complete, it is always a FIN
                 let dataLength = frame.unclaimedLength
@@ -2437,37 +3166,59 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 // If the metadata is connection mode (so each metadata is a new stream)
                 // and the metadata is complete, this is also a FIN
 
-                if frame.protocolMetadatas.count > 0 {
-                    if frame.protocolMetadatas[0].metadata.matches(
-                        protocolIdentifier: QUICConnectionProtocol.identifier
-                    ) {
-                        isFinal = isFinal || metadataComplete
-                    }
+                if frame.firstMetadataMatches(protocolIdentifier: QUICConnectionProtocol.identifier) {
+                    isFinal = isFinal || metadataComplete
                 }
+                #if DatapathLogging
                 log.datapath(
                     "Handle outbound stream data for [\(streamID)] (size \(dataLength) metadataComplete: \(metadataComplete), connectionComplete: \(connectionComplete), isFinal: \(isFinal))"
                 )
+                #endif
 
                 if dataLength > 0 {
-                    processOutbound(frame: frame, flowID: flowID, stream: stream, isLast: isFinal)
-                    continue
-                } else if isFinal, let _ = knownFlows[streamID] {
-                    log.datapath("Treating zero length fin as a stop message")
-                    disconnect(flow: flowID, direction: .outbound)
+                    processOutbound(frame: frame, stream: &stream, isLast: isFinal)
                 } else {
-                    // For QUIC, empty frames with just metadata are not meaningful if they are not complete
-                    log.notice("Not processing outbound data of length 0")
+                    discardEmptyOutbound(
+                        frame: frame,
+                        isFinal: isFinal,
+                        stream: &stream,
+                        in: &eventContext
+                    )
                 }
-                frame.finalize(success: false)
             }
+
+            // appendStreamToService already declines streams whose data has all been sent
+            applicationPendingItems.appendStreamToService(&stream, connection: self)
+            // Note: trigger sending of any frames based on this external event
+            checkConnectionIdle(unackedPacketCount: self.ack.unackedPacketCount, in: &eventContext)
+
+            guard !pendOutboundData else {
+                log.datapath("Outbound data pended, ignore send frames")
+                return
+            }
+            sendFrames(in: &eventContext)
+            migration.evaluatePathRecoveryTimer(connection: self, in: &eventContext)
         }
 
-        if !stream.sendState.dataHasAlreadyBeenSent {
-            applicationPendingItems.appendStreamToService(stream)
+    }
+
+    // Zero length outbound frames are rare, so this is kept out of line. Inlining it would pull the
+    // disconnect path's dictionary accesses and retains into every call of serviceStreamDataToSend.
+    @inline(never)
+    private func discardEmptyOutbound(
+        frame: consuming Frame,
+        isFinal: Bool,
+        stream: inout Flow,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        if isFinal, let streamID = stream.streamID, let _ = knownFlows[streamID] {
+            log.datapath("Treating zero length fin as a stop message")
+            disconnect(stream: &stream, direction: .outbound, in: &eventContext)
+        } else {
+            // For QUIC, empty frames with just metadata are not meaningful if they are not complete
+            log.notice("Not processing outbound data of length 0")
         }
-        // Note: trigger sending of any frames based on this external event
-        checkConnectionIdle()
-        sendFrames()
+        frame.finalize(success: false)
     }
 
     #if !NETWORK_EMBEDDED
@@ -2480,33 +3231,46 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         if case .allFlows = flowID {
             let metadata = QUICProtocol.metadata()
-            metadata.perProtocolMetadata?.quicConnectionMetadata = self.connectionMetadata
+            metadata.mutablePerProtocolMetadata { metadata in
+                metadata?.replaceConnectionMetadata(self.connectionMetadata)
+            }
             return metadata as? ProtocolMetadata<P>
         }
 
-        if let datagramFlow = secondaryFlow(for: flowID) {
+        let datagramInfo = withSecondaryFlow(flowID) { (datagramFlow: inout SecondaryFlow) in
+            (flowID: datagramFlow.flowID, usableSize: datagramFlow.usableDatagramSize)
+        }
+        if let datagramInfo {
             let metadata = QUICProtocol.metadata()
-            metadata.perProtocolMetadata?.datagramFlowID = datagramFlow.flowID
-            metadata.perProtocolMetadata?.usableDatagramFrameSize = UInt16(
-                datagramFlow.usableDatagramSize
-            )
-            metadata.perProtocolMetadata?.isDatagramFlow = true
-            metadata.perProtocolMetadata?.quicConnectionMetadata = self.connectionMetadata
+            metadata.mutablePerProtocolMetadata { metadata in
+                metadata?.datagramFlowID = datagramInfo.flowID
+                metadata?.usableDatagramFrameSize = UInt16(
+                    datagramInfo.usableSize
+                )
+                metadata?.isDatagramFlow = true
+                metadata?.replaceConnectionMetadata(self.connectionMetadata)
+            }
             return metadata as? ProtocolMetadata<P>
         }
 
-        guard let stream = flow(for: flowID),
-            let streamID = stream.streamID
-        else {
+        let streamInfo = withFlow(flowID) {
+            (
+                stream: inout Flow
+            ) -> (metadata: ProtocolMetadata<QUICStreamProtocol>, id: QUICStreamID, type: QUICStreamType?)? in
+            guard let streamID = stream.streamID else { return nil }
+            return (stream.streamMetadata(), streamID, stream.streamType)
+        }
+        guard let streamInfo = streamInfo ?? nil else {
             return nil
         }
 
-        let metadata = QUICProtocol.metadata()
-        metadata.perProtocolMetadata = stream.streamMetadata
-        metadata.perProtocolMetadata?.quicConnectionMetadata = self.connectionMetadata
-        metadata.perProtocolMetadata?.streamID = streamID.value
-        if let streamType = stream.streamType {
-            metadata.perProtocolMetadata?.streamType = streamType
+        let metadata = streamInfo.metadata
+        metadata.mutablePerProtocolMetadata { metadata in
+            metadata?.replaceConnectionMetadata(self.connectionMetadata)
+            metadata?.streamID = streamInfo.id.value
+            if let streamType = streamInfo.type {
+                metadata?.streamType = streamType
+            }
         }
         return metadata as? ProtocolMetadata<P>
     }
@@ -2519,7 +3283,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         snapshot.sentTransportECNCapableAckedPacketCount = UInt64(clamping: self.stats[.ecnCapablePacketsAcknowledged])
         snapshot.sentTransportECNCapableMarkedPacketCount = UInt64(clamping: self.stats[.ecnCapablePacketsMarked])
         snapshot.sentTransportECNCapableLostPacketCount = UInt64(clamping: self.stats[.ecnCapablePacketsLost])
-        if let path = currentPath {
+        _ = withCurrentPath { (path: inout QUICPath) in
             snapshot.transportMinimumRTT = path.rtt.minRTT
             snapshot.transportSmoothedRTT = path.rtt.smoothedRTT
             snapshot.transportCurrentRTT = path.rtt.adjustedRTT
@@ -2531,28 +3295,26 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     public var protocolEstablishmentReport: ProtocolEstablishmentReport? {
         var clientAccurateECNState: ClientAccurateECNState = .ecnFeatureDisabled
         var l4sEnabled = false
-        if let path = currentPath {
+        _ = withCurrentPath { (path: inout QUICPath) in
             l4sEnabled = path.l4sEnabled
-            if let ecnState = path.ecnState?.state {
-                switch ecnState {
-                case .probing, .validate:
-                    clientAccurateECNState = .ecnFeatureEnabled
-                case .manglingDetected:
-                    clientAccurateECNState = .ecnNegotiationSuccessECTManglingDetected
-                case .handshakeValidationSuccess, .capable:
-                    clientAccurateECNState = .ecnNegotiationSuccess
-                case .blackholed:
-                    clientAccurateECNState = .ecnNegotiationBlackholed
-                case .unsupported:
-                    clientAccurateECNState = .ecnNotAvailable
-                default:
-                    break
-                }
+            switch path.ecnState.state {
+            case .probing, .validate:
+                clientAccurateECNState = .ecnFeatureEnabled
+            case .manglingDetected:
+                clientAccurateECNState = .ecnNegotiationSuccessECTManglingDetected
+            case .handshakeValidationSuccess, .capable:
+                clientAccurateECNState = .ecnNegotiationSuccess
+            case .blackholed:
+                clientAccurateECNState = .ecnNegotiationBlackholed
+            case .unsupported:
+                clientAccurateECNState = .ecnNotAvailable
+            default:
+                break
             }
         }
         var protocolEstablishmentReport = ProtocolEstablishmentReport(
-            handshakeMilliseconds: handshakeDuration,
-            handshakeRTTMilliseconds: handshakeRTT,
+            handshakeDuration: handshakeDuration,
+            handshakeRTT: handshakeRTT,
             protocolIdentifier: QUICConnectionProtocol.identifier,
             clientAccurateECNState: clientAccurateECNState
         )
@@ -2565,12 +3327,29 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     }
 
     func setupNewOutboundStream(
-        _ stream: QUICStreamInstance,
+        flow flowID: MultiplexedFlowIdentifier,
+        with protocolOptions: QUICStreamProtocol.Options
+    ) {
+        performOnStream(flowID) { (stream: inout Flow) in
+            setupNewOutboundStream(stream: &stream, with: protocolOptions)
+        }
+
+        // Check if there is already data to send.
+        //
+        // `setup(flow:)` runs on the attach path, which deliberately does not carry the context
+        // state, so this is a genuine entry point into the stack.
+        fromExternal { eventContext in
+            serviceStreamDataToSend(flow: flowID, in: &eventContext)
+        }
+    }
+
+    private func setupNewOutboundStream(
+        stream: inout Flow,
         with protocolOptions: QUICStreamProtocol.Options
     ) {
         let isUnidirectional = protocolOptions.isUnidirectional
 
-        let flowID = stream.identifier
+        let flowID = stream.flowIdentifier
         log.debug(
             "Setting up stream for flow ID \(flowID.debugDescription)"
         )
@@ -2599,7 +3378,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             streamID = nil
         }
 
-        stream.streamMetadata.quicConnectionMetadata = self.connectionMetadata
         stream.setup(streamID: streamID, logPrefixer: logPrefixer)
 
         if let remoteTransportParameters {
@@ -2622,6 +3400,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     localMaxData: UInt64(localMaxData)
                 )
             }
+            if streamID != nil {
+                // A stream that already has its ID never goes through `startOutboundStream`, which
+                // is where the send limit is otherwise first computed.
+                stream.updateOutboundFlowControlCredit(connection: self)
+            }
         }
 
         stream.unidirectional = isUnidirectional
@@ -2641,15 +3424,18 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         } else {
             log.debug("Add pending stream for flow \(flowID.debugDescription)")
             withMutableQUICStreams(unidirectional: stream.unidirectional) { mutableStreamsState in
-                mutableStreamsState.addPending(stream)
+                mutableStreamsState.addPending(&stream)
             }
             if self.state == .connected && streamBlocked {
                 // Send the STREAMS_*_BLOCKED frame if we are connected.
                 log.debug("Marked stream (flow \(flowID.debugDescription)) as pending")
-                stream.outboundStreamPending(
-                    connected: (self.state == .connected),
-                    connection: self
-                )
+                fromExternal { eventContext in
+                    stream.outboundStreamPending(
+                        connected: (self.state == .connected),
+                        connection: self,
+                        in: &eventContext
+                    )
+                }
             }
         }
 
@@ -2658,27 +3444,35 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         } else {
             stats.increment(.outboundBidirectionalStreams)
         }
-
-        // Check if there is already data to send
-        serviceStreamDataToSend(flow: flowID)
     }
 
     var deferClosing = false  // Set to defer closing until processing finishes
-    public func close(withCryptoError error: Int64, _ reason: String? = nil) {
-        closeError = QUICTransportError(cryptoError: error, reason)
+    func close(
+        withCryptoError error: Int64,
+        _ reason: String? = nil,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        if !deferredWork.isCloseDeferred {
+            // A close already waiting for a borrowed flow keeps its error to make sure the correct error is sent
+            closeError = QUICTransportError(cryptoError: error, reason)
+        }
         if !deferClosing {
-            close(sendCloseFrame: true)
+            close(sendCloseFrame: true, in: &eventContext)
         }
     }
 
-    public func close(
+    func close(
         with error: QUICTransportError.QUICTransportErrorCode,
         _ reason: String? = nil,
-        sendCloseFrame: Bool = true
+        sendCloseFrame: Bool = true,
+        in eventContext: inout NetworkContext.EventContext
     ) {
-        closeError = QUICTransportError(error, reason)
+        if !deferredWork.isCloseDeferred {
+            // A close already waiting for a borrowed flow keeps its error to make sure the correct error is sent
+            closeError = QUICTransportError(error, reason)
+        }
         if !deferClosing {
-            close(sendCloseFrame: sendCloseFrame)
+            close(sendCloseFrame: sendCloseFrame, in: &eventContext)
         }
     }
 
@@ -2686,21 +3480,32 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         applicationCloseError != nil
     }
 
-    public func close() {
-        close(sendCloseFrame: true)
+    /// Closes the connection from outside the protocol stack.
+    ///
+    /// Almost all closes originate inside the stack and should thread their own state into
+    /// `close(sendCloseFrame:in:)`. This entry point is for callers that are genuinely
+    /// external to the stack and therefore have to acquire the state themselves.
+    public func closeFromExternal() {
+        fromExternal { eventContext in
+            close(sendCloseFrame: true, in: &eventContext)
+        }
     }
 
     // Closing all flows, i.e. streams, and the connection itself
-    private func close(sendCloseFrame: Bool = true) {
+    func close(sendCloseFrame: Bool = true, in eventContext: inout NetworkContext.EventContext) {
+        // Closing tears down every stream, so it cannot happen while one is borrowed
+        guard !deferredWork.isFlowBorrowed else {
+            deferredWork.deferClose(sendCloseFrame: sendCloseFrame)
+            return
+        }
         if state.isTerminal || drainingScheduled {
             log.debug("Already in closing or draining state")
             return
         }
-        isPacing = false
 
         QUICSignpost.disconnect(id: signpostID)
 
-        flushPendingItems()
+        flushPendingItems(in: &eventContext)
 
         var space: PacketNumberSpace = .fromKeyState(keyState: keyState)
         if isServer {
@@ -2736,50 +3541,61 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 errorToReport = NetworkError(quicTransportError: closeError)
             }
         }
-        // We have received a bogus first packet and we didn't switch
-        // to a valid state.  Don't send a CONNECTION_CLOSE frame in that case.
-        if state != .idle {
+        // We have received a bogus first packet and we didn't switch to a valid state, or the
+        // connection was torn down before it was ever set up. Don't send a CONNECTION_CLOSE frame
+        // in that case, and don't move the state machine, which has no transition out of either.
+        if state != .idle, state != .invalid {
             // When sending frames, we may receive an error immediately
             // from the lower stack (due to defunct, for example)
             // so switch to closing state before sending packets.
-            // Note: sendFrames() before closing TLS based on this external event
-            state.change(to: .closing, logIDString: logPrefixer.logIDString)
-            sendFrames()
+            // Note: sendFrames(in: &eventContext) before closing TLS based on this external event
+            state = .closing
+            sendFrames(in: &eventContext)
         }
-        closeTLSFlow()
+        closeTLSFlow(in: &eventContext)
 
         knownFlows.removeAll()
+        // A stream still queued for a room-available notification is not going to get one, and the
+        // queue holds the stream, which names this connection as its parent.
+        forgetStreamsWaitingForOutboundRoom()
         localTransportParameters.removeAll()
         remoteTransportParameters?.removeAll()
 
+        let retiredMetadata = connectionMetadata
         connectionMetadata = .init()
 
-        deliverDisconnectedEvent(flow: .allFlows, error: errorToReport)
+        deliverDisconnectedEvent(flow: .allFlows, error: errorToReport, in: &eventContext)
 
         // After sending a CONNECTION_CLOSE frame, an endpoint immediately enters the closing state
         // After receiving a CONNECTION_CLOSE frame, endpoints enter the draining state;
         // The closing and draining connection states exist to ensure that connections close
         // cleanly and that delayed or reordered packets are properly discarded.
         // These states SHOULD persist for at least three times the current PTO interval as defined in [QUIC-RECOVERY].
-        if receivedConnectionClose {
+        let idleTimeout = self.idleTimeout
+        if receivedConnectionClose,
+            let drainTime = withCurrentPath({ (path: inout QUICPath) in
+                path.recoveryState.getMaxPTODrainTime(idleTimeout: idleTimeout)
+            })
+        {
             drainingScheduled = true
-            withCurrentPath { path in
-                _ = timer.insert(
-                    description: "draining",
-                    fromNow: path.recoveryState.getMaxPTODrainTime(idleTimeout: self.idleTimeout)
-                ) {
-                    self.drain()
-                }
+            _ = timer.insert(
+                description: "draining",
+                fromNow: drainTime,
+                timerNow: self.now,
+                in: &eventContext
+            ) { _, timerState in
+                self.drain(in: &timerState)
             }
         } else {
-            cleanupAndLogFinalData()
+            cleanupAndLogFinalData(in: &eventContext)
         }
 
         // Break all of the strong references to the metadata
         self.unsetMetadataHandlers()
+        self.unsetMetadataHandlers(on: retiredMetadata)
     }
 
-    func drain() {
+    func drain(in eventContext: inout NetworkContext.EventContext) {
         if state == .idle {
             log.debug("Connection is idle, not draining")
             return
@@ -2791,21 +3607,26 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
         // End in draining
         QUICSignpost.draining(id: signpostID)
-        state.change(to: .draining, logIDString: logPrefixer.logIDString)
-        cleanupAndLogFinalData()
+        state = .draining
+        cleanupAndLogFinalData(in: &eventContext)
     }
 
-    func cleanupAndLogFinalData() {
-        timer.stop()
-        ack.reset()
-        recovery.resetAll()
-        currentPath = nil
+    func cleanupAndLogFinalData(in eventContext: inout NetworkContext.EventContext) {
+        timer.stop(in: &eventContext)
+        ack.reset(in: &eventContext)
+        recovery.resetAll(in: &eventContext)
+        currentPathID = nil
         logSummary()
 
-        writeQLog()
+        writeQLog(in: &eventContext)
+        synchronizeStats()
     }
 
-    func keepaliveSendPingFrame(timeSinceLastReceived: NetworkDuration) {
+    func keepaliveSendPingFrame(
+        timeSinceLastReceived: NetworkDuration,
+        now: NetworkClock.Instant,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         // N.B.: allow 1ms of leeway.
         if timeSinceLastReceived + .milliseconds(1) >= keepaliveDuration {
             if maxKeepaliveCount > 0 && unackedKeepaliveCount >= maxKeepaliveCount {
@@ -2813,7 +3634,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     "Keep-alive timer fired, exceeding \(maxKeepaliveCount) outstanding keep-alives"
                 )
                 errorToReport = .posix(ETIMEDOUT)
-                close(with: .noError, "keepalive limit reached")
+                close(with: .noError, "keepalive limit reached", in: &eventContext)
                 return
             }
             log.info("Sending keep-alive frame, already have \(unackedKeepaliveCount) outstanding")
@@ -2824,25 +3645,39 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 $0.isKeepalive = true
             }
 
+            // The PING is queued but this send is timer-driven, not driven by an
+            // application write, so nothing else will report the connection
+            // active before the packet is transmitted.
+            checkConnectionIdle(unackedPacketCount: self.ack.unackedPacketCount, in: &eventContext)
+
             // Re-arm the timer
             if let keepaliveTimerID = keepaliveTimerID {
                 timer.reschedule(
                     identifier: keepaliveTimerID,
                     fromNow: keepaliveDuration,
-                    timerNow: self.now
+                    timerNow: now,
+                    in: &eventContext
                 )
             }
             // Keepalive packets ignore the congestion window.
-            sendFrames(ignoreCongestionWindow: true)
+            sendFrames(ignoreCongestionWindow: true, in: &eventContext)
             migration.checkForKeepaliveLoss(outstandingCount: unackedKeepaliveCount)
+        } else if let keepaliveTimerID = keepaliveTimerID {
+            // A packet arrived within the interval, e.g. the delayed ACK of the previous PING, so
+            // the next keep-alive still due.
+            timer.reschedule(
+                identifier: keepaliveTimerID,
+                fromNow: keepaliveDuration - timeSinceLastReceived,
+                timerNow: now,
+                in: &eventContext
+            )
         }
     }
 
-    func keepaliveHandler() {
+    func keepaliveHandler(firedAt now: NetworkClock.Instant, in eventContext: inout NetworkContext.EventContext) {
         // We try to delay the keep-alive by some delta amount
         // depending on when we last received a valid packet
         // from the remote side.
-        let now = NetworkClock.Instant.now
         if _slowPath(now < lastPacketReceivedTimestamp) {
             log.fault("Bogus lastPacketReceivedTimestamp")
             return
@@ -2853,10 +3688,13 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             "Keepalive: now: \(now), last packet: \(self.lastPacketReceivedTimestamp) timeSinceLastReceived: \(timeSinceLastReceived), interval: \(self.keepaliveDuration)"
         )
 
-        keepaliveSendPingFrame(timeSinceLastReceived: timeSinceLastReceived)
+        keepaliveSendPingFrame(timeSinceLastReceived: timeSinceLastReceived, now: now, in: &eventContext)
     }
 
-    func keepaliveConfigure(duration: NetworkDuration) {
+    func keepaliveConfigure(
+        duration: NetworkDuration,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         if keepaliveDuration == .zero && duration == .zero {
             // Nothing to enable/disable.
             return
@@ -2882,8 +3720,12 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             minIdleTime = .milliseconds(min(idleTimeoutLocal, idleTimeoutRemote))
         }
         if keepaliveTimerID == nil {
-            keepaliveTimerID = timer.insert(description: "keepalive") {
-                self.keepaliveHandler()
+            keepaliveTimerID = timer.insert(
+                description: "keepalive",
+                timerNow: self.now,
+                in: &eventContext
+            ) { firedAt, timerState in
+                self.keepaliveHandler(firedAt: firedAt, in: &timerState)
             }
         }
         // If connection has a non-zero timeout, keep-alive has to be less
@@ -2897,14 +3739,16 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 timer.reschedule(
                     identifier: timerID,
                     fromNow: .zero,
-                    timerNow: self.now
+                    timerNow: self.now,
+                    in: &eventContext
                 )
                 log.notice("Stopped keep-alive timer")
             } else if minIdleTime == .zero || keepaliveDuration < minIdleTime {
                 timer.reschedule(
                     identifier: timerID,
                     fromNow: keepaliveDuration,
-                    timerNow: self.now
+                    timerNow: self.now,
+                    in: &eventContext
                 )
                 log.notice("Started keep-alive timer (\(keepaliveDuration)")
             }
@@ -2919,6 +3763,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     var handshakePendingItems = PendingItems(packetNumberSpace: .handshake)
     var applicationPendingItems = PendingItems(packetNumberSpace: .applicationData)
     @discardableResult
+    @inline(always)
     func withPendingItems<T>(
         for packetNumberSpace: PacketNumberSpace,
         block: (inout PendingItems) -> T
@@ -2948,6 +3793,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
     }
     @discardableResult
+    @inline(always)
     func withPendingItemsForKeyState<T>(block: (inout PendingItems) -> T) -> T {
         let packetNumberSpace = PacketNumberSpace.fromKeyState(keyState: self.keyState)
         return withPendingItems(for: packetNumberSpace) { block(&$0) }
@@ -2965,16 +3811,23 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
     }
 
-    func flushPendingItems() {
+    func flushPendingItems(in eventContext: inout NetworkContext.EventContext) {
         initialPendingItems.flush()
         handshakePendingItems.flush()
-        applicationPendingItems.flush()
+        for flowID in applicationPendingItems.flushClearingQueuedStreams() {
+            clearStreamSendable(flowID)
+        }
     }
 
     // Indicates whether the asynchronous send continuation is running or not
     private var asyncSendRunning = false
 
-    private func capacityForPacketNumberSpace() -> Int {
+    // Storage for the packets recorded by a single sendFrames() call.
+    private var sentPackets = NetworkUniqueDeque<SentPacketRecord>(minimumCapacity: 10)
+    // Storage for `DeferredSealBatch.packets`, kept between bursts so each burst reuses it instead of allocating.
+    private var deferredSealPackets = NetworkUniqueDeque<Packet>(minimumCapacity: 10)
+
+    private func capacityForPacketNumberSpace(applicationPendingItems: inout PendingItems) -> Int {
         let packetNumberSpace = PacketNumberSpace.fromKeyState(keyState: self.keyState)
         if packetNumberSpace == .applicationData {
             if !applicationPendingItems.stream {
@@ -2987,8 +3840,192 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
     }
 
+    private func shrinkSentPacketsIfNecessary(sentPackets: inout NetworkUniqueDeque<SentPacketRecord>) {
+        assert(sentPackets.isEmpty)
+        // 'sentPackets' is held onto for the lifetime of the connection. If a send burst grows it
+        // beyond a certain limit then drop the capacity. This avoids bursty traffic bloating memory
+        // indefinitely.
+        if sentPackets.capacity > QUICPreferences.shared.maxSentPacketsCapacity {
+            sentPackets = NetworkUniqueDeque()
+        }
+    }
+
+    // MARK: - Send Frames logic
+
+    // Performs the sends that had to wait for the send path while a send or a borrowed flow was active.
+    // Only call this once the deferred-work state reports sends ready: replaying claims the send path.
+    func replayDeferredSends(
+        recoveryIsFree: Bool = true,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        guard recoveryIsFree else {
+            // Run when sendFramesFromRecovery holds access to recovery
+            while let pathSends = takePathSends() {
+                for pathSend in pathSends {
+                    replayDeferredPathSend(pathSend, recoveryIsFree: false, in: &eventContext)
+                }
+            }
+            return
+        }
+        repeat {
+            if let plain = deferredWork.takePlainSend() {
+                // Anything this send defers is replayed when it finishes
+                sendFrames(
+                    ignoreCongestionWindow: plain.ignoreCongestionWindow,
+                    delayedACK: plain.delayedACK,
+                    in: &eventContext
+                )
+            }
+            guard let pathSends = takePathSends() else { return }
+            for pathSend in pathSends {
+                replayDeferredPathSend(pathSend, recoveryIsFree: true, in: &eventContext)
+            }
+            // Replaying a path send does not record its packets with Recovery, so do that now. It
+            // can also have deferred more sends, which the next time round handles.
+            flushPendingRecoverySentPackets(in: &eventContext)
+        } while deferredWork.hasDeferredSends
+    }
+
+    // Runs a deferred sendFrames on path
+    private func replayDeferredPathSend(
+        _ pathSend: QUICDeferredWorkState.PathSend,
+        recoveryIsFree: Bool,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        // The path can have gone since the send was deferred
+        let pathID = pathSend.path
+        guard hasPath(pathID) else { return }
+        deferredWork.claimSendPath()
+        self.sentPackets.reserveCapacity(
+            capacityForPacketNumberSpace(applicationPendingItems: &applicationPendingItems)
+        )
+        var discardInitialRecoveryState = false
+        var sealFailed = false
+        _ = withPath(pathID) { (path: inout QUICPath) in
+            _ = sendFramesInternal(
+                path: &path,
+                ignoreCongestionWindow: pathSend.ignoreCongestionWindow,
+                retransmission: pathSend.retransmission,
+                sentPackets: &self.sentPackets,
+                initialPendingItems: &initialPendingItems,
+                handshakePendingItems: &handshakePendingItems,
+                applicationPendingItems: &applicationPendingItems,
+                discardInitialRecoveryState: &discardInitialRecoveryState,
+                batchSeals: recoveryIsFree,
+                sealFailed: &sealFailed,
+                in: &eventContext
+            )
+            forwardMigrationTimerResetRequest(from: &path)
+        }
+        if discardInitialRecoveryState {
+            // Discarding the packets credits the paths they were sent on, which is why the path is free
+            recovery.resetPNSpace(packetNumberSpace: .initial, connection: self)
+            _ = withPath(pathID) { (path: inout QUICPath) in
+                recovery.resetPTOCount(path: &path)
+            }
+        }
+        deliverQueuedOutboundRoomAvailableEvents(in: &eventContext)
+        deferredWork.releaseSendPath(wasActive: false)
+        // Only a replay that batched its seals can set this, and it only batches when `recovery` is free
+        if sealFailed {
+            closeAfterSealFailure(in: &eventContext)
+        }
+    }
+
+    // Makes sure that Recovery always records the sentPackets records for PTO bookkeeping
+    private func flushPendingRecoverySentPackets(in eventContext: inout NetworkContext.EventContext) {
+        guard !sentPackets.isEmpty else { return }
+        recovery.recordSentPackets(&sentPackets, connection: self, in: &eventContext)
+        shrinkSentPacketsIfNecessary(sentPackets: &sentPackets)
+    }
+
+    // Claims the send path so sends nested inside Ack.timerFired are deferred and run afterwards
+    func fireDelayedAckTimer(
+        at firedAt: NetworkClock.Instant,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        let wasActive = deferredWork.claimSendPath()
+        // Ack timer has a sendFrames nested inside of it.
+        ack.timerFired(at: firedAt, in: &eventContext)
+        guard deferredWork.releaseSendPath(wasActive: wasActive) else { return }
+
+        if let plain = deferredWork.takePlainSend() {
+            sendFrames(ignoreCongestionWindow: plain.ignoreCongestionWindow, delayedACK: true, in: &eventContext)
+
+            // `timerFired`'s own idle check ran before this deferred flush, while the ACK
+            // frame was still scheduled but not yet sent, so it couldn't observe idleness.
+            // Check again now that the flush has actually cleared the pending ACK.
+            checkConnectionIdle(unackedPacketCount: ack.unackedPacketCount, in: &eventContext)
+        } else {
+            replayDeferredSends(in: &eventContext)
+        }
+    }
+
+    // Claims the send path so sends nested inside Recovery.timerFired are deferred and run afterwards
+    func fireRecoveryTimer(
+        at firedAt: NetworkClock.Instant,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        let wasActive = deferredWork.claimSendPath()
+        flushPendingRecoverySentPackets(in: &eventContext)
+        recovery.timerFired(at: firedAt, in: &eventContext)
+        if deferredWork.releaseSendPath(wasActive: wasActive) {
+            replayDeferredSends(in: &eventContext)
+        }
+        // A probe can have added a PATH_CHALLENGE, which the migration timer has to be told about
+        resetMigrationTimerIfPending(in: &eventContext)
+    }
+
+    // Adds recovery and applicationPendingItems to avoid extra begin/end acccess checking overhead
     @discardableResult
-    func sendFrames(ignoreCongestionWindow: Bool = false, delayedACK: Bool = false) -> Bool {
+    /// Sends pending frames using an event context the caller already holds.
+    func sendFrames(
+        ignoreCongestionWindow: Bool = false,
+        delayedACK: Bool = false,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        // Any send waits while an existing send active, and while a flow is borrowed, since sending
+        // looks at the flow tables. The deferred-work state keeps track of this and reports ready once released.
+        // If any future work is deferred, that will be replayed at the bottom of this function.
+        guard deferredWork.claimSendPathIfFree() else {
+            deferredWork.deferSend(ignoreCongestionWindow: ignoreCongestionWindow, delayedACK: delayedACK)
+            return false
+        }
+        var sealFailed = false
+        let result = sendFrames(
+            ignoreCongestionWindow: ignoreCongestionWindow,
+            delayedACK: delayedACK,
+            sentPackets: &sentPackets,
+            recovery: &recovery,
+            initialPendingItems: &initialPendingItems,
+            handshakePendingItems: &handshakePendingItems,
+            applicationPendingItems: &applicationPendingItems,
+            sealFailed: &sealFailed,
+            in: &eventContext
+        )
+        let canReplay = deferredWork.releaseSendPath(wasActive: false)
+        if sealFailed {
+            // Everything the send held is released, so the connection can close here
+            closeAfterSealFailure(in: &eventContext)
+        } else if canReplay {
+            replayDeferredSends(in: &eventContext)
+        }
+        return result
+    }
+
+    @discardableResult
+    func sendFrames(
+        ignoreCongestionWindow: Bool = false,
+        delayedACK: Bool = false,
+        sentPackets: inout NetworkUniqueDeque<SentPacketRecord>,
+        recovery: inout Recovery,
+        initialPendingItems: inout PendingItems,
+        handshakePendingItems: inout PendingItems,
+        applicationPendingItems: inout PendingItems,
+        sealFailed: inout Bool,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        addQueuedRetireConnectionIDs(to: &applicationPendingItems)
         // Make sure there are packets to send
         guard
             initialPendingItems.hasPendingItems
@@ -2999,104 +4036,376 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
         // For ACK bundling purposes make sure to rely on the ACK-delay timer as much as possible,
         // unless an immediate ACK needs to be processed.
-        guard !applicationPendingItems.isAckOnly || delayedACK || ack.immediateAcks > 0 else {
+        // While the application batches, an ACK waits for the batch's end, whatever called to send it.
+        guard !applicationPendingItems.isAckOnly || delayedACK || (ack.immediateAcks > 0 && !pendOutboundData) else {
             // Make sure the ack-delay timer is armed if returning early
-            ack.scheduleDelayedAck()
+            ack.scheduleDelayedAck(in: &eventContext)
             return false
         }
-        return withCurrentPath { path in
-            var sentPackets = NetworkUniqueDeque<SentPacketRecord>(minimumCapacity: capacityForPacketNumberSpace())
-            var discardInitialRecoveryState = false
-            let success = sendFramesInternal(
-                path: path,
-                ignoreCongestionWindow: ignoreCongestionWindow,
-                retransmission: false,
-                sentPackets: &sentPackets,
-                discardInitialRecoveryState: &discardInitialRecoveryState
-            )
-
-            // Trigger PMTUD if necessary
-            var pmtudPackets = path.pmtudState.sendProbe(on: path)
-            while let pmtudPacket = pmtudPackets.popFirst() {
-                sentPackets.append(pmtudPacket)
+        // Building the packets is work on the path alone, so the path is borrowed in place for the build and
+        // passed along. Nothing that is called from here looks the path up again.
+        guard let currentPathID else {
+            return false
+        }
+        sentPackets.reserveCapacity(capacityForPacketNumberSpace(applicationPendingItems: &applicationPendingItems))
+        var discardInitialRecoveryState = false
+        var migrationTimerResetRequested = false
+        let built = withPath(currentPathID) { (path: inout QUICPath) -> Bool in
+            let success: Bool
+            if initialKeysDiscarded && isHandshakeConfirmed && applicationPendingItems.hasPendingItems {
+                // Once the handshake is complete only
+                // send application data from then on out.
+                success = sendApplicationFrames(
+                    path: &path,
+                    ignoreCongestionWindow: ignoreCongestionWindow,
+                    retransmission: false,
+                    sentPackets: &sentPackets,
+                    applicationPendingItems: &applicationPendingItems,
+                    batchSeals: true,
+                    sealFailed: &sealFailed,
+                    in: &eventContext
+                )
+            } else {
+                success = sendFramesInternal(
+                    path: &path,
+                    ignoreCongestionWindow: ignoreCongestionWindow,
+                    retransmission: false,
+                    sentPackets: &sentPackets,
+                    initialPendingItems: &initialPendingItems,
+                    handshakePendingItems: &handshakePendingItems,
+                    applicationPendingItems: &applicationPendingItems,
+                    discardInitialRecoveryState: &discardInitialRecoveryState,
+                    batchSeals: true,
+                    sealFailed: &sealFailed,
+                    in: &eventContext
+                )
             }
-            recovery.recordSentPackets(sentPackets, connection: self)
-            if discardInitialRecoveryState {
-                recovery.resetPNSpace(packetNumberSpace: .initial, connection: self)
-                withCurrentPath {
-                    recovery.resetPTOCount(path: $0)
+
+            // Trigger PMTUD if necessary. Most sends are not asked: only a search in progress has a probe to send.
+            if path.pmtudIsSearching {
+                path.withPMTUDState { (state: inout PMTUDState, path: inout QUICPath) in
+                    state.sendProbe(
+                        on: &path,
+                        sentPackets: &sentPackets,
+                        initialPendingItems: &initialPendingItems,
+                        handshakePendingItems: &handshakePendingItems,
+                        applicationPendingItems: &applicationPendingItems,
+                        in: &eventContext
+                    )
                 }
             }
+            // A send that sent a path challenge changes when the migration timer is due
+            migrationTimerResetRequested = forwardMigrationTimerResetRequest(from: &path)
             return success
         }
-    }
-
-    @discardableResult
-    func sendFrames(
-        on path: QUICPath,
-        ignoreCongestionWindow: Bool = false,
-        retransmission: Bool = false
-    ) -> Bool {
-        var sentPackets = NetworkUniqueDeque<SentPacketRecord>(minimumCapacity: capacityForPacketNumberSpace())
-        var discardInitialRecoveryState = false
-        let success = sendFramesInternal(
-            path: path,
-            ignoreCongestionWindow: ignoreCongestionWindow,
-            retransmission: retransmission,
-            sentPackets: &sentPackets,
-            discardInitialRecoveryState: &discardInitialRecoveryState
-        )
-        recovery.recordSentPackets(sentPackets, connection: self)
+        guard let success = built else {
+            // Sends wait while the current path is being worked on, so this is not expected
+            assertionFailure("A send found the current path borrowed")
+            return false
+        }
+        // Recovery looks at the path when it records the packets, so it does that once the path is free
+        recovery.recordSentPackets(&sentPackets, connection: self, in: &eventContext)
+        self.shrinkSentPacketsIfNecessary(sentPackets: &sentPackets)
         if discardInitialRecoveryState {
             recovery.resetPNSpace(packetNumberSpace: .initial, connection: self)
-            withCurrentPath {
-                recovery.resetPTOCount(path: $0)
+            _ = withPath(currentPathID) { (path: inout QUICPath) in
+                recovery.resetPTOCount(path: &path)
             }
+        }
+        deliverQueuedOutboundRoomAvailableEvents(in: &eventContext)
+        if migrationTimerResetRequested {
+            resetMigrationTimerIfPending(in: &eventContext)
+        }
+        return success
+    }
+
+    /// Sends pending frames on a path using an event context the caller already holds.
+    @discardableResult
+    func sendFrames(
+        on pathID: MultiplexingPathIdentifier,
+        ignoreCongestionWindow: Bool = false,
+        retransmission: Bool = false,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        // Waits for the send path and for any borrowed flow, like sendFrames
+        guard deferredWork.claimSendPathIfFree() else {
+            deferPathSend(
+                pathID,
+                ignoreCongestionWindow: ignoreCongestionWindow,
+                retransmission: retransmission
+            )
+            return false
+        }
+        guard hasPath(pathID) else {
+            // The path is gone
+            if deferredWork.releaseSendPath(wasActive: false) {
+                replayDeferredSends(in: &eventContext)
+            }
+            return false
+        }
+        self.sentPackets.reserveCapacity(
+            capacityForPacketNumberSpace(applicationPendingItems: &applicationPendingItems)
+        )
+        if pathID == currentPathID {
+            addQueuedRetireConnectionIDs(to: &applicationPendingItems)
+        }
+        var discardInitialRecoveryState = false
+        var sealFailed = false
+        var migrationTimerResetRequested = false
+        let sent = withPath(pathID) { (path: inout QUICPath) -> Bool in
+            let success = sendFramesInternal(
+                path: &path,
+                ignoreCongestionWindow: ignoreCongestionWindow,
+                retransmission: retransmission,
+                sentPackets: &self.sentPackets,
+                initialPendingItems: &initialPendingItems,
+                handshakePendingItems: &handshakePendingItems,
+                applicationPendingItems: &applicationPendingItems,
+                discardInitialRecoveryState: &discardInitialRecoveryState,
+                batchSeals: true,
+                sealFailed: &sealFailed,
+                in: &eventContext
+            )
+            migrationTimerResetRequested = forwardMigrationTimerResetRequest(from: &path)
+            return success
+        }
+        if sent == nil {
+            // Sends wait while a path is being worked on, so a path that is borrowed here is not expected
+            assertionFailure("A send found path \(pathID) borrowed")
+        }
+        let success = sent ?? false
+        // Recovery looks at the path when it records the packets, so it does that once the path is free
+        recovery.recordSentPackets(&self.sentPackets, connection: self, in: &eventContext)
+        self.shrinkSentPacketsIfNecessary(sentPackets: &sentPackets)
+        if discardInitialRecoveryState {
+            recovery.resetPNSpace(packetNumberSpace: .initial, connection: self)
+            _ = withPath(pathID) { (path: inout QUICPath) in
+                recovery.resetPTOCount(path: &path)
+            }
+        }
+        deliverQueuedOutboundRoomAvailableEvents(in: &eventContext)
+        let canReplay = deferredWork.releaseSendPath(wasActive: false)
+        if sealFailed {
+            closeAfterSealFailure(in: &eventContext)
+        } else if canReplay {
+            replayDeferredSends(in: &eventContext)
+        }
+        if migrationTimerResetRequested {
+            resetMigrationTimerIfPending(in: &eventContext)
         }
         return success
     }
 
     @discardableResult
     func sendFramesFromRecovery(
-        on path: QUICPath,
+        on path: inout QUICPath,
         ignoreCongestionWindow: Bool = false,
         retransmission: Bool = false,
-        discardInitialRecoveryState: inout Bool
+        discardInitialRecoveryState: inout Bool,
+        in eventContext: inout NetworkContext.EventContext
     ) -> NetworkUniqueDeque<SentPacketRecord> {
-        var sentPackets = NetworkUniqueDeque<SentPacketRecord>(minimumCapacity: capacityForPacketNumberSpace())
+        // sendFramesFromRecovery should always claim the send path so anything that
+        // comes in for sendFrames while this is active should drain afterwards
+        let wasActive = deferredWork.claimSendPath()
+        let result = sendFramesFromRecovery(
+            on: &path,
+            ignoreCongestionWindow: ignoreCongestionWindow,
+            retransmission: retransmission,
+            initialPendingItems: &initialPendingItems,
+            handshakePendingItems: &handshakePendingItems,
+            applicationPendingItems: &applicationPendingItems,
+            discardInitialRecoveryState: &discardInitialRecoveryState,
+            in: &eventContext
+        )
+        deliverQueuedOutboundRoomAvailableEvents(in: &eventContext)
+        if deferredWork.releaseSendPath(wasActive: wasActive) {
+            replayDeferredSends(recoveryIsFree: false, in: &eventContext)
+        }
+        return result
+    }
+
+    // Sends with pending items attached
+    @discardableResult
+    func sendFramesFromRecovery(
+        on path: inout QUICPath,
+        ignoreCongestionWindow: Bool = false,
+        retransmission: Bool = false,
+        initialPendingItems: inout PendingItems,
+        handshakePendingItems: inout PendingItems,
+        applicationPendingItems: inout PendingItems,
+        discardInitialRecoveryState: inout Bool,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> NetworkUniqueDeque<SentPacketRecord> {
+        var sentPackets = NetworkUniqueDeque<SentPacketRecord>(
+            minimumCapacity: capacityForPacketNumberSpace(applicationPendingItems: &applicationPendingItems)
+        )
+        var sealFailed = false
         _ = sendFramesInternal(
-            path: path,
+            path: &path,
             ignoreCongestionWindow: ignoreCongestionWindow,
             retransmission: retransmission,
             sentPackets: &sentPackets,
-            discardInitialRecoveryState: &discardInitialRecoveryState
+            initialPendingItems: &initialPendingItems,
+            handshakePendingItems: &handshakePendingItems,
+            applicationPendingItems: &applicationPendingItems,
+            discardInitialRecoveryState: &discardInitialRecoveryState,
+            batchSeals: false,
+            sealFailed: &sealFailed,
+            in: &eventContext
         )
         return sentPackets
     }
 
-    func recordSentPackets(_ block: () -> NetworkUniqueDeque<SentPacketRecord>) {
-        let sentPackets = block()
-        recovery.recordSentPackets(sentPackets, connection: self)
+    // Sends with pending items attached, appending into a caller-provided buffer to avoid
+    // allocating a fresh deque per call.
+    @discardableResult
+    func sendFramesFromRecovery(
+        on path: inout QUICPath,
+        ignoreCongestionWindow: Bool = false,
+        retransmission: Bool = false,
+        sentPackets: inout NetworkUniqueDeque<SentPacketRecord>,
+        initialPendingItems: inout PendingItems,
+        handshakePendingItems: inout PendingItems,
+        applicationPendingItems: inout PendingItems,
+        discardInitialRecoveryState: inout Bool,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        var sealFailed = false
+        let success = sendFramesInternal(
+            path: &path,
+            ignoreCongestionWindow: ignoreCongestionWindow,
+            retransmission: retransmission,
+            sentPackets: &sentPackets,
+            initialPendingItems: &initialPendingItems,
+            handshakePendingItems: &handshakePendingItems,
+            applicationPendingItems: &applicationPendingItems,
+            discardInitialRecoveryState: &discardInitialRecoveryState,
+            batchSeals: false,
+            sealFailed: &sealFailed,
+            in: &eventContext
+        )
+        deliverQueuedOutboundRoomAvailableEvents(in: &eventContext)
+        return success
     }
 
-    public func handleOutboundRoomAvailableEvent(path pathID: MultiplexingPathIdentifier) {
-        guard let path = path(for: pathID) else { return }
-        sendFrames(on: path)
+    func recordSentPackets(
+        in eventContext: inout NetworkContext.EventContext,
+        _ block: (inout NetworkUniqueDeque<SentPacketRecord>, inout NetworkContext.EventContext) -> Void
+    ) {
+        block(&self.sentPackets, &eventContext)
+        recovery.recordSentPackets(&self.sentPackets, connection: self, in: &eventContext)
+        self.shrinkSentPacketsIfNecessary(sentPackets: &self.sentPackets)
     }
 
-    private func buildOutboundFrameBatch(availableCongestionWindow: UInt64) -> FrameArray {
+    /// Streams whose outbound flow-control permit reopened while a packet was being built.
+    ///
+    /// The room-available event has to reach the upper protocol with the event context in hand,
+    /// and the packet-building path does not carry one, so the notification waits here until the
+    /// send completes.
+    private var streamsWithReopenedOutboundRoom = [MultiplexedFlowIdentifier]()
+
+    func queueOutboundRoomAvailableEvent(for stream: inout QUICStreamInstance) {
+        if stream.listMembership.contains(.reopenedOutboundRoom) {
+            return
+        }
+        stream.listMembership.insert(.reopenedOutboundRoom)
+        self.streamsWithReopenedOutboundRoom.append(stream.flowIdentifier)
+    }
+
+    /// Remembers a stream whose writer was told there is no room, so the writer is woken when
+    /// room returns. A stream that can never send again has no room to wait for.
+    func awaitOutboundRoom(of stream: inout QUICStreamInstance) {
+        if stream.receivedStopSending || stream.closed || stream.writeClosed {
+            return
+        }
+        self.streamsAwaitingOutboundRoom.append(&stream)
+    }
+
+    /// Drops every stream from the awaiting and reopened lists and clears their memberships, so no
+    /// writer is woken for room after the connection has closed and no stream keeps a membership for
+    /// a list that no longer holds it.
+    private func forgetStreamsWaitingForOutboundRoom() {
+        let awaitingMembership = self.streamsAwaitingOutboundRoom.membership
+        while let flowID = self.streamsAwaitingOutboundRoom.removeFirstIdentifier() {
+            withFlow(flowID) { (stream: inout Flow) in
+                stream.listMembership.subtract(awaitingMembership)
+            }
+        }
+        for flowID in self.streamsWithReopenedOutboundRoom {
+            withFlow(flowID) { (stream: inout Flow) in
+                stream.listMembership.subtract(.reopenedOutboundRoom)
+            }
+        }
+        self.streamsWithReopenedOutboundRoom.removeAll()
+    }
+
+    /// Moves each stream that has room again from the awaiting list to the reopened list.
+    ///
+    /// The room of a stream depends on the pending bytes of the whole connection, the congestion
+    /// window, and the peer's limits, so any send or acknowledgment can reopen a stream that did
+    /// not send anything itself.
+    private func reopenStreamsAwaitingOutboundRoom() {
+        let awaitingMembership = self.streamsAwaitingOutboundRoom.membership
+        var remainingStreamCount = self.streamsAwaitingOutboundRoom.count
+        while remainingStreamCount > 0 {
+            remainingStreamCount &-= 1
+            guard let flowID = self.streamsAwaitingOutboundRoom.removeFirstIdentifier() else {
+                continue
+            }
+            withFlow(flowID) { (stream: inout Flow) in
+                stream.listMembership.remove(awaitingMembership)
+                stream.updateOutboundFlowControlCredit(connection: self)
+                if stream.maximumStreamDataSize > 0 {
+                    self.queueOutboundRoomAvailableEvent(for: &stream)
+                } else {
+                    self.awaitOutboundRoom(of: &stream)
+                }
+            }
+        }
+    }
+
+    func deliverQueuedOutboundRoomAvailableEvents(
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        if !streamsAwaitingOutboundRoom.isEmpty {
+            reopenStreamsAwaitingOutboundRoom()
+        }
+        guard !streamsWithReopenedOutboundRoom.isEmpty else { return }
+        let streams = streamsWithReopenedOutboundRoom
+        streamsWithReopenedOutboundRoom.removeAll(keepingCapacity: true)
+        for flowID in streams {
+            withFlow(flowID) { (stream: inout QUICStreamInstance) in
+                stream.listMembership.remove(.reopenedOutboundRoom)
+                stream.upper.deliverOutboundRoomAvailableEvent(from: stream.identifier, in: &eventContext)
+            }
+        }
+    }
+
+    public func handleOutboundRoomAvailableEvent(
+        path pathID: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        sendFrames(on: pathID, in: &eventContext)
+    }
+
+    private func buildOutboundFrameBatch(
+        path: inout QUICPath,
+        availableCongestionWindow: UInt64,
+        applicationPendingItems: inout PendingItems,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> FrameArray {
         var outboundBatch = FrameArray()
         // If ACK is only set or the connection is blocked just send empty batch
-        if applicationPendingItems.isAckSet || self.hasSentDataBlocked {
+        if applicationPendingItems.isAckOnly || self.hasSentDataBlocked {
             return outboundBatch
         }
         let sendDataLength = self.flowControlState.pendingOutboundBytesToSend
-        if let currentPath, sendDataLength > 0 {
+        if sendDataLength > 0 {
             var requestedFrameLength: Int = 0
             if let probeMSS = applicationPendingItems.pmtudProbeMSS {
                 requestedFrameLength = probeMSS
             } else {
-                requestedFrameLength = currentPath.mss
+                requestedFrameLength = path.mss
             }
             // For small writes, the standard path works fine, for larger writes create a batched frame array
             if sendDataLength >= requestedFrameLength {
@@ -3109,10 +4418,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 batchLength = min(batchLength, Constants.packetBurstCount)
                 // Only request if we have a batchLength greater than 1
                 if batchLength > 1,
-                    let outFrames = try? getDatagramsToSend(
-                        path: currentPath.identifier,
+                    let outFrames = try? path.lower.invokeGetDatagramsToSend(
                         maximumDatagramCount: batchLength,
-                        minimumDatagramSize: requestedFrameLength
+                        minimumDatagramSize: requestedFrameLength,
+                        for: path.identifier,
+                        in: &eventContext
                     )
                 {
                     outboundBatch = outFrames
@@ -3122,193 +4432,141 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         return outboundBatch
     }
 
-    private func sendOutboundFrames(_ outboundFrames: consuming FrameArray, on path: QUICPath) {
-        guard !outboundFrames.isEmpty else { return }
-        do throws(NetworkError) {
-            try self.enqueueOutboundDatagrams(
-                path: path.identifier,
-                datagrams: outboundFrames
-            )
-            try self.sendEnqueuedOutboundDatagrams(path: path.identifier)
-        } catch {
-            log.error("Failed to send outbound datagrams: \(error)")
-        }
+    private func sendOutboundFrames(
+        on path: inout QUICPath,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        var noSpareBatch = FrameArray()
+        sendOutboundFrames(on: &path, adoptingStorageOf: &noSpareBatch, in: &eventContext)
     }
 
-    // Don't use directly, use above sendFrames*()
-    private func sendFramesInternal(
-        path: QUICPath,
-        ignoreCongestionWindow: Bool = false,
-        retransmission: Bool = false,
-        sentPackets: inout NetworkUniqueDeque<SentPacketRecord>,
-        discardInitialRecoveryState: inout Bool
-    ) -> Bool {
-        // Handle the case of having additional paths at the very beginning of the connection.
-        if path.mss == 0 {
-            setInitialMSS(on: path)
-        }
+    // `spareBatch` should be empty; one that holds frames is not adopted. Its storage is spent once its frames
+    // have all become packets, and becomes the send queue's storage in place of storage allocated for the next
+    // batch.
+    private func sendOutboundFrames(
+        on path: inout QUICPath,
+        adoptingStorageOf spareBatch: inout FrameArray,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        path.serviceLowerSendQueue(adoptingStorageOf: &spareBatch, in: &eventContext)
+    }
 
-        var drop = false
-        guard canSendFrames(on: path, drop: &drop) else {
-            return drop
-        }
-
-        var totalSendBytes: UInt64 = 0
-        // Ignoring is equivalent to an infinite window
-        var availableCongestionWindow = UInt64.max
-        if !ignoreCongestionWindow {
-            availableCongestionWindow = path.congestionControlAvailableCongestionWindow
-        }
-
-        let startSendingTimestamp = self.now
-        if path != currentPath {
-            // If the isn't current, send only items for the path
-            guard path.hasPendingItems(now: startSendingTimestamp) else {
-                return false
-            }
-            var pendingItems = PendingItems(
-                packetNumberSpace: PacketNumberSpace.fromKeyState(keyState: keyState)
-            )
-            path.addPendingItems(&pendingItems, now: startSendingTimestamp)
-            var datagramBatch = FrameArray()
-            if self.flowControlState.pendingOutboundBytesToSend > 0 && availableCongestionWindow > 0 {
-                datagramBatch = buildOutboundFrameBatch(
-                    availableCongestionWindow: (availableCongestionWindow - totalSendBytes)
-                )
-            }
-            var outboundFrameArray = FrameArray()
-            let success = buildSinglePacketForKeyState(
-                self.keyState,
-                pendingItems: &pendingItems,
-                sentPackets: &sentPackets,
-                on: path,
-                ignoreCongestionWindow: ignoreCongestionWindow,
-                availableCongestionWindow: &availableCongestionWindow,
-                totalSendBytes: &totalSendBytes,
-                retransmission: retransmission,
-                datagramBatch: &datagramBatch,
-                outboundFrames: &outboundFrameArray
-            )
-            if !outboundFrameArray.isEmpty {
-                sendOutboundFrames(outboundFrameArray, on: path)
-            }
-            return success
-        }
-
-        // Make sure there is something to send, do not allocate empty frame arrays if we do not have to.
-        guard
-            initialPendingItems.hasPendingItems || handshakePendingItems.hasPendingItems
-                || applicationPendingItems.hasPendingItems
-        else {
-            return false
-        }
-        var datagramBatch = FrameArray()
+    // Shared by sendApplicationFrames and sendFramesInternal to build the datagram batch.
+    private func prepareApplicationDatagramBatch(
+        path: inout QUICPath,
+        availableCongestionWindow: UInt64,
+        totalSendBytes: UInt64,
+        startSendingTimestamp: NetworkClock.Instant,
+        applicationPendingItems: inout PendingItems,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> FrameArray {
+        let datagramBatch: FrameArray
         if self.flowControlState.pendingOutboundBytesToSend > 0 && availableCongestionWindow > 0 {
             datagramBatch = buildOutboundFrameBatch(
-                availableCongestionWindow: (availableCongestionWindow - totalSendBytes)
+                path: &path,
+                availableCongestionWindow: (availableCongestionWindow - totalSendBytes),
+                applicationPendingItems: &applicationPendingItems,
+                in: &eventContext
             )
+        } else {
+            datagramBatch = FrameArray()
         }
 
         // Sending on the current path.
         // Add the path frames to the items for application data
-        withPendingItems(for: .applicationData) {
-            path.addPendingItems(&$0, now: startSendingTimestamp)
+        path.addPendingItems(&applicationPendingItems, now: startSendingTimestamp, in: &eventContext)
+        return datagramBatch
+    }
+
+    // Seals the packets built for a burst. Their frames are already in the path's send queue, which nothing
+    // sends from until the burst is over, so they are sealed where they lie.
+    //
+    // A packet that cannot be sealed means the connection's crypto state is broken, so the connection is
+    // closed with an internal error rather than carrying on with packets that never reached the wire.
+    // Packets sealed before the failure are still sent.
+    private func flushDeferredSeals(
+        _ sealBatch: inout DeferredSealBatch,
+        protector: inout Protector,
+        path: inout QUICPath
+    ) -> Bool {
+        guard !sealBatch.packets.isEmpty else {
+            return true
         }
-
-        defer {
-            if !datagramBatch.isEmpty {
-                datagramBatch.finalizeAllFramesAsFailed()
-            }
+        let dropped = protector.sealBatch(packets: &sealBatch.packets, frames: &path.lowerSendQueue)
+        if dropped > 0 {
+            log.error("Failed to seal packet, dropped \(dropped) packets")
         }
+        return dropped == 0
+    }
 
-        var outboundFrameArray = FrameArray()
-        if !initialKeysDiscarded {
-            while initialPendingItems.hasPendingItems {
-                if initialKeysDiscarded {
-                    initialPendingItems.flush()
-                    break
-                }
+    // A packet that cannot be sealed means the connection's crypto state is broken, so the connection is closed
+    // with an internal error. The send functions report that through a `sealFailed` flag, and whichever one
+    // is the outermost owner of the send path closes once everything it held has been released. Sends that run
+    // while `recovery` is borrowed do not batch their seals, so they never set the flag.
+    private func closeAfterSealFailure(in eventContext: inout NetworkContext.EventContext) {
+        close(with: .internalError, "Failed to seal packet", in: &eventContext)
+    }
 
-                guard
-                    buildSinglePacketForKeyState(
-                        .initial,
-                        pendingItems: &initialPendingItems,
-                        sentPackets: &sentPackets,
-                        on: path,
-                        ignoreCongestionWindow: ignoreCongestionWindow,
-                        availableCongestionWindow: &availableCongestionWindow,
-                        totalSendBytes: &totalSendBytes,
-                        retransmission: retransmission,
-                        datagramBatch: &datagramBatch,
-                        outboundFrames: &outboundFrameArray
-                    )
-                else {
-                    break
-                }
-                if !ignoreCongestionWindow && totalSendBytes >= availableCongestionWindow {
-                    break
-                }
-            }
-        }
-
-        while handshakePendingItems.hasPendingItems {
-            if isHandshakeConfirmed {
-                handshakePendingItems.flush()
-                break
-            }
-
-            // Discard keys first to make sure we have room in congestion control
-            if !isServer && !initialKeysDiscarded {
-                discardInitialRecoveryState = true
-                discardKeys(keyState: .initial, discardRecoveryState: false)
-                initialKeysDiscarded = true
-            }
-
-            guard
-                buildSinglePacketForKeyState(
-                    .handshake,
-                    pendingItems: &handshakePendingItems,
-                    sentPackets: &sentPackets,
-                    on: path,
-                    ignoreCongestionWindow: ignoreCongestionWindow,
-                    availableCongestionWindow: &availableCongestionWindow,
-                    totalSendBytes: &totalSendBytes,
-                    retransmission: retransmission,
-                    datagramBatch: &datagramBatch,
-                    outboundFrames: &outboundFrameArray
-                )
-            else {
-                break
-            }
-            if !ignoreCongestionWindow && totalSendBytes >= availableCongestionWindow {
-                break
-            }
-        }
-
+    // Shared by sendApplicationFrames and sendFramesInternal.
+    //
+    // `probeBurstLimit` is how many datagrams a send that ignores the congestion window may still send;
+    // the Initial and Handshake spaces spend from the same budget before this runs.
+    private func runApplicationBurstLoop(
+        keyState: PacketKeyState,
+        path: inout QUICPath,
+        ignoreCongestionWindow: Bool,
+        probeBurstLimit: Int,
+        retransmission: Bool,
+        startSendingTimestamp: NetworkClock.Instant,
+        availableCongestionWindow: inout UInt64,
+        totalSendBytes: inout UInt64,
+        datagramBatch: inout FrameArray,
+        sentPackets: inout NetworkUniqueDeque<SentPacketRecord>,
+        protector: inout Protector,
+        stats: inout Statistics,
+        ecn: inout ECN,
+        applicationPendingItems: inout PendingItems,
+        totalTxBytes: inout Int,
+        totalTxPackets: inout Int,
+        batchSeals: Bool,
+        sealFailed: inout Bool,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         var packetBurst = 0
         var packetBurstTotal = 0
-        while applicationPendingItems.hasPendingItems {
-            let keyState: PacketKeyState
-            if self.keyState == .initial {
-                keyState = .earlyData
-            } else if self.keyState == .phase1 {
-                keyState = .phase1
-            } else {
-                keyState = .phase0
+        // A send that ignores the congestion window is a probe and goes out when the window is already
+        // full; a burst beyond `probeBurstLimit` only adds in-flight bytes that nothing will acknowledge.
+        let burstLimit = ignoreCongestionWindow ? probeBurstLimit : Constants.maxPacketBurstCount
+        if burstLimit == 0 {
+            // The Initial and Handshake packets used the whole probe budget; send the rest as usual.
+            if applicationPendingItems.hasPendingItems {
+                burstLimitReached(in: &eventContext)
             }
-
+            return
+        }
+        // Seal the whole burst together once it is built, rather than packet by packet. Callers that run
+        // while `recovery` is borrowed seal inline instead, because a failure there could not close the connection.
+        var sealBatch = DeferredSealBatch(isEnabled: batchSeals)
+        swap(&sealBatch.packets, &deferredSealPackets)
+        while applicationPendingItems.hasPendingItems {
             guard
                 buildSinglePacketForKeyState(
                     keyState,
                     pendingItems: &applicationPendingItems,
                     sentPackets: &sentPackets,
-                    on: path,
+                    on: &path,
                     ignoreCongestionWindow: ignoreCongestionWindow,
                     availableCongestionWindow: &availableCongestionWindow,
                     totalSendBytes: &totalSendBytes,
                     retransmission: retransmission,
                     datagramBatch: &datagramBatch,
-                    outboundFrames: &outboundFrameArray
+                    protector: &protector,
+                    stats: &stats,
+                    ecn: &ecn,
+                    totalTxBytes: &totalTxBytes,
+                    totalTxPackets: &totalTxPackets,
+                    sealBatch: &sealBatch,
+                    in: &eventContext
                 )
             else {
                 break
@@ -3322,12 +4580,18 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             packetBurst += 1
             packetBurstTotal += 1
 
-            if packetBurstTotal >= Constants.maxPacketBurstCount {
+            if packetBurstTotal >= burstLimit {
                 // The maximum total packet count has been reached
                 shouldEndBurst = true
             } else if packetBurst >= Constants.packetBurstCount {
                 // The packet burst count has been reached, check the time
-                if startSendingTimestamp.duration(to: .now) >= Constants.maxPacketBurstDuration {
+                //
+                // Deliberately the context's clock rather than `self.now`: under a batch `self.now` is
+                // pinned, and `startSendingTimestamp` came from it, so comparing the two would
+                // always give zero and the cap could never be reached.
+                if startSendingTimestamp.duration(to: context.now)
+                    >= Constants.maxPacketBurstDuration
+                {
                     // The maximum burst time has been reached
                     shouldEndBurst = true
                 } else {
@@ -3336,23 +4600,359 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     if datagramBatch.isEmpty {
                         // If sending packet bursts and the original batch of prefetched datagrams is empty, fetch a new batch
                         datagramBatch = buildOutboundFrameBatch(
-                            availableCongestionWindow: (availableCongestionWindow - totalSendBytes)
+                            path: &path,
+                            availableCongestionWindow: (availableCongestionWindow - totalSendBytes),
+                            applicationPendingItems: &applicationPendingItems,
+                            in: &eventContext
                         )
                     }
                 }
             }
-
             // If we've exceeded the send burst limit, trigger an async before servicing more data
             if shouldEndBurst {
-                log.datapath("burst limit application data")
+                log.datapath("Burst limit application data")
                 applicationPendingItems.rotateFirstStreamToService()
-                burstLimitReached()
+                burstLimitReached(in: &eventContext)
                 break
             }
         }
-        if !outboundFrameArray.isEmpty {
-            sendOutboundFrames(outboundFrameArray, on: path)
+        if !flushDeferredSeals(&sealBatch, protector: &protector, path: &path) {
+            sealFailed = true
         }
+        swap(&sealBatch.packets, &deferredSealPackets)
+    }
+
+    // Used to send only application data
+    private func sendApplicationFrames(
+        path: inout QUICPath,
+        ignoreCongestionWindow: Bool = false,
+        retransmission: Bool = false,
+        sentPackets: inout NetworkUniqueDeque<SentPacketRecord>,
+        applicationPendingItems: inout PendingItems,
+        batchSeals: Bool,
+        sealFailed: inout Bool,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        // Handle the case of having additional paths at the very beginning of the connection.
+        if path.mss == 0 {
+            setInitialMSS(on: &path)
+        }
+
+        defer {
+            synchronizeStats()
+        }
+
+        var drop = false
+        guard canSendFrames(on: &path, drop: &drop) else {
+            return drop
+        }
+
+        var totalSendBytes: UInt64 = 0
+        // Ignoring is equivalent to an infinite window
+        var availableCongestionWindow = UInt64.max
+        if !ignoreCongestionWindow {
+            availableCongestionWindow = path.congestionControlAvailableCongestionWindow
+        }
+
+        let startSendingTimestamp = self.now
+        var totalTxBytes: Int = 0
+        var totalTxPackets: Int = 0
+
+        var datagramBatch = prepareApplicationDatagramBatch(
+            path: &path,
+            availableCongestionWindow: availableCongestionWindow,
+            totalSendBytes: totalSendBytes,
+            startSendingTimestamp: startSendingTimestamp,
+            applicationPendingItems: &applicationPendingItems,
+            in: &eventContext
+        )
+
+        defer {
+            if !datagramBatch.isEmpty {
+                datagramBatch.finalizeAllFramesAsFailed()
+            }
+        }
+
+        // keyState can only be .phase0 or .phase1 here: initial keys are discarded and the
+        // handshake is confirmed, so .earlyData is no longer possible.
+        let packetKeyState: PacketKeyState = self.keyState == .phase1 ? .phase1 : .phase0
+
+        runApplicationBurstLoop(
+            keyState: packetKeyState,
+            path: &path,
+            ignoreCongestionWindow: ignoreCongestionWindow,
+            probeBurstLimit: Constants.maxProbeBurstCount,
+            retransmission: retransmission,
+            startSendingTimestamp: startSendingTimestamp,
+            availableCongestionWindow: &availableCongestionWindow,
+            totalSendBytes: &totalSendBytes,
+            datagramBatch: &datagramBatch,
+            sentPackets: &sentPackets,
+            protector: &protector,
+            stats: &stats,
+            ecn: &ecn,
+            applicationPendingItems: &applicationPendingItems,
+            totalTxBytes: &totalTxBytes,
+            totalTxPackets: &totalTxPackets,
+            batchSeals: batchSeals,
+            sealFailed: &sealFailed,
+            in: &eventContext
+        )
+        recordTxPackets(
+            totalTxBytes: totalTxBytes,
+            totalPackets: totalTxPackets,
+            pathStatistics: &path.pathStatistics,
+            connectionStatistics: &stats
+        )
+        sendOutboundFrames(on: &path, adoptingStorageOf: &datagramBatch, in: &eventContext)
+        return true
+    }
+
+    // Don't use directly, use above sendFrames*()
+    private func sendFramesInternal(
+        path: inout QUICPath,
+        ignoreCongestionWindow: Bool = false,
+        retransmission: Bool = false,
+        sentPackets: inout NetworkUniqueDeque<SentPacketRecord>,
+        initialPendingItems: inout PendingItems,
+        handshakePendingItems: inout PendingItems,
+        applicationPendingItems: inout PendingItems,
+        discardInitialRecoveryState: inout Bool,
+        batchSeals: Bool,
+        sealFailed: inout Bool,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        // Handle the case of having additional paths at the very beginning of the connection.
+        if path.mss == 0 {
+            setInitialMSS(on: &path)
+        }
+
+        var drop = false
+        guard canSendFrames(on: &path, drop: &drop) else {
+            return drop
+        }
+
+        // Initial, Handshake and single-path packets are sealed as they are built.
+        var sealBatch = DeferredSealBatch(isEnabled: false)
+        var totalSendBytes: UInt64 = 0
+        var totalTxBytes: Int = 0
+        var totalTxPackets: Int = 0
+        // Ignoring is equivalent to an infinite window
+        var availableCongestionWindow = UInt64.max
+        if !ignoreCongestionWindow {
+            availableCongestionWindow = path.congestionControlAvailableCongestionWindow
+        }
+
+        let startSendingTimestamp = self.now
+        if path.pathIdentifier != currentPathID {
+            // If the isn't current, send only items for the path
+            guard path.hasPendingItems(now: startSendingTimestamp) else {
+                return false
+            }
+            // RFC 9000 - Address Validation: the anti-amplification limit for an unvalidated
+            // path is enforced when the packet is sized in buildSinglePacketForKeyState. Check
+            // it here too, before pending items are built, so a PATH_CHALLENGE or PATH_RESPONSE
+            // that cannot be sent yet stays pending instead of being consumed and lost.
+            let amplificationBudget = remainingAmplificationBudget(on: path, isServer: isServer)
+            if let budget = amplificationBudget {
+                let smallPacketSize = Packet.shortPacketSize(
+                    destinationConnectionIDLength: path.dcid?.length ?? 0,
+                    tagSize: Int(protector.getTagSize(for: self.keyState)),
+                    payloadLength: FramePathChallenge.encodedLength
+                )
+                if budget < smallPacketSize {
+                    log.error("Path is limited by anti-amplification, insufficient budget for minimum packet")
+                    return false
+                }
+            }
+            var pendingItems = PendingItems(
+                packetNumberSpace: PacketNumberSpace.fromKeyState(keyState: keyState)
+            )
+            path.addPendingItems(&pendingItems, now: startSendingTimestamp, in: &eventContext)
+            var datagramBatch = FrameArray()
+            let success = buildSinglePacketForKeyState(
+                self.keyState,
+                pendingItems: &pendingItems,
+                sentPackets: &sentPackets,
+                on: &path,
+                ignoreCongestionWindow: ignoreCongestionWindow,
+                availableCongestionWindow: &availableCongestionWindow,
+                totalSendBytes: &totalSendBytes,
+                retransmission: retransmission,
+                datagramBatch: &datagramBatch,
+                protector: &protector,
+                stats: &stats,
+                ecn: &ecn,
+                totalTxBytes: &totalTxBytes,
+                totalTxPackets: &totalTxPackets,
+                amplificationBudget: amplificationBudget,
+                sealBatch: &sealBatch,
+                in: &eventContext
+            )
+            recordTxPackets(
+                totalTxBytes: totalTxBytes,
+                totalPackets: totalTxPackets,
+                pathStatistics: &path.pathStatistics,
+                connectionStatistics: &stats
+            )
+            sendOutboundFrames(on: &path, in: &eventContext)
+            return success
+        }
+
+        // Make sure there is something to send, do not allocate empty frame arrays if we do not have to.
+        guard
+            initialPendingItems.hasPendingItems || handshakePendingItems.hasPendingItems
+                || applicationPendingItems.hasPendingItems
+        else {
+            return false
+        }
+
+        var datagramBatch = prepareApplicationDatagramBatch(
+            path: &path,
+            availableCongestionWindow: availableCongestionWindow,
+            totalSendBytes: totalSendBytes,
+            startSendingTimestamp: startSendingTimestamp,
+            applicationPendingItems: &applicationPendingItems,
+            in: &eventContext
+        )
+
+        defer {
+            if !datagramBatch.isEmpty {
+                datagramBatch.finalizeAllFramesAsFailed()
+            }
+        }
+
+        // A probe sends `maxProbeBurstCount` datagrams in total, however many packet number spaces have
+        // something to send; the application burst loop gets what the Initial and Handshake spaces leave.
+        var probeDatagramsRemaining = Constants.maxProbeBurstCount
+
+        if !initialKeysDiscarded {
+            while initialPendingItems.hasPendingItems {
+                if initialKeysDiscarded {
+                    initialPendingItems.flush()
+                    break
+                }
+
+                guard
+                    buildSinglePacketForKeyState(
+                        .initial,
+                        pendingItems: &initialPendingItems,
+                        sentPackets: &sentPackets,
+                        on: &path,
+                        ignoreCongestionWindow: ignoreCongestionWindow,
+                        availableCongestionWindow: &availableCongestionWindow,
+                        totalSendBytes: &totalSendBytes,
+                        retransmission: retransmission,
+                        datagramBatch: &datagramBatch,
+                        protector: &protector,
+                        stats: &stats,
+                        ecn: &ecn,
+                        totalTxBytes: &totalTxBytes,
+                        totalTxPackets: &totalTxPackets,
+                        sealBatch: &sealBatch,
+                        in: &eventContext
+                    )
+                else {
+                    break
+                }
+                if !ignoreCongestionWindow && totalSendBytes >= availableCongestionWindow {
+                    break
+                }
+                if ignoreCongestionWindow {
+                    probeDatagramsRemaining -= 1
+                    if probeDatagramsRemaining == 0 {
+                        break
+                    }
+                }
+            }
+        }
+
+        while handshakePendingItems.hasPendingItems {
+            if isHandshakeConfirmed {
+                handshakePendingItems.flush()
+                break
+            }
+
+            // A client discards its Initial keys only when it sends a Handshake packet, so a spent probe
+            // budget must stop here, before the discard flushes Initial items that were never sent.
+            if ignoreCongestionWindow && probeDatagramsRemaining == 0 {
+                break
+            }
+
+            // Discard keys first to make sure we have room in congestion control
+            if !isServer && !initialKeysDiscarded {
+                discardInitialRecoveryState = true
+                discardKeys(keyState: .initial, pendingItems: &initialPendingItems, discardRecoveryState: false)
+                initialKeysDiscarded = true
+            }
+
+            guard
+                buildSinglePacketForKeyState(
+                    .handshake,
+                    pendingItems: &handshakePendingItems,
+                    sentPackets: &sentPackets,
+                    on: &path,
+                    ignoreCongestionWindow: ignoreCongestionWindow,
+                    availableCongestionWindow: &availableCongestionWindow,
+                    totalSendBytes: &totalSendBytes,
+                    retransmission: retransmission,
+                    datagramBatch: &datagramBatch,
+                    protector: &protector,
+                    stats: &stats,
+                    ecn: &ecn,
+                    totalTxBytes: &totalTxBytes,
+                    totalTxPackets: &totalTxPackets,
+                    sealBatch: &sealBatch,
+                    in: &eventContext
+                )
+            else {
+                break
+            }
+            if !ignoreCongestionWindow && totalSendBytes >= availableCongestionWindow {
+                break
+            }
+            if ignoreCongestionWindow {
+                probeDatagramsRemaining -= 1
+            }
+        }
+
+        let applicationKeyState: PacketKeyState
+        if self.keyState == .initial {
+            applicationKeyState = .earlyData
+        } else if self.keyState == .phase1 {
+            applicationKeyState = .phase1
+        } else {
+            applicationKeyState = .phase0
+        }
+
+        runApplicationBurstLoop(
+            keyState: applicationKeyState,
+            path: &path,
+            ignoreCongestionWindow: ignoreCongestionWindow,
+            probeBurstLimit: probeDatagramsRemaining,
+            retransmission: retransmission,
+            startSendingTimestamp: startSendingTimestamp,
+            availableCongestionWindow: &availableCongestionWindow,
+            totalSendBytes: &totalSendBytes,
+            datagramBatch: &datagramBatch,
+            sentPackets: &sentPackets,
+            protector: &protector,
+            stats: &stats,
+            ecn: &ecn,
+            applicationPendingItems: &applicationPendingItems,
+            totalTxBytes: &totalTxBytes,
+            totalTxPackets: &totalTxPackets,
+            batchSeals: batchSeals,
+            sealFailed: &sealFailed,
+            in: &eventContext
+        )
+        recordTxPackets(
+            totalTxBytes: totalTxBytes,
+            totalPackets: totalTxPackets,
+            pathStatistics: &path.pathStatistics,
+            connectionStatistics: &stats
+        )
+        sendOutboundFrames(on: &path, adoptingStorageOf: &datagramBatch, in: &eventContext)
         return true
     }
 
@@ -3360,33 +4960,35 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         _ keyState: PacketKeyState,
         pendingItems: inout PendingItems,
         sentPackets: inout NetworkUniqueDeque<SentPacketRecord>,
-        on path: QUICPath,
+        on path: inout QUICPath,
         ignoreCongestionWindow: Bool,
         availableCongestionWindow: inout UInt64,
         totalSendBytes: inout UInt64,
         retransmission: Bool,
         datagramBatch: inout FrameArray,
-        outboundFrames: inout FrameArray
+        protector: inout Protector,
+        stats: inout Statistics,
+        ecn: inout ECN,
+        totalTxBytes: inout Int,
+        totalTxPackets: inout Int,
+        amplificationBudget: Int? = nil,
+        sealBatch: inout DeferredSealBatch,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
-        let packetNumberSpace = pendingItems.packetNumberSpace
 
-        if path.isFlowControlled {
-            log.datapath("Path is flow controlled")
-            return false
-        }
+        let packetNumberSpace = pendingItems.packetNumberSpace
+        let pacingActive = isPacing(on: path)
+        let isServer = isServer
+        let testSendingShortPackets = testSendingShortPackets
+        // Coalescing several packets into one frame needs each sealed before the next is built.
+        let deferSeal = sealBatch.isEnabled && !testSendingShortPackets
 
         // Server must not send more than 3x the number of bytes received, until
         // the client's address has been validated by receiving a handshake
         // packet. To enforce this constraint limit the congestion window to not send more 3x received.
         if isServer, !receivedHandshakePacket {
-            let totalReceivedBytes = stats[.rxBytes] * 3
-            let totalSentBytes = stats[.txBytes]
-            // Make sure totalReceivedBytes is greater
-            if totalReceivedBytes >= totalSentBytes {
-                availableCongestionWindow = UInt64(totalReceivedBytes - totalSentBytes)
-            } else {
-                availableCongestionWindow = 0
-            }
+            let budget = Self.antiAmplificationBudget(receivedBytes: stats[.rxBytes], sentBytes: stats[.txBytes])
+            availableCongestionWindow = UInt64(budget)
             log.debug(
                 "Setting available congestion window: \(availableCongestionWindow) until the client is validated"
             )
@@ -3397,8 +4999,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             return false
         }
 
-        if keyState == .initial {
-            // Initial packets are always fully padded, only allow if the congestion window has room
+        if keyState == .initial, pendingItems.padsInitialPacket(isServer: isServer) {
+            // Padded Initial packets fill the datagram, only allow if the congestion window has room
             guard availableCongestionWindow >= path.mss else {
                 log.datapath("Path is congestion controlled, cannot fit a full initial packet")
                 return false
@@ -3415,19 +5017,26 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         let space = PacketNumberSpace.fromKeyState(keyState: keyState)
         let tagSize = protector.getTagSize(for: keyState)
 
-        if isPacing {
-            let now = NetworkClock.Instant.now
+        if pacingActive {
+            let now = self.now
+            let lastAckElicitingPacketSentTimestamp = lastAckElicitingPacketSentTimestamp
             // lastAckElicitingPacketSentTimestamp can be in the future for kernel packet pacing.
-            if now > lastAckElicitingPacketSentTimestamp {
+            if lastAckElicitingPacketSentTimestamp != .zero && now > lastAckElicitingPacketSentTimestamp {
                 let idleTime = lastAckElicitingPacketSentTimestamp.duration(to: now)
                 if state == .connected && idleTime > Constants.congestionWindowNonvalidatedPeriod {
                     // We have been idle for 3 minutes
                     path.idleTimeoutCongestionControl()
+                    // The pacer restarts from its startup rate along with the window
+                    if path.pacer.enabled {
+                        path.resetPacer()
+                    }
                 }
             }
         }
 
-        if !pendingItems.isAckSet && ack.ackRequiresAssembly(packetNumberSpace: packetNumberSpace) {
+        // Rebuild a queued ACK frame if ack-eliciting packets arrived since it
+        // was built, so that it covers them and carries an up to date ACK delay.
+        if ack.ackRequiresAssembly(packetNumberSpace: packetNumberSpace) {
             func scheduleAckFrame(
                 packetNumberSpace: PacketNumberSpace,
                 ackFrame: consuming QUICFrame,
@@ -3440,29 +5049,59 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             let receivedIPECNCounter = ecn.counters[packetNumberSpace].rxECNPackets
             let _ = ack.assemble(
                 for: packetNumberSpace,
-                isAckSet: false,  // it was just checked
+                isAckSet: false,  // replace any queued ACK frame
                 setAckFrame: scheduleAckFrame,
                 ecnCounter: receivedIPECNCounter,
                 now: self.now
             )
         }
+        #if !NETWORK_EMBEDDED
+        let packetPadding: TrafficAnalysisDefenses.Padding?
+        if trafficAnalysis.isPaddingEnabled {
+            packetPadding = trafficAnalysis.padding(
+                for: packetNumberSpace,
+                isPMTUDProbe: pendingItems.pmtudProbeMSS != nil,
+                isUnvalidatedServer: isServer && !receivedHandshakePacket
+            )
+        } else {
+            packetPadding = nil
+        }
+        pendingItems.trafficAnalysisPadding = packetPadding
+        // Cleared on return so that later packets do not inherit it.
+        defer { pendingItems.trafficAnalysisPadding = nil }
+        // Read once, not for each packet below.
+        let isChaffEnabled = trafficAnalysis.isChaffEnabled
+        #endif
 
         // Request a full size frame, up to the available congestion window,
         // to be able to greedy fill without pre-calculating size
         let requestedFrameLength: Int
+        var requestedLength: Int
         if let probeMSS = pendingItems.pmtudProbeMSS {
-            requestedFrameLength = probeMSS
+            requestedLength = probeMSS
         } else if pendingItems.isAckOnly,
             !Packet.requiresLongHeader(keyState: keyState),
             let dcid = path.dcid
         {
             // For common case of ACK-only packets, calculate the small size required
             // Add buffer for packet number length
-            requestedFrameLength =
+            requestedLength =
                 (Packet.shortHeaderBaseSize + Int(tagSize) + dcid.length + pendingItems.ackFrameLength + 4)
         } else {
-            requestedFrameLength = path.mss
+            requestedLength = path.mss
         }
+
+        // NOTE: This should only run in cases where the path is not validated
+        if let amplificationBudget = amplificationBudget
+            ?? currentPathAmplificationBudget(on: path, alreadySent: totalTxBytes)
+        {
+            guard amplificationBudget > 0 else {
+                log.error("Path is limited by anti-amplification, nothing left to send")
+                return false
+            }
+            requestedLength = min(requestedLength, amplificationBudget)
+        }
+        requestedFrameLength = requestedLength
 
         var outFrame: Frame
         if let batchFrame = datagramBatch.popFirst() {
@@ -3470,10 +5109,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             outFrame = batchFrame
         } else {
             guard
-                var outFrames = try? getDatagramsToSend(
-                    path: path.identifier,
+                var outFrames = try? path.lower.invokeGetDatagramsToSend(
                     maximumDatagramCount: 1,
-                    minimumDatagramSize: requestedFrameLength
+                    minimumDatagramSize: requestedFrameLength,
+                    for: path.identifier,
+                    in: &eventContext
                 ),
                 let newFrame = outFrames.popFirst()
             else {
@@ -3493,7 +5133,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         repeat {
             let newPacketNumber = protector.getPacketNumber(for: space)
 
-            var packet: Packet?
+            var packet: Packet
             var sentPacketRecord = SentPacketRecord()
 
             do throws(QUICError) {
@@ -3509,8 +5149,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     connection: self,
                     availableCongestionWindow: availableCongestionWindow,
                     token: initialToken,
-                    stats: &self.stats,
-                    version: currentVersion
+                    stats: &stats,
+                    version: currentVersion,
+                    isServer: isServer,
+                    testSendingShortPackets: testSendingShortPackets
                 )
             } catch {
                 if totalBytesWrittenInFrame > 0 {
@@ -3524,14 +5166,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 return false
             }
 
-            guard var packet else {
-                outFrame.finalize(success: false)
-                return false
-            }
             let isInFlightEligible = sentPacketRecord.isInFlightEligible
             outFrame.ecnFlag = ECN.outgoingIPCodepoint(
-                ecn: self.ecn,
-                path: currentPath,
+                ecn: ecn,
+                ecnState: &path.ecnState,
                 stats: &stats,
                 packet: &sentPacketRecord
             )
@@ -3541,8 +5179,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
             // Record the largest connection ID sent.
             // This is checked in processRetireConnectionIDFrame.
-            if sentPacketRecord.transmittedItems.newConnectionID {
-                for newConnectionID in sentPacketRecord.transmittedItems.newConnectionIDs {
+            if sentPacketRecord.transmittedItems.newConnectionID,
+                let newConnectionIDs = sentPacketRecord.transmittedItems.newConnectionIDs
+            {
+                for newConnectionID in newConnectionIDs {
                     let sequence = newConnectionID.sequence
                     if sequence > largestSentLocalCIDSequenceNumber {
                         largestSentLocalCIDSequenceNumber = sequence
@@ -3556,7 +5196,16 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             let totalUnclaimed = outFrame.unclaimedLength
             let unclaimedAfterPacket =
                 (totalUnclaimed > totalPacketLength) ? (totalUnclaimed - totalPacketLength) : 0
-            if unclaimedAfterPacket > 0 {
+            if deferSeal {
+                // The frame is sealed later, so trim it to the packet now.
+                if unclaimedAfterPacket > 0 {
+                    guard outFrame.collapse(to: totalPacketLength) else {
+                        self.log.error("Failed to collapse frame to \(totalPacketLength) bytes")
+                        outFrame.finalize(success: false)
+                        return false
+                    }
+                }
+            } else if unclaimedAfterPacket > 0 {
                 guard outFrame.claim(fromStart: 0, fromEnd: unclaimedAfterPacket) else {
                     self.log.error(
                         "Failed to claim \(unclaimedAfterPacket) bytes from end of frame"
@@ -3566,11 +5215,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 }
             }
 
-            if isPacing {
+            if pacingActive {
                 var sendTimeContinuous: NetworkClock.Instant = .zero
                 var sendTimeAbsolute: NetworkClock.Instant = .zero
-                path.pacer.getSendTime(
-                    path: path,
+                path.pacedSendTime(
                     packetLength: UInt16(truncatingIfNeeded: totalPacketLength),
                     sendTimeAbsolute: &sendTimeAbsolute,
                     sendTimeContinuous: &sendTimeContinuous
@@ -3578,51 +5226,93 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 if sendTimeAbsolute >= .zero {
                     outFrame.departureTime = UInt64(sendTimeAbsolute.time.nanoseconds)
                     stats.increment(.txDepartureTimestamp)
+                    sentPacketRecord.pacedSendTime = sendTimeContinuous
                 }
                 if sentPacketRecord.isAckEliciting {
                     lastAckElicitingPacketSentTimestamp = sendTimeContinuous
                 }
             }
-            stats.increment(.txBytes, by: totalPacketLength)
-            stats.increment(.txPackets)
-            withCurrentPath { (path: borrowing QUICPath) -> Void in
-                path.pathStatistics[.txPackets] += 1
-                path.pathStatistics[.txBytes] += Int(totalPacketLength)
-            }
-            // Seal packet, incidentally this also effectively takes the packet number!
-            do throws(QUICError) {
-                try self.protector.seal(&packet, frame: &outFrame)
-            } catch {
-                self.log.error(
-                    "Failed to seal packet: \(error.info.description), code \(error.info.code)"
-                )
-                outFrame.finalize(success: false)
-                return false
-            }
+            totalTxBytes += Int(totalPacketLength)
+            totalTxPackets += 1
 
-            if unclaimedAfterPacket > 0 {
-                guard outFrame.unclaim(fromStart: 0, fromEnd: unclaimedAfterPacket) else {
+            if deferSeal {
+                // Sealed with the rest of the burst; take the packet number now so the next packet gets its own.
+                protector.reservePacketNumber(after: packet)
+                totalBytesWrittenInFrame += totalPacketLength
+            } else {
+                // Seal packet, incidentally this also effectively takes the packet number!
+                do throws(QUICError) {
+                    try protector.seal(&packet, frame: &outFrame)
+                } catch {
                     self.log.error(
-                        "Failed to unclaim \(unclaimedAfterPacket) bytes from end of frame"
+                        "Failed to seal packet: \(error.info.description), code \(error.info.code)"
                     )
                     outFrame.finalize(success: false)
                     return false
                 }
-            }
 
-            // Claim the total packet length, and update the total written bytes
-            totalBytesWrittenInFrame += totalPacketLength
-            guard outFrame.claim(fromStart: totalPacketLength) else {
-                self.log.error("Failed to claim \(totalPacketLength) bytes from start of frame")
-                outFrame.finalize(success: false)
-                return false
+                if unclaimedAfterPacket > 0 {
+                    guard outFrame.unclaim(fromStart: 0, fromEnd: unclaimedAfterPacket) else {
+                        self.log.error(
+                            "Failed to unclaim \(unclaimedAfterPacket) bytes from end of frame"
+                        )
+                        outFrame.finalize(success: false)
+                        return false
+                    }
+                }
+
+                // Claim the total packet length, and update the total written bytes
+                totalBytesWrittenInFrame += totalPacketLength
+                guard outFrame.claim(fromStart: totalPacketLength) else {
+                    self.log.error("Failed to claim \(totalPacketLength) bytes from start of frame")
+                    outFrame.finalize(success: false)
+                    return false
+                }
+
             }
 
             let longHeader = packet.longHeader
-            sentPacketRecord.sentPath = path.identifier
-            log(packet: &packet, outbound: true)
+            sentPacketRecord.sentPath = path.pathIdentifier
+            log(packet: packet)
+            if deferSeal {
+                sealBatch.packets.append(packet)
+            }
 
+            // Tell the path about the packet now, while it is in hand. Recovery records the packet later and
+            // does not look the path up again.
+            let sentLength = sentPacketRecord.totalLength
+            if sentLength > path.minimumMSS, sentLength <= path.mss {
+                sentPacketRecord.largerPacket = true
+            }
+            if isInFlightEligible {
+                path.congestionControlPacketsSent(bytesSent: sentLength, qlog: qLog)
+            }
+
+            // Read before the record is consumed.
+            let carriesAck = sentPacketRecord.transmittedItems.ackFrame != nil
+            #if !NETWORK_EMBEDDED
+            let carriesChaff = isChaffEnabled && sentPacketRecord.transmittedItems.isChaff
+            #endif
             sentPackets.append(sentPacketRecord)
+            // Account for the ACK here, where it is known to be sent, rather
+            // than when it is built: an ACK can be built and then held back,
+            // or built here and bundled with other frames.
+            if carriesAck {
+                ack.sent(self.now)
+            }
+
+            #if !NETWORK_EMBEDDED
+            if isChaffEnabled, packetNumberSpace == .applicationData,
+                let delay = trafficAnalysis.notePacketSent(
+                    isActivity: pendingItems.wroteNonPingAckElicitingFrame,
+                    carriesChaff: carriesChaff,
+                    now: self.now
+                ),
+                let chaffTimerID = trafficAnalysis.chaffTimerID
+            {
+                timer.reschedule(identifier: chaffTimerID, fromNow: delay, timerNow: self.now, in: &eventContext)
+            }
+            #endif
 
             if isInFlightEligible {
                 totalSendBytes += UInt64(totalPacketLength)
@@ -3649,11 +5339,19 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 break
             }
 
-            // Allow sending a padding-only packet for a second packet
-            if !pendingItems.hasPendingItems && !pendingItems.hasPadding {
+            // Stop once nothing is left to send. Padding goes in the packet that needs it, never in a
+            // packet of its own.
+            if !pendingItems.hasPendingItems {
                 break
             }
         } while testSendingShortPackets
+
+        if deferSeal {
+            // Queued now, sealed in place when the burst ends
+            QUICSignpost.outbound(id: signpostID, length: totalBytesWrittenInFrame)
+            path.enqueueOutboundDatagram(outFrame)
+            return true
+        }
 
         // We may not have used the entire frame with packets. If not, collapse
         // the frame down and unclaim all written bytes
@@ -3665,24 +5363,39 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
 
         QUICSignpost.outbound(id: signpostID, length: totalBytesWrittenInFrame)
-
-        outboundFrames.add(frame: outFrame)
+        path.enqueueOutboundDatagram(outFrame)
         return true
+    }
+
+    func recordTxPackets(
+        totalTxBytes: Int,
+        totalPackets: Int,
+        pathStatistics: inout Statistics,
+        connectionStatistics: inout Statistics
+    ) {
+        connectionStatistics.increment(.txBytes, by: totalTxBytes)
+        connectionStatistics.increment(.txPackets, by: totalPackets)
+        pathStatistics.increment(.txPackets, by: totalPackets)
+        pathStatistics.increment(.txBytes, by: totalTxBytes)
     }
 
     func retransmitPacket(
         _ packet: borrowing SentPacketRecord,
-        discardInitialRecoveryState: inout Bool
+        discardInitialRecoveryState: inout Bool,
+        in eventContext: inout NetworkContext.EventContext
     ) -> NetworkUniqueDeque<SentPacketRecord> {
-        if let path = path(for: packet.sentPath),
-            path.pmtudState.enabled,
-            let pmtudProbeMSS = packet.transmittedItems.pmtudProbeMSS
-        {
-            path.pmtudState.probeLost(
-                on: path,
-                packetLen: pmtudProbeMSS,
-                packetNumber: packet.number
-            )
+        if let pmtudProbeMSS = packet.transmittedItems.pmtudProbeMSS {
+            _ = withPathWorkFromRecovery(packet.sentPath) { (path: inout QUICPath) in
+                guard path.pmtudIsEnabled else { return }
+                path.withPMTUDState { (state: inout PMTUDState, path: inout QUICPath) in
+                    state.probeLost(
+                        on: &path,
+                        packetLen: pmtudProbeMSS,
+                        packetNumber: packet.number,
+                        in: &eventContext
+                    )
+                }
+            }
         }
 
         if !packet.transmittedItems.hasRetransmissibleItems {
@@ -3697,16 +5410,24 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
 
         // Trigger sending packets.
-        guard let currentPath else {
+        guard let currentPathID else {
             return .init()
         }
-        return sendFramesFromRecovery(on: currentPath, discardInitialRecoveryState: &discardInitialRecoveryState)
+        return withPathWorkFromRecovery(currentPathID) {
+            (path: inout QUICPath) -> NetworkUniqueDeque<SentPacketRecord> in
+            sendFramesFromRecovery(
+                on: &path,
+                discardInitialRecoveryState: &discardInitialRecoveryState,
+                in: &eventContext
+            )
+        } ?? .init()
     }
 
     func retransmitOnePacketForced(
         packet: borrowing SentPacketRecord,
-        path: QUICPath,
-        discardInitialRecoveryState: inout Bool
+        path: inout QUICPath,
+        discardInitialRecoveryState: inout Bool,
+        in eventContext: inout NetworkContext.EventContext
     ) -> NetworkUniqueDeque<SentPacketRecord> {
         if !packet.transmittedItems.hasRetransmissibleItems {
             log.datapath("Not retransmitting \(packet.number), moving to next")
@@ -3719,23 +5440,24 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         log.datapath("Packet \(packet.number) lost, sending new packet")
         return sendFramesFromRecovery(
-            on: path,
+            on: &path,
             ignoreCongestionWindow: true,
             retransmission: true,
-            discardInitialRecoveryState: &discardInitialRecoveryState
+            discardInitialRecoveryState: &discardInitialRecoveryState,
+            in: &eventContext
         )
     }
 
-    private func log(packet: inout Packet, coalesced: Bool = false, outbound: Bool) {
+    private func log(packet: borrowing Packet, coalesced: Bool = false) {
         #if !NETWORK_EMBEDDED
         if Logger.swiftNetworkDatapathLoggingEnabled {
-            let now = NetworkClock.Instant.now
+            let now = self.now
             var delta: NetworkDuration = .milliseconds(0)
             if lastShorthandTimestamp != .zero {
                 delta = lastShorthandTimestamp.duration(to: now)
             }
-            let arrow = outbound ? "→ " : "← "
-            let entry = ShorthandPacket(packet: packet, outgoing: outbound, delta: delta)
+            let arrow = "→ "
+            let entry = ShorthandPacket(packet: packet, delta: delta)
             log.datapath(entry.description)
             if let shorthandFrames = packet.shorthandFrames {
                 for shorthandFrame in shorthandFrames {
@@ -3747,39 +5469,81 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         // Support for qlog
         #if QlogOutput
         if let qLog {
-            if outbound {
-                qLog.packetSent(packet)
-            } else {
-                qLog.packetReceived(packet, coalesced: coalesced)
-            }
+            qLog.packetSent(packet, ackDelayExponent: ack.localDelayExponent, timestamp: self.now)
         }
         #endif
         #endif
+        // packet.shorthandFrames is not set for outbound packets.
+    }
 
-        // Now that we had a chance to log the frames, release the memory.
-        packet.shorthandFrames?.removeAll()
+    private func log(parsedPacket: borrowing PacketParser.ParsedPacket, coalesced: Bool = false) {
+        #if !NETWORK_EMBEDDED
+        if Logger.swiftNetworkDatapathLoggingEnabled {
+            let now = self.now
+            var delta: NetworkDuration = .milliseconds(0)
+            if lastShorthandTimestamp != .zero {
+                delta = lastShorthandTimestamp.duration(to: now)
+            }
+            let arrow = "← "
+            let entry = ShorthandPacket(parsedPacket: parsedPacket, delta: delta)
+            log.datapath(entry.description)
+            switch parsedPacket {
+            case .protected(let packet):
+                if let shorthandFrames = packet.shorthandFrames {
+                    for shorthandFrame in shorthandFrames {
+                        log.datapath(arrow + shorthandFrame.description)
+                    }
+                }
+            default:
+                break
+            }
+            lastShorthandTimestamp = now
+        }
+        // Support for qlog
+        #if QlogOutput
+        if let qLog {
+            qLog.packetReceived(
+                parsedPacket,
+                coalesced: coalesced,
+                ackDelayExponent: ack.remoteDelayExponent,
+                timestamp: self.now
+            )
+        }
+        #endif
+        #endif
     }
 
     private func processOutbound(
         frame: consuming Frame,
-        flowID: MultiplexedFlowIdentifier,
-        stream: QUICStreamInstance,
+        stream: inout Flow,
         isLast: Bool
     ) {
         if !isServer, state == .idle {
-            state.change(to: .initialSent, logIDString: logPrefixer.logIDString)
+            markInitialSent()
         }
 
         if frame.unclaimedLength > Constants.streamDataMaxSize {
-            log.error("Stream data length is too large")
-            frame.finalize(success: false)
+            rejectOversizedOutbound(frame: frame)
             return
         }
 
         stream.addStreamData(frame: frame, isLast: isLast, connection: self)
     }
 
-    internal func handleStopRead(for stream: QUICStreamInstance) {
+    // Only the first write on a client connection takes this, so it is kept out of line to
+    // keep the state transition logging out of processOutbound.
+    @inline(never)
+    private func markInitialSent() {
+        state = .initialSent
+    }
+
+    @inline(never)
+    private func rejectOversizedOutbound(frame: consuming Frame) {
+        log.error("Stream data length is too large")
+        frame.finalize(success: false)
+    }
+
+    internal func handleStopRead(for stream: inout Flow) {
         if stream.readClosed {
             // Already handled
             return
@@ -3787,28 +5551,34 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         stream.log.debug("Read closed")
         if stream.pendingStart {
             if stream.unidirectional {
-                self.unidirectionalStreams.removePending(stream)
+                self.unidirectionalStreams.removePending(&stream)
             } else {
-                self.bidirectionalStreams.removePending(stream)
+                self.bidirectionalStreams.removePending(&stream)
             }
         }
 
         if stream.receiveState == .receive && !state.isTerminal {
-            sendStopSending(stream: stream)
+            sendStopSending(stream: &stream)
             stream.stopSendRequested = true
 
             // Create a zombie stream so that we can release
             // resources while we wait for the RESET_STREAM.
-            let lastOffset = stream.reassemblyQueue.lastOffset
+            let lastOffset = stream.receive.reassemblyQueue.lastOffset
             let lastSize = lastOffset == 0 ? 0 : lastOffset + 1
             // Using streamID! is safe because a stream cannot not be in receive
             // state without a streamID
             zombieStreamList.append(
-                logIDString: stream.logPrefix,
+                logIDString: stream.log.logPrefix,
                 streamID: stream.streamID!,
                 lastSize: UInt64(lastSize),
                 localMaxStreamData: stream.flowControlState.inboundMaxData
             )
+
+            // The application has given up on reading, so any bytes still
+            // buffered are discarded here. Return the receive-window credit they
+            // consumed; the zombie's final-size handling covers only the bytes
+            // still in flight beyond what we have already received.
+            stream.discardUnreadInboundBytes(connection: self)
 
             // Do we delete this 'stream' somehow, now that it's a zombie?
             // Once it's got no more references it will automatically taken care of
@@ -3819,33 +5589,43 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     }
 
     internal func handleStopWrite(
-        for stream: QUICStreamInstance
+        for stream: inout Flow
     ) -> Bool {
         var closeWrite = true
 
         stream.log.debug("Write closed for stream")
         if stream.pendingStart {
             if stream.unidirectional {
-                unidirectionalStreams.removePending(stream)
+                unidirectionalStreams.removePending(&stream)
             } else {
-                bidirectionalStreams.removePending(stream)
+                bidirectionalStreams.removePending(&stream)
             }
         }
 
         if !state.isTerminal {
-            // Send a FIN if we are closing a stream without an error.
-            // Otherwise, send RESET_STREAM.
-            // Technically, 0 can be valid application error code, but
-            // it isn't for HTTP/3, so we can assume it's not set.
-            if stream.sendState == .send && stream.outboundApplicationError == nil {
-                markStreamFinished(stream: stream)
+            // A clean close (no application error) is a FIN, regardless of whether
+            // any data was sent. A send side still in `.ready` (nothing ever sent)
+            // advances to `.send` so the servicing path emits a zero-length STREAM
+            // frame with the FIN bit set (RFC 9000 §3.1 / §19.8). Only send
+            // RESET_STREAM when an application error is set (e.g. a received
+            // STOP_SENDING) or a partially buffered stream is aborted.
+            if stream.outboundApplicationError == nil
+                && (stream.sendState == .send || stream.sendState == .ready)
+            {
+                if stream.sendState == .ready {
+                    stream.sendState = .send
+                    // Keep the write side open until the zero-length FIN has been
+                    // serviced (and ACKed); closing now would drop the queued FIN.
+                    closeWrite = false
+                }
+                markStreamFinished(stream: &stream)
             } else if stream.sendState == .ready
-                || (stream.sendState == .send && !stream.sendBuffer.hasLast
+                || (stream.sendState == .send && !stream.send.buffer.hasLast
                     && stream.outboundApplicationError != nil)
             {
                 // Drop all the pending data.
                 stream.emptyPendingData(connection: self)
-                sendResetStream(stream: stream)
+                sendResetStream(stream: &stream)
                 // Wait until RESET_STREAM is ACKed before closing this
                 // stream.
                 closeWrite = false
@@ -3863,25 +5643,28 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     }
 
     // return value indicates if processing should continue. False = stop processing and drop frame
-    private func preDecryption(frame: inout Frame, path: QUICPath, packet: borrowing Packet) -> Bool {
+    private func preDecryption(
+        frame: inout Frame,
+        pathID: MultiplexingPathIdentifier,
+        packet: borrowing Packet,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         // N.B.: versionSent is an acceptable state because
         //       there might be a delay in receiving the INITIAL packet
         //       and the client might retransmit.
         //
         // Only proceed if we are a server, the packet has a long header of type=keyState == .initial,
         // and connection state is idle, retrySent or versionSent
-        guard isServer, packet.longHeader, packet.keyState == .initial,
-            state == .idle || state == .retrySent || state == .versionSent
-        else {
+        guard isServer, packet.longHeader, packet.keyState == .initial, state.isAwaitingClientInitial else {
             return false
         }
 
         // Server does not recognize the incoming packet version
         if packet.version != self.initialVersion {
             self.negotiatedVersion = self.initialVersion
-            sendVersionNegotiation(packet: packet, path: path)
+            sendVersionNegotiation(packet: packet, pathID: pathID, in: &eventContext)
             if state != .versionSent {
-                state.change(to: .versionSent, logIDString: logPrefixer.logIDString)
+                state = .versionSent
             }
             return false
         }
@@ -3890,13 +5673,13 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             // The server includes a connection ID of its choice in the Source Connection ID field.
             // This value MUST NOT be equal to the Destination Connection ID field of the packet sent by the client.
             let scid: QUICConnectionID
-            if let determinedSCID = path.scid {
+            if let determinedSCID = withPath(pathID, { (path: inout QUICPath) in path.scid }) ?? nil {
                 scid = determinedSCID
             } else {
                 // If a new SCID is created for the connection then it needs to be stored
                 // in the QUICConnectionIDList so that a future inbound packet is recognized.
                 scid = QUICConnectionID(8)
-                path.setSCID(scid)
+                _ = withPath(pathID) { (path: inout QUICPath) in path.setSCID(scid) }
                 do {
                     // Remove the old initial CID, and replace
                     _ = localCIDs.retire(sequenceNumber: 0)
@@ -3907,21 +5690,27 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 }
             }
             retrySCID = scid
-            var _token: [UInt8] = Array(repeating: 0, count: Int(Constants.retryTokenMaxLength))
-            var randomNumberGenerator = SystemRandomNumberGenerator()
-            for index in 0..<Constants.retryTokenMaxLength {
-                _token[Int(index)] = UInt8.random(in: 0..<UInt8.max, using: &randomNumberGenerator)
+            var rng = SystemRandomNumberGenerator()
+            let token = (0..<Int(Constants.retryTokenMaxLength)).map { _ in
+                UInt8.random(in: .min ... .max, using: &rng)
             }
-            initialToken = _token
-            sendRetry(path: path, packet: packet)
-            log.notice("New SCID: \(scid)")
+            initialToken = token
             guard let dcid = packet.destinationConnectionID else {
                 log.error("Packet does not contain dcid")
                 return false
             }
+            // Moving to retrySent without having sent a RETRY would drop every later
+            // Initial for lacking the token, leaving the client to stall until the idle timeout.
+            guard sendRetry(pathID: pathID, inboundPacket: packet, in: &eventContext) else {
+                let error = "Failed to send RETRY"
+                log.error(error)
+                close(with: .internalError, error, sendCloseFrame: false, in: &eventContext)
+                return false
+            }
+            log.notice("New SCID: \(scid)")
             initialDCID = dcid
             log.info("Server setting initial to \(dcid)")
-            state.change(to: .retrySent, logIDString: logIDString)
+            state = .retrySent
             return false
         }
 
@@ -3935,25 +5724,29 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         return true
     }
 
-    private func failedDecryption(_ packet: borrowing Packet) {
-        if packet.tagLength == Constants.statelessResetTokenSize,
-            let packetToken = packet.tag,
-            let statelessToken = QUICStatelessResetToken(packetToken)
-        {
-            self.stats.increment(.statelessResetReceived)
-            if remoteCIDs.find(statelessResetToken: statelessToken) != nil {
-                if migration.probingPathCount(self) > 0 {
-                    self.stats.increment(.statelessResetDuringPathProbe)
-                }
-                log.info("Received valid stateless reset token")
-                errorToReport = NetworkError.posix(ECONNRESET)
-                close()
+    private func failedDecryption(
+        _ statelessResetToken: QUICStatelessResetToken?,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        guard let statelessResetToken else {
+            return
+        }
+        // RFC 9000 §10.3.1: "An endpoint MUST NOT check for any stateless reset tokens associated
+        // with connection IDs it has not used or for connection IDs that have been retired."
+        // Retired connection IDs are removed from remoteCIDs, so only unused ones need skipping.
+        if remoteCIDs.find(statelessResetToken: statelessResetToken)?.used == true {
+            if migration.probingPathCount(self) > 0 {
+                self.stats.increment(.statelessResetDuringPathProbe)
             }
+            log.info("Received valid stateless reset token")
+            self.stats.increment(.statelessResetReceived)
+            errorToReport = NetworkError.posix(ECONNRESET)
+            close(in: &eventContext)
         }
     }
 
     // Returns true if reordering was detected, and hence an ACK should be sent immediately
-    private func processReordering(packet: borrowing Packet) -> Bool {
+    private func processReordering(packet: borrowing Packet, ack: inout Ack) -> Bool {
         let largetACKElicitingPN = ack.getLargestAckElicitingPacketNumber(
             packetNumberSpace: packet.numberSpace
         )
@@ -3979,19 +5772,19 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 ))
         {
             log.datapath(
-                "reordering/loss detected (received: \(packet.number), largest ack-eliciting: \(largetACKElicitingPN), sending ACK"
+                "Reordering/loss detected (received: \(packet.number), largest ack-eliciting: \(largetACKElicitingPN), sending ACK"
             )
             stats.increment(.rxReorderedPackets)
             stats.increment(.rxReorderedBytes, by: Int(packet.totalLength))
             withCurrentPath { path in
-                path.pathStatistics[.rxReorderedBytes] += Int(packet.totalLength)
+                path.pathStatistics.increment(.rxReorderedBytes, by: Int(packet.totalLength))
             }
             return true
         }
         return false
     }
 
-    private func canSendFrames(on path: QUICPath, drop: inout Bool) -> Bool {
+    private func canSendFrames(on path: inout QUICPath, drop: inout Bool) -> Bool {
         guard state != .draining else {
             log.debug("Not sending more frames, in draining state")
             drop = true
@@ -4014,22 +5807,22 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         return true
     }
 
-    private func closeTLSFlow() {
-        crypto.stop()
+    private func closeTLSFlow(in eventContext: inout NetworkContext.EventContext) {
+        crypto.stop(in: &eventContext)
     }
 
     private func logSummary() {
         // TODO: log summary integration
     }
 
-    private func writeQLog() {
+    private func writeQLog(in eventContext: inout NetworkContext.EventContext) {
         #if QlogOutput
         if let qLog {
             guard let configuration = qLog.configuration
             else {
                 return
             }
-            context.async {
+            eventContext.async {
                 var flowType: QLogFlowType = .client
                 var applicationType = "client"
                 if self.isServer {
@@ -4055,7 +5848,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         #endif
     }
 
-    func confirmHandshake() {
+    func confirmHandshake(in eventContext: inout NetworkContext.EventContext) {
         if isHandshakeConfirmed {
             return
         }
@@ -4065,7 +5858,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             return
         }
 
-        discardKeys(keyState: .handshake)
+        discardKeys(keyState: .handshake, ack: &ack, protector: &protector)
 
         if isServer {
             withPendingItemsForKeyState { $0.handshakeDone = true }
@@ -4076,21 +5869,25 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         isHandshakeConfirmed = true
         log.debug("Handshake keys discarded")
-
-        migration.handshakeConfirmed(self)
+        // Migration is not allowed during the handshake, so it ran on the current path.
+        _ = withCurrentPath { (path: inout QUICPath) in path.handshakeValidated() }
+        runMigrationStrategyForAllPaths(in: &eventContext)
     }
 
     func updateSecretForHandshakeLevel() {
         if !isServer && state != .handshake {
-            state.change(to: .handshake, logIDString: logPrefixer.logIDString)
+            state = .handshake
         }
-        if isServer && (state == .initialReceived || state == .initialProcessed) {
-            state.change(to: .handshake, logIDString: logPrefixer.logIDString)
+        if isServer && state.isProcessingClientInitial {
+            state = .handshake
         }
     }
 
-    func updateEarlyDataAccepted(_ accepted: Bool) {
-        discardKeys(keyState: .earlyData)
+    func updateEarlyDataAccepted(_ accepted: Bool, in eventContext: inout NetworkContext.EventContext) {
+        // TLS repeats the verdict; discarding the keys again would lose the 1-RTT ACK state
+        guard !earlyDataVerdictApplied else { return }
+        earlyDataVerdictApplied = true
+        discardKeys(keyState: .earlyData, ack: &ack, protector: &protector)
         if accepted {
             earlyDataAccepted = true
         } else {
@@ -4102,57 +5899,51 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 }
                 deliverNetworkProtocolEvent(
                     flow: .allFlows,
-                    event: .init(quicEvent: .earlyDataRejected)
+                    event: .init(quicEvent: .earlyDataRejected),
+                    in: &eventContext
                 )
             }
         }
     }
 
     // The TLS handshake has reported that it is complete
-    func reportReady() {
+    func reportReady(in eventContext: inout NetworkContext.EventContext) {
         // Crypto should already have set this up using setRemoteTransportParameters()
         guard let remoteTransportParameters, !remoteTransportParametersForEarlyData else {
-            let error = "missing peer transport parameters"
+            let error = "Missing peer transport parameters"
             log.error(error)
-            close(with: .transportParameterError, error)
+            close(with: .transportParameterError, error, in: &eventContext)
             return
         }
 
-        applyRemoteTransportParameters(remoteTransportParameters)
+        applyRemoteTransportParameters(remoteTransportParameters, in: &eventContext)
         // Exit early if we're already closed due to an error
         guard closeError == nil else { return }
 
-        setupFlowControl(remoteTransportParameters: remoteTransportParameters)
+        setupFlowControl(remoteTransportParameters: remoteTransportParameters, in: &eventContext)
         // Exit early if we're already closed due to an error
         guard closeError == nil else { return }
 
+        peerUsesZeroLengthCID = (withCurrentPath({ (path: inout QUICPath) -> Int? in path.dcid?.length }) ?? nil) == 0
         if remoteTransportParameters[.disableActiveMigration] != nil {
             log.info("Peer asked us to disable active migration")
             migration.disableActiveMigration()
-        } else if !isServer, self.currentPath?.dcid?.length == 0 {
+        } else if !isServer, peerUsesZeroLengthCID {
             log.info("Disabling migration due to zero-length peer CID")
             migration.disableActiveMigration()
         } else {
             migrationSupported = true
         }
 
-        state.change(to: .connected, logIDString: logPrefixer.logIDString)
+        state = .connected
         if let signpostConnectInterval {
             QUICSignpost.connectEnd(signpostConnectInterval)
         }
-        // Now that the connection is connected check if isPacing can be set
-        if !isPacing {
-            if let currentPath, trafficManagementBackground == false {
-                if currentPath.ecnState?.state == .capable || currentPath.pacePackets {
-                    isPacing = true
-                }
-            }
-        }
 
-        handshakeDuration = handshakeStartTime.duration(to: .now)
+        handshakeDuration = handshakeStartTime.duration(to: self.now)
         var currentRTT: NetworkDuration = .milliseconds(0)
-        if let currentPath = currentPath {
-            currentRTT = currentPath.rtt.smoothedRTT
+        if let smoothedRTT = withCurrentPath({ (path: inout QUICPath) in path.rtt.smoothedRTT }) {
+            currentRTT = smoothedRTT
             handshakeRTT = currentRTT
         }
         log.notice("QUIC connection established in \(handshakeDuration), RTT \(currentRTT)")
@@ -4160,36 +5951,47 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         self.keyState = .phase0
 
         if isServer {
-            confirmHandshake()
+            confirmHandshake(in: &eventContext)
         }
 
         logTransportParameters(owner: .remote, transportParameters: remoteTransportParameters)
 
         // This function should only be called when conn state changed to connected
         // Setup all streams and tell all flows that they are ready
-        readyAllOutboundStreams()
+        readyAllOutboundStreams(announcingHandshake: true, in: &eventContext)
 
         log.notice("Delivering connected")
-        deliverConnectedEvent(flow: .allFlows)
+        deliverConnectedEvent(flow: .allFlows, in: &eventContext)
         stats.increment(.connectionAttempts)
 
         // Advertise new CIDs to the peer, up to the amount specified by
         // active_connection_id_limit
-        announceNewConnectionIDs()
+        announceNewConnectionIDs(in: &eventContext)
 
         if keepaliveDuration != .zero {
             // Configure a keep alive timer that was set up before we were connected.
-            keepaliveConfigure(duration: keepaliveDuration)
+            keepaliveConfigure(duration: keepaliveDuration, in: &eventContext)
         }
+        #if !NETWORK_EMBEDDED
+        chaffStart(in: &eventContext)
+        #endif
 
-        withCurrentPath { path in
-            path.pmtudState.start(on: path)
+        // Starting PMTUD sends a probe, so the path is borrowed for work while it starts
+        if let currentPathID {
+            _ = withPathWork(currentPathID, replayingSendsIn: &eventContext) { (path: inout QUICPath, ctx) in
+                path.withPMTUDState { (state: inout PMTUDState, path: inout QUICPath) in
+                    state.start(on: &path, in: &ctx)
+                }
+            }
         }
         configureTimeoutPostHandshake()
     }
 
     // Prepares flow control variables in 0-RTT and after the handshake
-    func setupFlowControl(remoteTransportParameters: TransportParameters) {
+    func setupFlowControl(
+        remoteTransportParameters: TransportParameters,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         let initialRemoteMaxStreamsBidirectional = remoteTransportParameters.intValue(
             .initialMaxStreamsBidirectional
         )
@@ -4203,7 +6005,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             log.error(
                 "Received too large max streams value, bidi: \(initialRemoteMaxStreamsBidirectional) uni: \(initialRemoteMaxStreamsUnidirectional)"
             )
-            close(with: .transportParameterError, "initial FC over limit")
+            close(with: .transportParameterError, "initial FC over limit", in: &eventContext)
             return
         }
 
@@ -4236,9 +6038,17 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             log.debug(
                 "Remote max datagram size \(remoteMaxDatagramFrameSize)"
             )
+            // A flow opened before the peer's transport parameters sized itself
+            // against a limit of 0, so recompute now that the limit is known.
+            _ = withCurrentPath { (path: inout QUICPath) in
+                applyToAllSecondaryFlows { (datagramFlow: inout SecondaryFlow) in
+                    datagramFlow.updateUsableDatagramFrameSize(connection: self, path: path)
+                }
+            }
         }
         guard let remoteTPMaxDatagramFrameSize else {
             self.remoteMaxDatagramFrameSize = 0
+            self.connectionMetadata.remoteMaxDatagramFrameSize = 0
             return
         }
         if remoteTPMaxDatagramFrameSize > TransportParameters.maxDatagramFrameSize {
@@ -4246,20 +6056,22 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         } else {
             self.remoteMaxDatagramFrameSize = remoteTPMaxDatagramFrameSize
         }
+        self.connectionMetadata.remoteMaxDatagramFrameSize = UInt16(truncatingIfNeeded: remoteMaxDatagramFrameSize)
     }
 
-    private func discardKeys(keyState: PacketKeyState, discardRecoveryState: Bool = true) {
-        let space = PacketNumberSpace.fromKeyState(keyState: keyState)
-
-        // Flush first so that we won't send out frames other than ACKs with older key
-        withPendingItems(for: space) { $0.flush() }
-
+    private func discardKeysInternal(
+        keyState: PacketKeyState,
+        space: PacketNumberSpace,
+        discardRecoveryState: Bool = true,
+        ack: inout Ack,
+        protector: inout Protector
+    ) {
         protector.drop(keyState: keyState)
 
         if discardRecoveryState {
             recovery.resetPNSpace(packetNumberSpace: space, connection: self)
-            withCurrentPath {
-                recovery.resetPTOCount(path: $0)
+            _ = withCurrentPath { (path: inout QUICPath) in
+                recovery.resetPTOCount(path: &path)
             }
         }
 
@@ -4267,15 +6079,66 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         if let qLog {
             qLog.recoveryUpdated(
                 ptoCount: 0,
-                inRecovery: nil
+                inRecovery: nil,
+                timestamp: self.now
             )
         }
         #endif
         ack.flush(for: space)
     }
 
-    public func wakeup() {
-        self.timer.timerFired()
+    // Removes sendable flag when the application state is flushed
+    private func clearStreamSendable(_ flowID: MultiplexedFlowIdentifier) {
+        _ = withFlow(flowID) { (stream: inout Flow) in
+            stream.listMembership.remove(.sendable)
+        }
+    }
+
+    private func discardKeys(
+        keyState: PacketKeyState,
+        pendingItems: inout PendingItems,
+        discardRecoveryState: Bool = true
+    ) {
+        let space = PacketNumberSpace.fromKeyState(keyState: keyState)
+        // Flush first so that we won't send out frames other than ACKs with older key
+        pendingItems.flush()
+        discardKeysInternal(
+            keyState: keyState,
+            space: space,
+            discardRecoveryState: discardRecoveryState,
+            ack: &ack,
+            protector: &protector
+        )
+    }
+
+    private func discardKeys(
+        keyState: PacketKeyState,
+        discardRecoveryState: Bool = true,
+        ack: inout Ack,
+        protector: inout Protector
+    ) {
+        let space = PacketNumberSpace.fromKeyState(keyState: keyState)
+        // Flush first so that we won't send out frames other than ACKs with older key
+        if space == .applicationData {
+            for flowID in applicationPendingItems.flushClearingQueuedStreams() {
+                clearStreamSendable(flowID)
+            }
+        } else {
+            withPendingItems(for: space) { $0.flush() }
+        }
+        discardKeysInternal(
+            keyState: keyState,
+            space: space,
+            discardRecoveryState: discardRecoveryState,
+            ack: &ack,
+            protector: &protector
+        )
+    }
+
+    public func wakeup(in eventContext: inout NetworkContext.EventContext) {
+        // Outside a batch neither timestamp cache is set, so `self.now` falls through to a clock
+        // read.
+        self.timer.timerFired(at: self.now, in: &eventContext)
     }
 
     func setupStreamID(isUnidirectional: Bool, isServer: Bool) -> QUICStreamID? {
@@ -4290,35 +6153,54 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         return streamID
     }
 
-    func deliverInboundAbortedEvent(stream: QUICStreamInstance, error: NetworkError?) {
+    func deliverInboundAbortedEvent(
+        stream: inout Flow,
+        error: NetworkError?,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         guard let streamID = stream.streamID,
             let _ = knownFlows[streamID]
         else {
             log.error("Cannot deliver inbound aborted event: no flow for stream \(stream.streamID?.value ?? 0)")
             return
         }
-        stream.deliverInboundAbortedEvent(error: error)
+        stream.deliverInboundAbortedEvent(error: error, in: &eventContext)
     }
 
-    func handleStreamClose(stream: QUICStreamInstance, error: NetworkError?) {
+    func handleStreamClose(
+        stream: inout Flow,
+        error: NetworkError?,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         guard let streamID = stream.streamID,
-            let flowID = knownFlows[streamID]
+            knownFlows[streamID] != nil
         else {
             return
         }
         if let frameArray = stream.dequeueReassembledData(connection: self) {
             do {
-                try enqueueInboundStreamData(flow: flowID, streamData: frameArray)
-                try deliverEnqueuedInboundStreamData(flow: flowID)
-                sendFrames()
+                try deliverInboundStreamData(
+                    flow: &stream,
+                    streamData: frameArray,
+                    in: &eventContext
+                )
+                sendFrames(in: &eventContext)
             } catch {
                 log.error("Error sending frames on stream close: \(error)")
             }
         }
+
+        // Anything the application did not read above is now unreachable: the
+        // flow is about to be torn down. Those bytes consumed connection receive
+        // window when they arrived, so hand that credit back before the buffers
+        // are dropped, otherwise the window shrinks for the rest of the
+        // connection's life.
+        stream.discardUnreadInboundBytes(connection: self)
+
         stream.closed = true
-        deliverDisconnectedEvent(flow: flowID, error: error)
+        stream.deliverDisconnectedEvent(error: error, in: &eventContext)
         knownFlows.removeValue(forKey: streamID)
-        log.datapath("closed stream \(streamID.value)")
+        log.datapath("Closed stream \(streamID.value)")
 
         if let streamID = stream.streamID {
             if streamID.isReceiveOnly(server: self.isServer) {
@@ -4470,12 +6352,17 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
     }
 
-    func zombieStreamListFinalSizeReceived(streamID: QUICStreamID, finalSize: UInt64) {
+    func zombieStreamListFinalSizeReceived(
+        streamID: QUICStreamID,
+        finalSize: UInt64,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         self.zombieStreamList.finalSizeReceived(
             logIDString: logPrefixer.logIDString,
             streamID: streamID,
             finalSize: finalSize,
-            connection: self
+            connection: self,
+            in: &eventContext
         )
     }
 }
@@ -4486,17 +6373,24 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 extension QUICConnection {
 
     // Process an incoming NEW_TOKEN frame
-    func processNewTokenFrame(_ frame: consuming FrameNewToken) -> Bool {
+    @inline(never)
+    func processNewTokenFrame(
+        _ frame: consuming FrameNewToken,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         Logger.proto.info("Received NEW_TOKEN frame")
 
         // Clients MUST NOT send NEW_TOKEN frames. A server MUST treat receipt of a
         // NEW_TOKEN frame as a connection error of type PROTOCOL_VIOLATION.
         guard !isServer else {
-            close(with: .protocolViolation, "Client sent NEW_TOKEN frame")
+            close(with: .protocolViolation, "Client sent NEW_TOKEN frame", in: &eventContext)
             return false
         }
+        // A client MUST treat receipt of a NEW_TOKEN frame with an empty Token
+        // field as a connection error of type FRAME_ENCODING_ERROR.
         guard frame.token.count > 0 else {
             log.error("NEW_TOKEN frame received with invalid token size \(frame.token.count)")
+            close(with: .frameEncodingError, "NEW_TOKEN frame with an empty token", in: &eventContext)
             return false
         }
         // In the future we need to deliver NEW_TOKEN to client application layer for usage in later connections
@@ -4506,9 +6400,12 @@ extension QUICConnection {
     }
 
     // Process an incoming STREAM frame
-    func processStreamFrame(_ frame: consuming FrameStreamReceived) -> Bool {
+    func processStreamFrame(
+        _ frame: consuming FrameStreamReceived,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         log.datapath(
-            "received STREAM frame with id: \(frame.id), offset: \(frame.offset) data length: \(frame.length)"
+            "Received STREAM frame with id: \(frame.id), offset: \(frame.offset) data length: \(frame.length)"
         )
         guard let streamID = QUICStreamID(frame.id) else {
             log.error("Stream frame with invalid stream ID \(frame.id)")
@@ -4524,20 +6421,21 @@ extension QUICConnection {
             log.error(
                 "STREAM frame received for send-only stream \(streamID)"
             )
-            close(with: .streamStateError, "STREAM frame on send-only stream")
+            close(with: .streamStateError, "STREAM frame on send-only stream", in: &eventContext)
             frame.frame.finalize(success: true)
             return false
         }
 
         let knownFlowID = knownFlows[streamID]
         if knownFlowID == nil {
-            let inboundStreamResult = createInboundStreams(streamID: streamID)
+            let inboundStreamResult = createInboundStreams(streamID: streamID, in: &eventContext)
             if frame.isFinal && inboundStreamResult.checkZombie {
                 zombieStreamList.finalSizeReceived(
                     logIDString: logPrefixer.logIDString,
                     streamID: streamID,
                     finalSize: frame.offset + UInt64(frame.length),
-                    connection: self
+                    connection: self,
+                    in: &eventContext
                 )
                 frame.frame.finalize(success: true)
                 return true
@@ -4551,27 +6449,36 @@ extension QUICConnection {
             frame.frame.finalize(success: true)
             return true
         }
-        guard let stream = flow(for: flowID) else {
+        var pendingFrame: FrameStreamReceived? = frame
+        let processed = performOnStream(flowID, in: &eventContext) {
+            (stream: inout Flow, ctx: inout NetworkContext.EventContext) -> Bool in
+            var frame = pendingFrame.take()!
+            if frame.length > 0 || frame.isFinal {
+                return stream.processIncomingStream(connection: self, frame: frame, in: &ctx)
+            } else {
+                stream.log.datapath(
+                    "Unable to handle frame len \(frame.length) offset \(frame.offset) fin \(frame.isFinal) on stream"
+                )
+                frame.frame.finalize(success: true)
+                return true
+            }
+        }
+        guard let processed else {
             log.error("Cannot look up stream for flowID \(flowID.debugDescription)")
-            frame.frame.finalize(success: true)
+            if var leftover = pendingFrame.take() {
+                leftover.frame.finalize(success: true)
+            }
             return true
         }
-
-        if frame.length > 0 || frame.isFinal {
-            return stream.processIncomingStream(connection: self, frame: frame)
-        } else {
-            stream.log.datapath(
-                "unable to handle frame len \(frame.length) offset \(frame.offset) fin \(frame.isFinal) on stream"
-            )
-            frame.frame.finalize(success: true)
-            return true
-        }
+        return processed
     }
 
     // Process incoming CRYPTO frame
+    @inline(never)
     func processCryptoFrame(
         _ frame: consuming FrameCrypto,
-        packetNumberSpace: PacketNumberSpace
+        packetNumberSpace: PacketNumberSpace,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
         // 7.4.  Cryptographic Message Buffering
         // Once the handshake completes, if an endpoint is unable to
@@ -4587,10 +6494,10 @@ extension QUICConnection {
             return false
         }
         guard
-            crypto.appendInput(frame, for: packetNumberSpace)
+            crypto.appendInput(frame, for: packetNumberSpace, in: &eventContext)
         else {
             if packetNumberSpace == .handshake {
-                close(with: .cryptoBufferExceeded, "exceeded crypto buffer")
+                close(with: .cryptoBufferExceeded, "exceeded crypto buffer", in: &eventContext)
                 return false
             } else {
                 discardCryptoFrames = true
@@ -4601,7 +6508,10 @@ extension QUICConnection {
     }
 
     // Handle incoming maxData frame and update the remoteMaxData if needed
-    func processMaxDataFrame(_ frame: consuming FrameMaxData) -> Bool {
+    func processMaxDataFrame(
+        _ frame: consuming FrameMaxData,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         let newRemoteMaxData = frame.max
         let oldRemoteMaxData = flowControlState.outboundMaxData
         guard updateOutboundMaxData(to: frame.max) else {
@@ -4611,13 +6521,13 @@ extension QUICConnection {
         log.datapath("MAX_DATA was \(oldRemoteMaxData), is now \(newRemoteMaxData)")
 
         if flowControlState.outboundMaxData < self.sendOffset {
-            close(with: .internalError, "connection remoteMaxData < inOrderOffset")
+            close(with: .internalError, "connection remoteMaxData < inOrderOffset", in: &eventContext)
             return false
         }
 
-        log.datapath("connection has received more credit")
+        log.datapath("Connection has received more credit")
         if hasSentDataBlocked {
-            log.datapath("unblocked")
+            log.datapath("Unblocked")
             applicationPendingItems.triggerAllStreamsUnblocked = true
             hasSentDataBlocked = false
         }
@@ -4625,14 +6535,17 @@ extension QUICConnection {
     }
 
     // Handle incoming maxStreamData frame and update the remoteMaxStreamData if needed
-    func processMaxStreamDataFrame(_ frame: consuming FrameMaxStreamData) -> Bool {
-        log.datapath("process MAX_STREAM_DATA")
+    func processMaxStreamDataFrame(
+        _ frame: consuming FrameMaxStreamData,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        log.datapath("Process MAX_STREAM_DATA")
 
         // 1. check streamID against the protocol streamID
         //    - if is recv only, close STREAM_STATE_ERROR
         let streamID = QUICStreamID(frame.id)
         guard let streamID else {
-            close(with: .streamStateError, "Invalid stream ID")
+            close(with: .streamStateError, "Invalid stream ID", in: &eventContext)
             return false
         }
         /*
@@ -4643,7 +6556,7 @@ extension QUICConnection {
             log.error(
                 "Received MAX_STREAM_DATA for receive-only stream [S\(streamID.value)]"
             )
-            close(with: .streamStateError, "MAX_STREAM_DATA for receive-only stream")
+            close(with: .streamStateError, "MAX_STREAM_DATA for receive-only stream", in: &eventContext)
             return false
         }
 
@@ -4655,11 +6568,11 @@ extension QUICConnection {
             if streamID.isSendOnly(server: isServer) {
                 // client is sending an update for a stream we haven't (yet) opened
                 // close with STREAM_STATE_ERROR
-                close(with: .streamStateError, "MAX_STREAM_DATA for stream we haven't opened")
+                close(with: .streamStateError, "MAX_STREAM_DATA for stream we haven't opened", in: &eventContext)
                 return false
             }
             // 4. create new stream
-            let inboundStreamResult = createInboundStreams(streamID: streamID)
+            let inboundStreamResult = createInboundStreams(streamID: streamID, in: &eventContext)
             if inboundStreamResult.checkZombie {
                 return true
             } else if !inboundStreamResult.created {
@@ -4674,23 +6587,25 @@ extension QUICConnection {
             return false
         }
 
-        // 4. Find stream
-        guard let stream = flow(for: flowID) else {
+        // 4. Find stream and 5. process max stream data
+        let remoteMaxStreamData = frame.max
+        let processed: Void? = performOnStream(flowID, in: &eventContext) {
+            (stream: inout Flow, ctx: inout NetworkContext.EventContext) in
+            stream.processIncomingMaxStreamData(remoteMaxStreamData: remoteMaxStreamData, in: &ctx)
+            if !stream.listMembership.contains(.unblockedSend), !stream.pendingStart {
+                applicationPendingItems.unblockedSendStreams.append(&stream)
+            }
+        }
+        if processed == nil {
             log.error(
                 "MAX_STREAM_DATA for client state on flow \(flowID.debugDescription) and [S\(streamID.value)] is not a QUICStreamInstance"
             )
-            return true
-        }
-
-        // 5. process max stream data
-        stream.processIncomingMaxStreamData(remoteMaxStreamData: frame.max)
-        if !stream.listMembership.contains(.unblockedSend), !stream.pendingStart {
-            applicationPendingItems.unblockedSendStreams.append(stream)
         }
         return true
     }
 
     // Handle incoming data blocked frame and notify application protocol if needed
+    @inline(never)
     func processDataBlocked(frame: consuming FrameDataBlocked) -> Bool {
         log.info(
             "Received DATA_BLOCKED (max=\(frame.limit)), previous max data:  \(flowControlState.inboundMaxData)"
@@ -4700,31 +6615,38 @@ extension QUICConnection {
     }
 
     // Handle incoming stream data blocked frame and notify application protocol if needed
+    @inline(never)
     func processStreamDataBlocked(frame: consuming FrameStreamDataBlocked) -> Bool {
-        guard let stream = streamFromStreamID(frame.id) else {
-            log.datapath("invalid streamID: \(frame.id)")
+        guard let flowID = flowIdentifier(forStreamID: frame.id) else {
+            log.datapath("Invalid streamID: \(frame.id)")
             return false
         }
-        guard !stream.streamID!.isSendOnly(server: isServer) else {
-            log.error("[S\(frame.id)] received STREAM_DATA_BLOCKED on a send-only stream")
-            return false
+        let frameID = frame.id
+        let frameLimit = frame.limit
+        let processed = performOnStream(flowID) { (stream: inout Flow) -> Bool in
+            guard !stream.streamID!.isSendOnly(server: isServer) else {
+                log.error("[S\(frameID)] received STREAM_DATA_BLOCKED on a send-only stream")
+                return false
+            }
+
+            stream.log.info(
+                "Received STREAM_DATA_BLOCKED (max=\(frameLimit)), previous max stream data:  \(stream.flowControlState.inboundMaxData)"
+            )
+
+            stream.sendInboundFlowControlCreditForStreamDataBlocked(connection: self)
+
+            return true
         }
-
-        stream.log.info(
-            "Received STREAM_DATA_BLOCKED (max=\(frame.limit)), previous max stream data:  \(stream.flowControlState.inboundMaxData)"
-        )
-
-        stream.sendInboundFlowControlCreditForStreamDataBlocked(connection: self)
-
-        return true
+        return processed ?? false
     }
 
     func processMaxStreams(
         maxStreams: UInt64,
-        unidirectional: Bool
+        unidirectional: Bool,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
         if maxStreams > Constants.maxStreamLimit {
-            close(with: .streamLimitError, "MAX_STREAMS value over limit")
+            close(with: .streamLimitError, "MAX_STREAMS value over limit", in: &eventContext)
             log.error("Received MAX_STREAMS value too large: \(maxStreams)")
             return false
         }
@@ -4758,58 +6680,72 @@ extension QUICConnection {
             )
         }
         // NOTE: readyPendingStream will remove them from the pending streams list
-        var pendingStreams: [QUICStreamInstance] = []
+        var pendingStreams: [MultiplexedFlowIdentifier] = []
         withMutableQUICStreams(unidirectional: unidirectional) { mutableStreamsState in
-            for stream in mutableStreamsState.pendingStartStreams {
-                pendingStreams.append(stream)
+            for flowID in mutableStreamsState.pendingStartStreams {
+                pendingStreams.append(flowID)
             }
         }
-        for stream in pendingStreams {
-            guard self.readyPendingStream(stream, flowID: stream.identifier) else {
+        for flowID in pendingStreams {
+            let streamType: QUICStreamType = unidirectional ? .unidirectional : .bidirectional
+            let readied = performOnStream(flowID, in: &eventContext) {
+                (stream: inout Flow, ctx: inout NetworkContext.EventContext) -> Bool in
+                guard self.readyPendingStream(&stream, flowID: flowID, in: &ctx) else {
+                    return false
+                }
+                // To inform QUICStreamMetadata
+                stream.updateStreamMetadataID()
+                return true
+            }
+            guard readied == true else {
                 continue
             }
-            let streamType: QUICStreamType = unidirectional ? .unidirectional : .bidirectional
-            // To inform QUICStreamMetadata
-            stream.streamMetadata.streamID = stream.streamID?.value ?? 0  // Default for QUICStreamMetadata is 0
-            stream.streamMetadata.streamType = streamType
             var event = QUICEvent.maxStreamsLimitBidirectionalUpdated(
                 maximumStreams: Int(maxStreams)
             )
             if streamType == .unidirectional {
                 event = .maxStreamsLimitUnidirectionalUpdated(maximumStreams: Int(maxStreams))
             }
-            deliverNetworkProtocolEvent(flow: .allFlows, event: .init(quicEvent: event))
+            deliverNetworkProtocolEvent(flow: .allFlows, event: .init(quicEvent: event), in: &eventContext)
         }
         return true
     }
 
     // Handle the incoming maxStreamsBidirectional and update remoteMaxStreams if needed
+    @inline(never)
     func processMaxStreamsBidirectionalFrame(
-        _ frame: consuming FrameMaxStreamsBidirectional
+        _ frame: consuming FrameMaxStreamsBidirectional,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
         processMaxStreams(
             maxStreams: frame.max,
-            unidirectional: false
+            unidirectional: false,
+            in: &eventContext
         )
     }
 
     // Handle the incoming maxStreamsUnidirectional and update remoteMaxStreams if needed
+    @inline(never)
     func processMaxStreamsUnidirectionalFrame(
-        _ frame: consuming FrameMaxStreamsUnidirectional
+        _ frame: consuming FrameMaxStreamsUnidirectional,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
         processMaxStreams(
             maxStreams: frame.max,
-            unidirectional: true
+            unidirectional: true,
+            in: &eventContext
         )
     }
 
+    @inline(never)
     func processStreamsBlockedBidirectionalFrame(
-        _ frame: consuming FrameStreamsBlockedBidirectional
+        _ frame: consuming FrameStreamsBlockedBidirectional,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
         if frame.limit > Constants.maxStreamLimit {
             // Receipt of a frame that encodes a larger stream ID MUST be treated
             // as a connection error of type STREAM_LIMIT_ERROR or FRAME_ENCODING_ERROR.
-            close(with: .streamLimitError, "STREAMS_BLOCKED_BIDI exceeds 2**60")
+            close(with: .streamLimitError, "STREAMS_BLOCKED_BIDI exceeds 2**60", in: &eventContext)
             return false
         }
         log.notice("Streams blocked bidi: \(frame.limit)")
@@ -4819,18 +6755,21 @@ extension QUICConnection {
                 quicEvent: .remoteBidirectionalStreamsBlocked(
                     maximumStreams: Int(exactly: frame.limit) ?? 0
                 )
-            )
+            ),
+            in: &eventContext
         )
         return true
     }
 
+    @inline(never)
     func processStreamsBlockedUnidirectionalFrame(
-        _ frame: consuming FrameStreamsBlockedUnidirectional
+        _ frame: consuming FrameStreamsBlockedUnidirectional,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
         if frame.limit > Constants.maxStreamLimit {
             // Receipt of a frame that encodes a larger stream ID MUST be treated
             // as a connection error of type STREAM_LIMIT_ERROR or FRAME_ENCODING_ERROR.
-            close(with: .streamLimitError, "STREAMS_BLOCKED_UNI exceeds 2**60")
+            close(with: .streamLimitError, "STREAMS_BLOCKED_UNI exceeds 2**60", in: &eventContext)
             return false
         }
         log.notice("Streams blocked uni: \(frame.limit)")
@@ -4840,15 +6779,18 @@ extension QUICConnection {
                 quicEvent: .remoteUnidirectionalStreamsBlocked(
                     maximumStreams: Int(exactly: frame.limit) ?? 0
                 )
-            )
+            ),
+            in: &eventContext
         )
         return true
     }
 
+    @inline(never)
     func processAckFrame(
-        _ frame: FrameAck,
+        _ frame: consuming FrameAck,
         packetNumberSpace: PacketNumberSpace,
-        path: QUICPath
+        pathID: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
         // The loss recovery module only keeps track of ACK-eliciting packets,
         // so we can't query it for the largest packet number sent.
@@ -4866,37 +6808,68 @@ extension QUICConnection {
         // that doesn't exist, but we won't close the connection.
         let largestSent = self.protector.getPacketNumber(for: packetNumberSpace)
         if largestSent == 0 || frame.largest > largestSent - 1 {
-            close(with: .protocolViolation, "ACK for a packet that was not sent")
+            close(with: .protocolViolation, "ACK for a packet that was not sent", in: &eventContext)
             return false
         }
 
+        // Acknowledging a packet can close a stream, and closing a stream wants
+        // to flush frames. Suppress those nested flushes for the duration of the
+        // `recovery` borrow below, then perform one flush afterwards if any were
+        // requested.
+        let wasActive = deferredWork.claimSendPath()
         recovery.receivedAck(
             ack: frame,
-            ackedPath: path,
-            connection: self
+            ackedPath: pathID,
+            connection: self,
+            in: &eventContext
         )
 
-        // Check if we need to send probes
-        let sentPackets = path.pmtudState.tryToSend(on: path)
-        recovery.recordSentPackets(sentPackets, connection: self)
+        // Check if we need to send probes. PMTUD probes are sent from the path, so it is borrowed for work.
+        var sentPackets = NetworkUniqueDeque<SentPacketRecord>()
+        // Only a probe that is waiting needs the path for work, which is not the case for nearly every ACK
+        let probeWaiting =
+            withPath(pathID) { (path: inout QUICPath) in path.pmtudHasPendingTransmission } ?? false
+        if probeWaiting {
+            _ = withPathWorkFromRecovery(pathID) { (path: inout QUICPath) in
+                path.withPMTUDState { (state: inout PMTUDState, path: inout QUICPath) in
+                    state.tryToSend(on: &path, sentPackets: &sentPackets, in: &eventContext)
+                }
+            }
+        }
+        recovery.recordSentPackets(&sentPackets, connection: self, in: &eventContext)
+
+        // The borrow of `recovery` has ended, so it is safe to flush again.
+        if deferredWork.releaseSendPath(wasActive: wasActive) {
+            replayDeferredSends(in: &eventContext)
+        }
         return true
     }
 
-    func processApplicationCloseFrame(_ frame: consuming FrameApplicationClose) -> Bool {
+    @inline(never)
+    func processApplicationCloseFrame(
+        _ frame: consuming FrameApplicationClose,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         if frame.errorCode != 0 {
             self.applicationCloseError = QUICApplicationError(frame.errorCode, frame.reason)
             receivedApplicationClose = true
         }
-        close()
+        log.info("Received APPLICATION_CLOSE code: \(frame.errorCode), reason: '\(frame.reason)'")
+        close(in: &eventContext)
         return true
     }
 
-    func processConnectionCloseFrame(_ frame: consuming FrameConnectionClose) -> Bool {
+    @inline(never)
+    func processConnectionCloseFrame(
+        _ frame: consuming FrameConnectionClose,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         if frame.errorCode != 0 {
             self.closeError = QUICTransportError(frame.errorCode, frame.reason)
             receivedConnectionClose = true
         }
-        close()
+        log.info("Received CONNECTION_CLOSE code: \(frame.errorCode), reason: '\(frame.reason)'")
+        close(in: &eventContext)
         return true
     }
 }
@@ -4926,7 +6899,7 @@ extension QUICConnection {
         withPendingItems(for: .applicationData) { $0.streamsBlockedUnidirectional = true }
     }
 
-    private func sendStopSending(stream: QUICStreamInstance) {
+    private func sendStopSending(stream: inout Flow) {
         guard let streamID = stream.streamID else {
             log.notice("Cannot send STOP_SENDING without stream ID")
             return
@@ -4941,12 +6914,12 @@ extension QUICConnection {
     }
 
     // Mark stream FIN and trigger servicing
-    private func markStreamFinished(stream: QUICStreamInstance) {
-        stream.sendBuffer.markStreamFinished()
-        applicationPendingItems.appendStreamToService(stream)
+    private func markStreamFinished(stream: inout Flow) {
+        stream.send.buffer.markStreamFinished()
+        applicationPendingItems.appendStreamToService(&stream)
     }
 
-    private func sendResetStream(stream: QUICStreamInstance) {
+    private func sendResetStream(stream: inout Flow) {
         guard let streamID = stream.streamID else {
             log.notice("Cannot send RESET_STREAM without stream ID")
             return
@@ -4967,7 +6940,7 @@ extension QUICConnection {
         )
         stream.log.notice("Sending RESET_STREAM, error: \(errorCode)")
         stream.resetSent = true
-        stream.sendState.change(logIDString: stream.logPrefix, to: .resetSent)
+        stream.sendState = .resetSent
     }
 
     private func sendConnectionClose(packetNumberSpace: PacketNumberSpace) {
@@ -5016,7 +6989,11 @@ extension QUICConnection {
         return applicationCloseError
     }
 
-    func sendVersionNegotiation(packet: borrowing Packet, path: QUICPath) {
+    func sendVersionNegotiation(
+        packet: borrowing Packet,
+        pathID: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         guard let initialVersion = self.initialVersion else {
             log.error("Failed to send version negotiation due to a missing initial version")
             return
@@ -5029,25 +7006,22 @@ extension QUICConnection {
         }
         let supportedVersions: [QUICVersion] = [initialVersion, .negotiationPattern]
 
-        // Version Negotiation packets are special, they are not a specific frame type and they do not sealed so they can be sent as a one-off.
-        // N.B.: The packet scid/dcid are swapped when constructing QUICVersionNegotiation
-        guard
-            let versionNegotiation = try? QUICVersionNegotiation(
-                destinationConnectionID: scid,
-                sourceConnectionID: dcid,
-                supportedVersions: supportedVersions
-            )
-        else {
-            log.error("Failed to create QUICVersionNegotiation")
-            return
-        }
+        // Version Negotiation packets are special, they are not a specific frame type and they
+        // are not sealed so they can be sent as a one-off.
+        // N.B.: The packet scid/dcid are swapped when constructing QUICVersionNegotiationPacket
+        let versionNegotiation = QUICVersionNegotiationPacket(
+            destinationConnectionID: scid,
+            sourceConnectionID: dcid,
+            supportedVersions: supportedVersions
+        )
 
-        let requestedFrameLength = versionNegotiation.header.count
+        let requestedFrameLength = versionNegotiation.length
         guard
             var outFrames = try? getDatagramsToSend(
-                path: path.identifier,
+                path: pathID,
                 maximumDatagramCount: 1,
-                minimumDatagramSize: requestedFrameLength
+                minimumDatagramSize: requestedFrameLength,
+                in: &eventContext
             ),
             var outFrame = outFrames.popFirst()
         else {
@@ -5071,71 +7045,73 @@ extension QUICConnection {
             return
         }
 
-        do throws(NetworkError) {
-            try self.enqueueOutboundDatagrams(
-                path: path.identifier,
-                datagrams: .init(frame: outFrame)
-            )
-            try self.sendEnqueuedOutboundDatagrams(path: path.identifier)
-        } catch {
-            log.error("Failed to send version negotiation frame with error: \(error)")
+        var pendingFrame: Frame? = outFrame
+        let enqueued: Void? = withPath(pathID) { (path: inout QUICPath) in
+            path.enqueueOutboundDatagram(pendingFrame.take()!)
+        }
+        guard enqueued != nil else {
+            if var leftover = pendingFrame.take() {
+                leftover.finalize(success: false)
+            }
+            log.error("Failed to enqueue version negotiation packet, path unavailable")
             return
         }
+        serviceLowerSendQueue(path: pathID, in: &eventContext)
         log.info("Sent version negotiation packet")
     }
 
-    func sendRetry(path: QUICPath, packet: borrowing Packet) {
-
-        guard let packetSCID = packet.sourceConnectionID,
-            let packetDCID = packet.destinationConnectionID
+    func sendRetry(
+        pathID: MultiplexingPathIdentifier,
+        inboundPacket: borrowing Packet,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        guard let packetSCID = inboundPacket.sourceConnectionID,
+            let packetDCID = inboundPacket.destinationConnectionID
         else {
             log.error("Failed to parse CIDs from packet")
-            return
+            return false
         }
-        guard let version = packet.version
-        else {
-            log.error("Failed to parse version value from packet")
-            return
+        guard inboundPacket.version == .v1 else {
+            log.error("Unsupported version")
+            return false
         }
-        guard let scid = path.scid
-        else {
+        guard let scid = withPath(pathID, { (path: inout QUICPath) in path.scid }) ?? nil else {
             log.error("Failed to path dcid value from path")
-            return
+            return false
         }
-        guard let _token = initialToken
-        else {
+        guard let token = initialToken else {
             log.error("Failed to obtain token for retry")
-            return
+            return false
         }
         guard
             let retryPacket = try? QUICRetryPacket(
-                version: version,
                 destinationConnectionID: packetSCID,
                 sourceConnectionID: scid,
                 originalDCID: packetDCID,
-                token: _token
+                token: token
             )
         else {
             log.error("Failed to create QUICRetryPacket")
-            return
+            return false
         }
-        let requestedFrameLength = retryPacket.header.count
+        let requestedFrameLength = retryPacket.length
         guard
             var outFrames = try? getDatagramsToSend(
-                path: path.identifier,
+                path: pathID,
                 maximumDatagramCount: 1,
-                minimumDatagramSize: requestedFrameLength
+                minimumDatagramSize: requestedFrameLength,
+                in: &eventContext
             ),
             var outFrame = outFrames.popFirst()
         else {
             log.debug("QUIC path failed to get a frame")
-            return
+            return false
         }
         let frameLength = outFrame.unclaimedLength
         guard frameLength >= requestedFrameLength else {
             log.error("Invalid frame length")
             outFrame.finalize(success: false)
-            return
+            return false
         }
         if frameLength > requestedFrameLength {
             _ = outFrame.collapse(to: requestedFrameLength)
@@ -5143,19 +7119,22 @@ extension QUICConnection {
         guard let _ = try? retryPacket.write(outputFrame: &outFrame, claim: false) else {
             log.error("Failed to write retry frame")
             outFrame.finalize(success: false)
-            return
+            return false
         }
-        do throws(NetworkError) {
-            try self.enqueueOutboundDatagrams(
-                path: path.identifier,
-                datagrams: .init(frame: outFrame)
-            )
-            try self.sendEnqueuedOutboundDatagrams(path: path.identifier)
-        } catch {
-            log.error("Failed to send retry frame with error: \(error)")
-            return
+        var pendingFrame: Frame? = outFrame
+        let enqueued: Void? = withPath(pathID) { (path: inout QUICPath) in
+            path.enqueueOutboundDatagram(pendingFrame.take()!)
         }
+        guard enqueued != nil else {
+            if var leftover = pendingFrame.take() {
+                leftover.finalize(success: false)
+            }
+            log.error("Failed to enqueue version negotiation packet, path unavailable")
+            return false
+        }
+        serviceLowerSendQueue(path: pathID, in: &eventContext)
         log.info("Sent retry packet")
+        return true
     }
 }
 
@@ -5172,8 +7151,9 @@ extension QUICConnection {
     }
 
     func readyPendingStream(
-        _ stream: QUICStreamInstance,
-        flowID: MultiplexedFlowIdentifier
+        _ stream: inout Flow,
+        flowID: MultiplexedFlowIdentifier,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
 
         let streamID = setupStreamID(
@@ -5191,24 +7171,30 @@ extension QUICConnection {
         knownFlows[streamID] = flowID
         if !stream.unidirectional {
             self.bidirectionalStreams.incrementActiveStreams()
-            stream.receiveState.change(logIDString: stream.logPrefix, to: .receive)
+            stream.receiveState = .receive
         } else {
             self.unidirectionalStreams.incrementActiveStreams()
         }
-        stream.sendState.change(logIDString: stream.logPrefix, to: .ready)
-        startOutboundStream(stream: stream, for: flowID)
+        stream.sendState = .ready
+        startOutboundStream(stream: &stream, for: flowID, in: &eventContext)
         // Deliver the connected event for the newly start flow
-        deliverConnectedEvent(flow: flowID)
+        stream.deliverConnectedEvent(in: &eventContext)
         return true
     }
 
     // This function should only be called when the connection is ready,
     // or we are sending early data
-    func readyAllOutboundStreams() {
-        applyToAllFlows { stream in
-            let flowID = stream.identifier
+    func readyAllOutboundStreams(
+        announcingHandshake: Bool,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        applyToAllStreams(in: &eventContext) { (stream: inout Flow, eventContext: inout NetworkContext.EventContext) in
+            let flowID = stream.flowIdentifier
+            if announcingHandshake {
+                stream.deliverHandshakeComplete(in: &eventContext)
+            }
             if stream.sendState == .invalid && stream.receiveState == .invalid {
-                if !readyPendingStream(stream, flowID: flowID) {
+                if !readyPendingStream(&stream, flowID: flowID, in: &eventContext) {
                     log.error("Could not ready pending stream")
                 }
             } else {
@@ -5218,14 +7204,15 @@ extension QUICConnection {
                     )
                     return
                 }
-                startOutboundStream(stream: stream, for: flowID)
+                startOutboundStream(stream: &stream, for: flowID, in: &eventContext)
             }
         }
     }
 
     func startOutboundStream(
-        stream: QUICStreamInstance,
-        for flowID: MultiplexedFlowIdentifier
+        stream: inout Flow,
+        for flowID: MultiplexedFlowIdentifier,
+        in eventContext: inout NetworkContext.EventContext
     ) {
         precondition(stream.streamID != nil)
         stream.setupMaxStreamData(
@@ -5236,38 +7223,38 @@ extension QUICConnection {
 
         if stream.sendState == .ready {
             if stream.unidirectional {
-                self.unidirectionalStreams.removePending(stream)
+                self.unidirectionalStreams.removePending(&stream)
             } else {
-                self.bidirectionalStreams.removePending(stream)
+                self.bidirectionalStreams.removePending(&stream)
             }
         }
 
         // Add any data necessary to the send queue
-        serviceStreamDataToSend(flow: flowID)
+        serviceStreamDataToSend(stream: &stream, in: &eventContext)
 
         // Kick off send for data in send queue
-        applicationPendingItems.appendStreamToService(stream)
+        applicationPendingItems.appendStreamToService(&stream)
     }
 
     // When the burst limit has been reached for application data, we schedule
     // async work on the stack thread/queue to continue sending on another stream
     // after other operations have had a chance to run (such as receive incoming
     // data, handleInbound() path).
-    fileprivate func burstLimitReached() {
+    fileprivate func burstLimitReached(in eventContext: inout NetworkContext.EventContext) {
         guard !asyncSendRunning else {
             return
         }
         asyncSendRunning = true
-        log.datapath("async: scheduling restart after packet burst")
-        self.context.async {
-            self.resumeSendingAfterBurstLimit()
+        log.datapath("Async: scheduling restart after packet burst")
+        self.async(in: &eventContext) { asyncContext in
+            self.resumeSendingAfterBurstLimit(in: &asyncContext)
         }
     }
 
-    fileprivate func resumeSendingAfterBurstLimit() {
-        log.datapath("async: resuming sending packets")
+    fileprivate func resumeSendingAfterBurstLimit(in eventContext: inout NetworkContext.EventContext) {
+        log.datapath("Async: resuming sending packets")
         asyncSendRunning = false
-        sendFrames()
+        sendFrames(in: &eventContext)
     }
 }
 
@@ -5279,7 +7266,8 @@ extension QUICConnection {
     // Support QUICStreamIDState being ~Copyable
     func checkInboundStreamID(
         _ streamID: QUICStreamID,
-        server: Bool
+        server: Bool,
+        in eventContext: inout NetworkContext.EventContext
     )
         -> (valid: Bool, checkZombie: Bool)
     {
@@ -5287,13 +7275,15 @@ extension QUICConnection {
             return bidirectionalStreams.checkInboundStreamID(
                 streamID,
                 server: server,
-                connection: self
+                connection: self,
+                in: &eventContext
             )
         } else {
             return unidirectionalStreams.checkInboundStreamID(
                 streamID,
                 server: server,
-                connection: self
+                connection: self,
+                in: &eventContext
             )
         }
     }
@@ -5320,8 +7310,15 @@ extension QUICConnection {
 
     // Creates a stream based on receipt of
     // STREAM/MAX_STREAM_DATA/STOP_SENDING/RESET_STREAM/STREAM_DATA_BLOCKED.
-    func createInboundStreams(streamID: QUICStreamID) -> (created: Bool, checkZombie: Bool) {
-        let streamIDCheck = self.checkInboundStreamID(streamID, server: isServer)
+    func createInboundStreams(
+        streamID: QUICStreamID,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> (created: Bool, checkZombie: Bool) {
+        let streamIDCheck = self.checkInboundStreamID(
+            streamID,
+            server: isServer,
+            in: &eventContext
+        )
 
         if self.closeError != nil {
             return (created: false, checkZombie: false)
@@ -5371,13 +7368,13 @@ extension QUICConnection {
             return (created: false, checkZombie: false)
         }
 
-        log.datapath("creating missing streams from \(streamID) to \(nextInboundStreamID)")
+        log.datapath("Creating missing streams from \(streamID) to \(nextInboundStreamID)")
 
         if self.streamIDBlocked(streamID: streamID) {
             log.error(
                 "Stream ID \(streamID) exceeded the maximum allowed"
             )
-            close(with: .streamLimitError, "exceeded maximum stream ID")
+            close(with: .streamLimitError, "exceeded maximum stream ID", in: &eventContext)
             return (created: false, checkZombie: false)
         }
 
@@ -5389,29 +7386,19 @@ extension QUICConnection {
         ) {
             // create all the missing streams and flows. All will be left invalid until payload or application
             // triggers a transition to active
-            let newStream = QUICStreamInstance(parent: self, inbound: true)
-            newStream.streamMetadata.quicConnectionMetadata = self.connectionMetadata
+            var newStream = QUICStreamInstance(
+                parent: self,
+                inbound: true,
+                in: &eventContext
+            )
 
-            let newFlowIdentifier = newStream.identifier
-            multiplexedFlows[newFlowIdentifier] = newStream
-
+            let newFlowIdentifier = newStream.flowIdentifier
             knownFlows[newStreamID] = newFlowIdentifier
             newStream.setup(
                 streamID: newStreamID,
                 logPrefixer: logPrefixer
             )
             newStream.unidirectional = newStreamID.isUnidirectional
-
-            let abstractMetadata: AbstractProtocolMetadata = ProtocolMetadata<QUICStreamProtocol>(
-                protocolIdentifier: QUICStreamProtocol.identifier,
-                perProtocolMetadata: newStream.streamMetadata,
-                messageIdentifier: SystemUUID(insecure: true)
-            )
-            deliverNewInboundFlowEvent(newStream.reference, flowMetadata: abstractMetadata)
-
-            log.debug(
-                "Set stream \(newStreamID.description) for flow \(newFlowIdentifier.debugDescription)"
-            )
 
             newStream.setupMaxStreamData(
                 isServer: isServer,
@@ -5420,6 +7407,61 @@ extension QUICConnection {
             )
 
             newStream.inboundStreamReady()
+
+            // The stream is fully set up before it joins the flow table, where it can only be
+            // borrowed from then on.
+            let newStreamInstance = newStream.identifier
+
+            // An inline application (see `UpperProtocolLinkage.deliversInline`) gets its side of the
+            // stream now, so the stream has its upper before it can raise an event.
+            var inlineUpperLinkage: BaseInboundStreamLinkage?
+            // A new inline stream is reported, then connected as the application's connect would,
+            // while it is still ours to borrow: the stream is not pending, nothing is queued for its
+            // upper, and the events only reach the application's queue, so none of the lookups
+            // `connectStream` makes to find the stream again are needed. Before the connection is
+            // established the connect waits with the connection, as `connectStream` does. The
+            // application is told the stream ID, so no metadata object is made for it.
+            var connectedInline = false
+            if inboundFlowLinkage.deliversInline,
+                let inlineUpper = inboundFlowLinkage.makeInlineFlow(
+                    flowInstance: newStreamInstance,
+                    flowTag: newStreamID.value,
+                    lower: newStream.asLowerLinkage(),
+                    in: &eventContext
+                )
+            {
+                newStream.upper = inlineUpper
+                inlineUpperLinkage = inlineUpper
+                if isConnected(in: &eventContext) {
+                    if newStreamInstance.canCallConnect(requested: true, in: &eventContext) {
+                        newStream.deliverConnectedEvent(in: &eventContext)
+                    }
+                    connectedInline = true
+                }
+            }
+            // Without an inline application, the new-flow event carries the stream's metadata.
+            let newStreamMetadata: AbstractProtocolMetadata? =
+                inlineUpperLinkage == nil
+                ? newStream.streamMetadata(messageIdentifier: inboundStreamMessageIdentifier) : nil
+            insertFlow(newStream, for: newFlowIdentifier)
+
+            if let inlineUpperLinkage {
+                if !connectedInline {
+                    connectStream(flow: newFlowIdentifier, for: inlineUpperLinkage.identifier, in: &eventContext)
+                }
+            } else {
+                // The message identifier names a message; a stream's metadata is not one, so inbound
+                // streams share one, which saves the locked counter a fresh insecure identifier takes.
+                deliverNewInboundFlowEvent(
+                    newStreamInstance,
+                    flowMetadata: newStreamMetadata,
+                    in: &eventContext
+                )
+            }
+
+            log.debug(
+                "Set stream \(newStreamID.description) for flow \(newFlowIdentifier.debugDescription)"
+            )
 
             if streamID.isBidirectional {
                 stats.increment(.inboundBidirectionalStreams)
@@ -5455,25 +7497,52 @@ extension QUICConnection {
 @available(Network 0.1.0, *)
 extension QUICConnection {
     // Handle new outbound datagrams being available.
-    public func serviceDatagramsToSend(flow flowID: MultiplexedFlowIdentifier) {
-        guard secondaryFlow(for: flowID) != nil else {
+    public func serviceDatagramsToSend(
+        flow flowID: MultiplexedFlowIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        guard hasSecondaryFlow(flowID) else {
             log.error("Unable to find datagram flow \(flowID)")
             return
         }
+        serviceDatagramsToSendUnchecked(flow: flowID, in: &eventContext)
+    }
 
+    // The datagram flow is already borrowed from the secondary flow table, so it is known to
+    // exist and cannot be looked up again. Sending frames waits until the borrow ends. The datagrams
+    // stay in the flow's own queue: the packet builder takes them from there when it sends, so the
+    // queue is not needed here.
+    public func serviceDatagramsToSend(
+        borrowedFlow flowID: MultiplexedFlowIdentifier,
+        sendQueue: inout FrameArray,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        serviceDatagramsToSendUnchecked(flow: flowID, in: &eventContext)
+    }
+
+    private func serviceDatagramsToSendUnchecked(
+        flow flowID: MultiplexedFlowIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         withPendingItems(for: .applicationData) {
             $0.prependDatagramFlowToService(flowID)
         }
 
         // Note: trigger sendFrames() based on this external event
-        checkConnectionIdle()
-        if !sendFrames() {
-            log.datapath("failed to send DATAGRAM frames")
+        checkConnectionIdle(unackedPacketCount: self.ack.unackedPacketCount, in: &eventContext)
+
+        guard !pendOutboundData else {
+            log.datapath("Outbound data pended, ignore send frames")
+            return
         }
+        if !sendFrames(in: &eventContext) {
+            log.datapath("Failed to send DATAGRAM frames")
+        }
+        migration.evaluatePathRecoveryTimer(connection: self, in: &eventContext)
     }
 
     func setupNewDatagramFlow(
-        _ flow: QUICDatagramFlow,
+        _ flow: inout QUICDatagramFlow,
         with streamOptions: QUICStreamProtocol.Options
     ) {
         let datagramFlowID: UInt64?
@@ -5492,7 +7561,7 @@ extension QUICConnection {
         )
 
         flow.log.debug(
-            "Created outbound datagram flow for \(flow.identifier.debugDescription)"
+            "Created outbound datagram flow for \(flow.flowIdentifier.debugDescription)"
         )
 
         withCurrentPath { path in
@@ -5500,24 +7569,27 @@ extension QUICConnection {
         }
     }
 
-    func processDatagramFrame(_ frame: consuming FrameDatagram) -> Bool {
+    func processDatagramFrame(
+        _ frame: consuming FrameDatagram,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         if let datagramFlowID = frame.flowID, let contextID = frame.contextID {
             log.datapath(
-                "received DATAGRAM frame with length: \(frame.length), flow: \(datagramFlowID), context: \(contextID)"
+                "Received DATAGRAM frame with length: \(frame.length), flow: \(datagramFlowID), context: \(contextID)"
             )
         } else if let datagramFlowID = frame.flowID {
             log.datapath(
-                "received DATAGRAM frame with length: \(frame.length), flow: \(datagramFlowID)"
+                "Received DATAGRAM frame with length: \(frame.length), flow: \(datagramFlowID)"
             )
         } else if let contextID = frame.contextID {
             log.datapath(
-                "received DATAGRAM frame with length: \(frame.length), context: \(contextID)"
+                "Received DATAGRAM frame with length: \(frame.length), context: \(contextID)"
             )
         } else {
-            log.datapath("received DATAGRAM frame with length: \(frame.length)")
+            log.datapath("Received DATAGRAM frame with length: \(frame.length)")
         }
 
-        var matchingFlowIdentifier = findSecondaryFlow(where: { candidateFlow in
+        var matchingFlowIdentifier = findSecondaryFlow(where: { (candidateFlow: inout SecondaryFlow) in
             guard candidateFlow.contextID == frame.contextID,
                 candidateFlow.flowID == frame.flowID
             else {
@@ -5528,21 +7600,45 @@ extension QUICConnection {
         })
 
         if matchingFlowIdentifier == nil {
-            let newFlow = QUICDatagramFlow(parent: self, inbound: true)
-            let newFlowIdentifier = newFlow.identifier
+            guard !secondaryInboundFlowLinkage.isDetached else {
+                log.error(
+                    "No secondary inbound flow handler, cannot accept datagram flow"
+                )
+                frame.frame.finalize(success: false)
+                return true
+            }
+
+            var newFlow = QUICDatagramFlow(
+                parent: self,
+                inbound: true,
+                in: &eventContext
+            )
+            let newFlowIdentifier = newFlow.flowIdentifier
+            let newFlowInstance = newFlow.identifier
             newFlow.setup(
                 datagramFlowID: frame.flowID,
                 contextID: frame.contextID,
                 logPrefixer: logPrefixer
             )
-            multiplexedSecondaryFlows[newFlowIdentifier] = newFlow
-            deliverNewInboundSecondaryFlowEvent(newFlow.reference)
-
-            newFlow.log.debug("Created inbound datagram flow for \(newFlowIdentifier)")
 
             withCurrentPath { path in
                 newFlow.updateUsableDatagramFrameSize(connection: self, path: path)
             }
+            let datagramMetadata = QUICProtocol.metadata()
+            datagramMetadata.mutablePerProtocolMetadata { metadata in
+                metadata?.datagramFlowID = newFlow.flowID
+                metadata?.isDatagramFlow = true
+                metadata?.usableDatagramFrameSize = UInt16(newFlow.usableDatagramSize)
+                metadata?.replaceConnectionMetadata(self.connectionMetadata)
+            }
+            newFlow.log.debug("Created inbound datagram flow for \(newFlowIdentifier)")
+            insertSecondaryFlow(newFlow, for: newFlowIdentifier)
+            secondaryInboundFlowLinkage.deliverNewInboundFlowEvent(
+                flowInstance: newFlowInstance,
+                flowMetadata: datagramMetadata,
+                from: identifier,
+                in: &eventContext
+            )
 
             matchingFlowIdentifier = newFlowIdentifier
         }
@@ -5555,8 +7651,11 @@ extension QUICConnection {
 
         var frame = frame.frame
         frame.metadataComplete = true
-        try? enqueueInboundDatagrams(flow: matchingFlowIdentifier, datagrams: .init(frame: frame))
-        try? deliverEnqueuedInboundDatagrams(flow: matchingFlowIdentifier)
+        try? deliverInboundDatagrams(
+            flow: matchingFlowIdentifier,
+            datagrams: .init(frame: frame),
+            in: &eventContext
+        )
         return true
     }
 }
@@ -5565,85 +7664,68 @@ extension QUICConnection {
 
 @available(Network 0.1.0, *)
 extension QUICConnection {
+    // Every frame handler except those on the bulk data path (STREAM, DATAGRAM, MAX_DATA,
+    // MAX_STREAM_DATA, PADDING, PING) must be `@inline(never)`. Production code calls each handler
+    // only from here, so the optimizer would otherwise inline them all, and this function's stack
+    // frame would reserve every handler's locals at once. That frame stays live while CRYPTO input
+    // runs the whole TLS handshake, which has to fit in a 64 KB stack on embedded targets.
     func processFrame(
         _ frame: consuming QUICFrame,
         packetNumberSpace: PacketNumberSpace,
-        path: QUICPath
+        pathID: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
-        let type = frame.frameType
-        switch type {
-        case .padding:
-            guard case .padding(let frame) = frame else { return false }
+        switch consume frame {
+        case .padding(let frame):
             return frame.process()
-        case .ping:
-            guard case .ping(let frame) = frame else { return false }
+        case .ping(let frame):
             return frame.process()
-        case .ack, .ackECN:
-            guard case .ack(let frame) = frame else { return false }
-            return processAckFrame(frame, packetNumberSpace: packetNumberSpace, path: path)
-        case .resetStream:
-            guard case .resetStream(let frame) = frame else { return false }
-            return frame.process(connection: self)
-        case .stopSending:
-            guard case .stopSending(let frame) = frame else { return false }
-            return frame.process(connection: self)
-        case .crypto:
-            guard case .crypto(let frame) = frame else { return false }
-            return processCryptoFrame(frame, packetNumberSpace: packetNumberSpace)
-        case .newToken:
-            guard case .newToken(let frame) = frame else { return false }
-            return processNewTokenFrame(frame)
-        case .stream:
-            guard case .stream(let frame) = frame else { return false }
-            return processStreamFrame(frame)
-        case .maxData:
-            guard case .maxData(let frame) = frame else { return false }
-            return processMaxDataFrame(frame)
-        case .maxStreamData:
-            guard case .maxStreamData(let frame) = frame else { return false }
-            return processMaxStreamDataFrame(frame)
-        case .maxStreamsBidirectional:
-            guard case .maxStreamsBidirectional(let frame) = frame else { return false }
-            return processMaxStreamsBidirectionalFrame(frame)
-        case .maxStreamsUnidirectional:
-            guard case .maxStreamsUnidirectional(let frame) = frame else { return false }
-            return processMaxStreamsUnidirectionalFrame(frame)
-        case .dataBlocked:
-            guard case .dataBlocked(let frame) = frame else { return false }
+        case .ack(let frame):
+            return processAckFrame(frame, packetNumberSpace: packetNumberSpace, pathID: pathID, in: &eventContext)
+        case .resetStream(let frame):
+            return frame.process(connection: self, in: &eventContext)
+        case .stopSending(let frame):
+            return frame.process(connection: self, in: &eventContext)
+        case .crypto(let frame):
+            return processCryptoFrame(frame, packetNumberSpace: packetNumberSpace, in: &eventContext)
+        case .newToken(let frame):
+            return processNewTokenFrame(frame, in: &eventContext)
+        case .stream(let frame):
+            return processStreamFrame(frame, in: &eventContext)
+        case .streamSend:
+            return false
+        case .maxData(let frame):
+            return processMaxDataFrame(frame, in: &eventContext)
+        case .maxStreamData(let frame):
+            return processMaxStreamDataFrame(frame, in: &eventContext)
+        case .maxStreamsBidirectional(let frame):
+            return processMaxStreamsBidirectionalFrame(frame, in: &eventContext)
+        case .maxStreamsUnidirectional(let frame):
+            return processMaxStreamsUnidirectionalFrame(frame, in: &eventContext)
+        case .dataBlocked(let frame):
             return processDataBlocked(frame: frame)
-        case .streamDataBlocked:
-            guard case .streamDataBlocked(let frame) = frame else { return false }
+        case .streamDataBlocked(let frame):
             return processStreamDataBlocked(frame: frame)
-        case .streamsBlockedBidirectional:
-            guard case .streamsBlockedBidirectional(let frame) = frame else { return false }
-            return processStreamsBlockedBidirectionalFrame(frame)
-        case .streamsBlockedUnidirectional:
-            guard case .streamsBlockedUnidirectional(let frame) = frame else { return false }
-            return processStreamsBlockedUnidirectionalFrame(frame)
-        case .newConnectionID:
-            guard case .newConnectionID(let frame) = frame else { return false }
-            return processNewConnectionIDFrame(frame)
-        case .retireConnectionID:
-            guard case .retireConnectionID(let frame) = frame else { return false }
-            return processRetireConnectionIDFrame(frame)
-        case .pathChallenge:
-            guard case .pathChallenge(let frame) = frame else { return false }
-            return handlePathChallengeFrame(frame, path: path)
-        case .pathResponse:
-            guard case .pathResponse(let frame) = frame else { return false }
-            return handlePathChallengeResponseFrame(frame, path: path)
-        case .connectionClose:
-            guard case .connectionClose(let frame) = frame else { return false }
-            return processConnectionCloseFrame(frame)
-        case .applicationClose:
-            guard case .applicationClose(let frame) = frame else { return false }
-            return processApplicationCloseFrame(frame)
-        case .handshakeDone:
-            guard case .handshakeDone(let frame) = frame else { return false }
-            return frame.process(connection: self)
-        case .datagram:
-            guard case .datagram(let frame) = frame else { return false }
-            return processDatagramFrame(frame)
+        case .streamsBlockedBidirectional(let frame):
+            return processStreamsBlockedBidirectionalFrame(frame, in: &eventContext)
+        case .streamsBlockedUnidirectional(let frame):
+            return processStreamsBlockedUnidirectionalFrame(frame, in: &eventContext)
+        case .newConnectionID(let frame):
+            return processNewConnectionIDFrame(frame, in: &eventContext)
+        case .retireConnectionID(let frame):
+            return processRetireConnectionIDFrame(frame, in: &eventContext)
+        case .pathChallenge(let frame):
+            return handlePathChallengeFrame(frame, pathID: pathID, in: &eventContext)
+        case .pathResponse(let frame):
+            return handlePathChallengeResponseFrame(frame, pathID: pathID, in: &eventContext)
+        case .connectionClose(let frame):
+            return processConnectionCloseFrame(frame, in: &eventContext)
+        case .applicationClose(let frame):
+            return processApplicationCloseFrame(frame, in: &eventContext)
+        case .handshakeDone(let frame):
+            return frame.process(connection: self, in: &eventContext)
+        case .datagram(let frame):
+            return processDatagramFrame(frame, in: &eventContext)
         }
     }
 }
@@ -5655,23 +7737,25 @@ extension QUICConnection {
         _ packet: borrowing SentPacketRecord,
         packetNumber: PacketNumber,
         packetNumberSpace: PacketNumberSpace,
-        sentPath: QUICPath
+        sentPath: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
     ) {
         packet.transmittedItems.allAcknowledged(
             connection: self,
             packetNumber: packetNumber,
             packetNumberSpace: packetNumberSpace,
-            sentPath: sentPath
+            sentPath: sentPath,
+            in: &eventContext
         )
     }
 
     func acknowledgedAck(
-        frame: TransmittedItems.TransmittedAckFrame,
+        frame: borrowing TransmittedItems.TransmittedAckFrame,
         packetNumber: PacketNumber,
         packetNumberSpace: PacketNumberSpace,
-        sentPath: QUICPath
+        sentPath: MultiplexingPathIdentifier
     ) {
-        for block in Ack.blockSequence(frame: frame) {
+        Ack.withBlocks(frame: frame) { block in
             ack.acknowledged(
                 packetNumberSpace: packetNumberSpace,
                 between: block.start,
@@ -5680,9 +7764,26 @@ extension QUICConnection {
         }
     }
 
-    func acknowledgedPMTUDProbe(on path: QUICPath, packetNumber: PacketNumber, mss: Int) {
-        guard mss > 0, path.pmtudState.enabled else { return }
-        path.pmtudState.probeAcked(on: path, packetLen: mss, packetNumber: packetNumber)
+    func acknowledgedPMTUDProbe(
+        on pathID: MultiplexingPathIdentifier,
+        packetNumber: PacketNumber,
+        mss: Int,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        guard mss > 0 else { return }
+        // Acknowledging the probe can set the path's MSS and start another probe, which sends
+        // packets, so the path is borrowed for work.
+        _ = withPathWorkFromRecovery(pathID) { (path: inout QUICPath) in
+            guard path.pmtudIsEnabled else { return }
+            path.withPMTUDState { (state: inout PMTUDState, path: inout QUICPath) in
+                state.probeAcked(
+                    on: &path,
+                    packetLen: mss,
+                    packetNumber: packetNumber,
+                    in: &eventContext
+                )
+            }
+        }
     }
 
     func acknowledgedKeepalive() {
@@ -5693,72 +7794,78 @@ extension QUICConnection {
         migration.checkForKeepaliveLoss(outstandingCount: unackedKeepaliveCount)
     }
 
-    func acknowledgedResetStream(id: UInt64) {
-        guard let stream = streamFromStreamID(id) else {
+    func acknowledgedResetStream(id: UInt64, in eventContext: inout NetworkContext.EventContext) {
+        guard let flowID = flowIdentifier(forStreamID: id) else {
             log.error("Stream frame with invalid stream ID \(id)")
             return
         }
 
-        if stream.sendState == .send {
-            log.error(
-                "[S\(stream.streamID?.value ?? 0)] in state send (resetSent? \(stream.resetSent))"
-            )
-        }
-        stream.sendState.change(logIDString: logIDString, to: .resetReceived)
+        performOnStream(flowID, in: &eventContext) { (stream: inout Flow, ctx: inout NetworkContext.EventContext) in
+            guard stream.sendState != .resetReceived else {
+                stream.log.debug("[S\(stream.streamID?.value ?? 0)] duplicate RESET_STREAM ACK ignored")
+                return
+            }
+            if stream.sendState == .send {
+                stream.log.error(
+                    "[S\(stream.streamID?.value ?? 0)] in state send (resetSent? \(stream.resetSent))"
+                )
+            }
+            stream.sendState = .resetReceived
 
-        // Only close the stream when the receive side is also in a terminal state.
-        if stream.receiveState.dataHasAlreadyBeenReceived {
-            let error = NetworkError.posix(ECONNRESET)
-            stream.close(errorCode: error)
+            // Only close the stream when the receive side is also in a terminal state.
+            if stream.receiveState.dataHasAlreadyBeenReceived {
+                let error = NetworkError.posix(ECONNRESET)
+                stream.close(errorCode: error, in: &ctx)
+            }
         }
     }
 
-    func streamFromStreamID(_ id: UInt64) -> QUICStreamInstance? {
+    /// The flow for a stream ID, if the connection knows the stream and still holds it.
+    func flowIdentifier(forStreamID id: UInt64) -> MultiplexedFlowIdentifier? {
         guard let streamID = QUICStreamID(id) else {
             return nil
         }
-        return streamFromStreamID(streamID)
+        return flowIdentifier(forStreamID: streamID)
     }
 
-    func streamFromStreamID(_ streamID: QUICStreamID) -> QUICStreamInstance? {
-        let knownFlowID = knownFlows[streamID]
-        guard let flowID = knownFlowID else {
+    func flowIdentifier(forStreamID streamID: QUICStreamID) -> MultiplexedFlowIdentifier? {
+        guard let flowID = knownFlows[streamID], hasFlow(flowID) else {
             return nil
         }
-        guard let stream = flow(for: flowID) else {
-            return nil
-        }
-        return stream
+        return flowID
     }
 
     func acknowledgedStream(
         flowID: MultiplexedFlowIdentifier,
         offset: UInt64,
         length: UInt64,
-        isFinal: Bool
+        isFinal: Bool,
+        in eventContext: inout NetworkContext.EventContext
     ) {
         // We've previously sent this STREAM frame, so we're confident it's got
         // valid offset and length. However, it may be old or there may be gaps
         // that have not yet been ACKed.
-        guard let stream = flow(for: flowID) else {
+        let acknowledged: Void? = performOnStream(flowID, in: &eventContext) {
+            (stream: inout Flow, ctx: inout NetworkContext.EventContext) in
+            let streamFinished = stream.send.buffer.acknowledgedSendData(
+                offset: offset,
+                length: length,
+                log: stream.base.log
+            )
+            if isFinal {
+                stream.peerAcknowledgedFIN = true
+            }
+            if streamFinished, stream.peerAcknowledgedFIN, stream.sendState != .dataReceived {
+                stream.sendState = .dataReceived
+                if !stream.closed, stream.receiveState.isTerminal {
+                    // If both directions are closed, and all data is read, close the stream
+                    stream.close(errorCode: stream.closeError, in: &ctx)
+                }
+            }
+        }
+        if acknowledged == nil {
             // We sent on this stream, but no longer "know" about it, somehow we got rid of it
             log.datapath("Acknowledgement for unknown flow \(flowID)")
-            return
-        }
-        let streamFinished = stream.sendBuffer.acknowledgedSendData(
-            offset: offset,
-            length: length,
-            log: stream.log
-        )
-        if isFinal {
-            stream.peerAcknowledgedFIN = true
-        }
-        if streamFinished, stream.peerAcknowledgedFIN, stream.sendState != .dataReceived {
-            stream.sendState.change(logIDString: stream.logPrefix, to: .dataReceived)
-            if !stream.closed, stream.receiveState == .dataRead {
-                // If both directions are closed, and all data is read, close the stream
-                stream.close(errorCode: nil)
-            }
         }
     }
 }
@@ -5768,27 +7875,37 @@ extension QUICConnection {
 @available(Network 0.1.0, *)
 extension QUICConnection {
 
-    fileprivate func handleConnectionIdleForFlow(_ flowID: MultiplexedFlowIdentifier) {
-        if let stream = flow(for: flowID) {
-            stream.applicationMarkedIdle = true
+    fileprivate func handleConnectionIdleForFlow(
+        _ flowID: MultiplexedFlowIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        if withFlow(flowID, { (stream: inout Flow) in stream.applicationMarkedIdle = true }) != nil {
             flowsHaveEverMarkedIdle = true
-        } else if let datagramFlow = secondaryFlow(for: flowID) {
-            datagramFlow.applicationMarkedIdle = true
+        } else if withSecondaryFlow(
+            flowID,
+            { (datagramFlow: inout SecondaryFlow) in datagramFlow.applicationMarkedIdle = true }
+        )
+            != nil
+        {
             flowsHaveEverMarkedIdle = true
         }
-        checkConnectionIdle()
+        checkConnectionIdle(unackedPacketCount: self.ack.unackedPacketCount, in: &eventContext)
     }
 
-    fileprivate func handleConnectionReusedForFlow(_ flowID: MultiplexedFlowIdentifier) {
-        if let stream = flow(for: flowID) {
-            stream.applicationMarkedIdle = false
-        } else if let datagramFlow = secondaryFlow(for: flowID) {
-            datagramFlow.applicationMarkedIdle = false
+    fileprivate func handleConnectionReusedForFlow(
+        _ flowID: MultiplexedFlowIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        if withFlow(flowID, { (stream: inout Flow) in stream.applicationMarkedIdle = false }) != nil {
+        } else {
+            _ = withSecondaryFlow(flowID) { (datagramFlow: inout SecondaryFlow) in
+                datagramFlow.applicationMarkedIdle = false
+            }
         }
-        checkConnectionIdle()
+        checkConnectionIdle(unackedPacketCount: self.ack.unackedPacketCount, in: &eventContext)
     }
 
-    fileprivate var connectionIsIdleForAllStreams: Bool {
+    fileprivate func connectionIsIdleForAllStreams(unackedPacketCount: Int) -> Bool {
         // Fast exit if no flow has marked idle
         guard flowsHaveEverMarkedIdle else {
             return false
@@ -5811,7 +7928,7 @@ extension QUICConnection {
         if someFlowIsNonIdle {
             return false
         }
-        applyToAllSecondaryFlows { datagramFlow in
+        applyToAllSecondaryFlows { (datagramFlow: inout SecondaryFlow) in
             if !datagramFlow.applicationMarkedIdle {
                 someFlowIsNonIdle = true
             }
@@ -5825,23 +7942,51 @@ extension QUICConnection {
             return false
         }
 
+        // We owe the peer an ACK, either already queued or still waiting on the
+        // delayed-ACK timer. A transmission is pending either way, so not idle.
+        if unackedPacketCount > 0 {
+            return false
+        }
+
         // Everything is idle, return true
         return true
     }
 
-    func checkConnectionIdle() {
-        let isIdle = connectionIsIdleForAllStreams
-        applyToAllPaths { path in
+    func checkConnectionIdle(unackedPacketCount: Int, in eventContext: inout NetworkContext.EventContext) {
+        // If no flow has ever been marked idle, `connectionIsIdleForAllStreams`
+        // can only return false, and since `path.reportedIdleEvent` is only
+        // ever set inside this function, no path can have it set either.
+        // The traversal below would be a guaranteed no-op, so skip it entirely.
+        guard flowsHaveEverMarkedIdle else {
+            return
+        }
+        // Looking at every stream cannot happen while one is borrowed
+        guard !deferredWork.isFlowBorrowed else {
+            deferredWork.deferIdleCheck()
+            return
+        }
+        let isIdle = connectionIsIdleForAllStreams(unackedPacketCount: unackedPacketCount)
+        // The events are delivered once the paths are no longer borrowed, since they reach other protocols
+        var notifications:
+            [(lower: BaseOutboundDatagramLinkage, identifier: InstanceIdentifier, event: ApplicationEvent)] = []
+        applyToAllMutablePaths { (path: inout QUICPath) in
             let pathIsIdle = isIdle && !path.isProbing && !path.shouldSendPathResponses
             if pathIsIdle && !path.reportedIdleEvent {
                 // Need to report idle
                 path.reportedIdleEvent = true
-                path.lower.invokeApplicationEvent(path.reference, event: .connectionIdle)
+                notifications.append((path.lower, path.identifier, .connectionIdle))
             } else if !pathIsIdle && path.reportedIdleEvent {
                 // Need to report non-idle
                 path.reportedIdleEvent = false
-                path.lower.invokeApplicationEvent(path.reference, event: .connectionReused)
+                notifications.append((path.lower, path.identifier, .connectionReused))
             }
+        }
+        for notification in notifications {
+            notification.lower.invokeApplicationEvent(
+                event: notification.event,
+                for: notification.identifier,
+                in: &eventContext
+            )
         }
     }
 }
@@ -5853,20 +7998,40 @@ extension QUICConnection {
 
     public func handleApplicationEvent(
         flow flowID: MultiplexedFlowIdentifier,
-        event: ApplicationEvent
+        event: ApplicationEvent,
+        in eventContext: inout NetworkContext.EventContext
     ) -> HandleNetworkEventResult {
         if event == .connectionIdle {
-            handleConnectionIdleForFlow(flowID)
+            handleConnectionIdleForFlow(flowID, in: &eventContext)
             return .consumed
         }
         if event == .connectionReused {
-            handleConnectionReusedForFlow(flowID)
+            handleConnectionReusedForFlow(flowID, in: &eventContext)
             return .consumed
         }
-        return handleApplicationEvent(event)
+        return handleApplicationEvent(event, in: &eventContext)
     }
 
-    public func handleApplicationEvent(_ event: ApplicationEvent) -> HandleNetworkEventResult {
+    public func handleApplicationEvent(
+        _ event: ApplicationEvent,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> HandleNetworkEventResult {
+        if event == .outboundDataBatchStart {
+            // Start pending processing
+            pendOutboundData = true
+            return .consumed
+        }
+
+        if event == .outboundDataBatchEnd {
+            // Stop pending processing, resume sending
+            pendOutboundData = false
+            sendFrames(in: &eventContext)
+            migration.evaluatePathRecoveryTimer(connection: self, in: &eventContext)
+            // The batch may have sent an ACK that was held for it, the last thing the connection owed
+            checkConnectionIdle(unackedPacketCount: self.ack.unackedPacketCount, in: &eventContext)
+            return .consumed
+        }
+
         guard let quicEvent = event.quicEvent else {
             return .unconsumed
         }
@@ -5874,16 +8039,19 @@ extension QUICConnection {
         switch quicEvent {
         case .announceNewInboundConnectionID(let connectionID, let statelessResetToken):
             log.info("Announcing new CID \(connectionID) to the peer")
-            announceNewConnectionID(connectionID, statelessResetToken: statelessResetToken)
+            announceNewConnectionID(connectionID, statelessResetToken: statelessResetToken, in: &eventContext)
+            // The NEW_CONNECTION_ID frame is queued, not sent: send it now rather than waiting for
+            // unrelated traffic or an ACK timer to flush it.
+            sendFrames(in: &eventContext)
         case .retireOutboundConnectionID(let connectionID):
             log.info("Retire outbound CID \(connectionID) to the peer")
-            sendRetireConnectionIDFrame(connectionID)
+            sendRetireConnectionIDFrame(connectionID, in: &eventContext)
         case .updateMaximumBidirectionalStreams(let maximumStreams):
             log.info("Updating maximum bidirectional streams: \(maximumStreams)")
-            updateMaxBidirectionalStreamsFromApplication(maximumStreams)
+            updateMaxBidirectionalStreamsFromApplication(maximumStreams, in: &eventContext)
         case .updateMaximumUnidirectionalStreams(let maximumStreams):
             log.info("Updating maximum unidirectional streams: \(maximumStreams)")
-            updateMaxUnidirectionalStreamsFromApplication(maximumStreams)
+            updateMaxUnidirectionalStreamsFromApplication(maximumStreams, in: &eventContext)
         }
 
         return .consumed
@@ -5891,7 +8059,8 @@ extension QUICConnection {
 
     func announceNewConnectionID(
         _ connectionID: QUICConnectionID,
-        statelessResetToken: QUICStatelessResetToken
+        statelessResetToken: QUICStatelessResetToken,
+        in eventContext: inout NetworkContext.EventContext
     ) {
         guard localCIDs.activeConnectionIDLimit > localCIDs.count else {
             // Not allowed to send more
@@ -5925,7 +8094,8 @@ extension QUICConnection {
 
             deliverNetworkProtocolEvent(
                 flow: .allFlows,
-                event: .init(quicEvent: .newInboundConnectionID(connectionID))
+                event: .init(quicEvent: .newInboundConnectionID(connectionID)),
+                in: &eventContext
             )
         } catch {
             log.error("Error adding a new local CID: \(error)")
@@ -5933,7 +8103,10 @@ extension QUICConnection {
     }
 
     // Create and announce new CIDs, if allowed
-    func announceNewConnectionIDs(count: Int = Constants.defaultMaxConnectionIDs) {
+    func announceNewConnectionIDs(
+        count: Int = Constants.defaultMaxConnectionIDs,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         // Asked to not automatically announce
         guard !disableAutomaticNewConnectionIDs else {
             return
@@ -5955,26 +8128,34 @@ extension QUICConnection {
             // Generate CID, matching original length
             let newCID = QUICConnectionID(localCIDLength)
             let token = QUICStatelessResetToken()
-            announceNewConnectionID(newCID, statelessResetToken: token)
+            announceNewConnectionID(newCID, statelessResetToken: token, in: &eventContext)
         }
     }
 
-    func processNewConnectionIDFrame(_ frame: FrameNewConnectionID) -> Bool {
-        let nonZeroLengthCIDs = withCurrentPath { path in
-            guard let dcid = path.dcid else {
-                log.error("DCID not set, cannot process new connection ID")
-                return false
-            }
-            guard dcid.length > 0 else {
-                log.error(
-                    "Received NEW_CONNECTION_ID frame for connection with zero-length DCID"
-                )
-                close(with: .protocolViolation, "NEW_CONNECTION_ID on a zero-length CID connection")
-                return false
-            }
-            return true
+    @inline(never)
+    func processNewConnectionIDFrame(
+        _ frame: FrameNewConnectionID,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        // A current path whose route went away has given up its CID, but only a CID that is
+        // not zero-length is ever given up.
+        guard
+            let hasZeroLengthDCID = withCurrentPath({ (path: inout QUICPath) -> Bool in
+                path.dcid?.length == 0
+            })
+        else { return false }
+        guard !hasZeroLengthDCID else {
+            // Closing tears the paths down, so it runs once the path is no longer borrowed
+            log.error(
+                "Received NEW_CONNECTION_ID frame for connection with zero-length DCID"
+            )
+            close(
+                with: .protocolViolation,
+                "NEW_CONNECTION_ID on a zero-length CID connection",
+                in: &eventContext
+            )
+            return false
         }
-        guard nonZeroLengthCIDs else { return false }
         if let currentCID = self.remoteCIDs.find(connectionID: frame.connectionID) {
             // If an endpoint receives a NEW_CONNECTION_ID frame that
             // repeats a previously issued connection ID with a different
@@ -5987,7 +8168,7 @@ extension QUICConnection {
                 let error =
                     "Received NEW_CONNECTION_ID frame with reused CID but different token or sequence"
                 log.error(error)
-                close(with: .protocolViolation, error)
+                close(with: .protocolViolation, error, in: &eventContext)
                 return false
             }
             // Otherwise, the peer resent the same info. Ignore it
@@ -6000,7 +8181,41 @@ extension QUICConnection {
             log.error(
                 "Received NEW_CONNECTION_ID frame on with retire prior to field larger than seq field"
             )
-            close(with: .protocolViolation, "NEW_CONNECTION_ID: invalid retire prior field")
+            close(with: .protocolViolation, "NEW_CONNECTION_ID: invalid retire prior field", in: &eventContext)
+            return false
+        }
+
+        // RFC 9000 §5.1.2:
+        //
+        // An endpoint SHOULD allow for sending and tracking a number of
+        // RETIRE_CONNECTION_ID frames of at least twice the value of the
+        // active_connection_id_limit transport parameter. An endpoint MUST
+        // NOT forget a connection ID without retiring it, though it MAY choose
+        // to treat having connection IDs in need of retirement that exceed this
+        // limit as a connection error of type CONNECTION_ID_LIMIT_ERROR.
+        //
+        // RETIRE_CONNECTION_ID frames only leave the queue once they are sent.
+        // Count what this frame would queue below before queueing any of it:
+        // one for each connection ID under its Retire Prior To, and one for
+        // its own connection ID if an earlier frame already retired that
+        // sequence number. A frame that queues nothing is always accepted.
+        let queuedRetireCount =
+            withPendingItemsForKeyState { $0.retireConnectionIDs.count } + queuedRetireConnectionIDSequences.count
+        var newRetireCount = remoteCIDs.managedConnectionIDs.count(where: {
+            $0.sequenceNumber < frame.retirePriorToSequence
+        })
+        if frame.sequence < retiredRemoteCIDSequenceNumberThreshold {
+            newRetireCount += 1
+        }
+        if newRetireCount > 0 && queuedRetireCount + newRetireCount > 2 * remoteCIDs.activeConnectionIDLimit {
+            log.error(
+                "Received NEW_CONNECTION_ID frame retiring \(newRetireCount) connection IDs with \(queuedRetireCount) RETIRE_CONNECTION_ID frames queued"
+            )
+            close(
+                with: .connectionIDLimitError,
+                "NEW_CONNECTION_ID: too many connection IDs to retire",
+                in: &eventContext
+            )
             return false
         }
 
@@ -6015,36 +8230,24 @@ extension QUICConnection {
         // transport parameter"
         let retiredCIDs = remoteCIDs.retire(priorTo: frame.retirePriorToSequence)
         for retiredCID in retiredCIDs {
-            migration.retireDCID(retiredCID.1)
-
             // Send a protocol notification up the stack
             deliverNetworkProtocolEvent(
                 flow: .allFlows,
-                event: .init(quicEvent: .retiredOutboundConnectionID(retiredCID.1))
+                event: .init(
+                    quicEvent: .retiredOutboundConnectionID(
+                        retiredCID.connectionID,
+                        statelessResetToken: retiredCID.token
+                    )
+                ),
+                in: &eventContext
             )
 
             // Send a frame to retire the connection ID
             withPendingItemsForKeyState {
                 $0.addRetireConnectionID(
-                    FrameRetireConnectionID(sequence: retiredCID.0)
+                    FrameRetireConnectionID(sequence: retiredCID.sequenceNumber)
                 )
             }
-
-            let success = withCurrentPath { path in
-                if path.dcid == retiredCID.1 {
-                    guard assignNewDCID(to: path) else {
-                        log.error("Asked to retire current DCID but could not allocate a new DCID")
-                        close(
-                            with:
-                                .internalError,
-                            "NEW_CONNECTION_ID: unable to allocate a new DCID"
-                        )
-                        return false
-                    }
-                }
-                return true
-            }
-            guard success else { return false }
         }
 
         // An endpoint that receives a NEW_CONNECTION_ID frame with a sequence
@@ -6069,6 +8272,7 @@ extension QUICConnection {
         // If we have not seen this frame before and haven't reached the
         // active CID limit, add it to the CID table.
         let cidLimit = remoteCIDs.activeConnectionIDLimit
+        var insertedCID = false
         if remoteCIDs.count < cidLimit {
             do {
                 try remoteCIDs.insert(
@@ -6077,11 +8281,17 @@ extension QUICConnection {
                     token: frame.statelessResetToken,
                     used: false
                 )
+                insertedCID = true
                 deliverNetworkProtocolEvent(
                     flow: .allFlows,
-                    event: .init(quicEvent: .newOutboundConnectionID(frame.connectionID))
+                    event: .init(
+                        quicEvent: .newOutboundConnectionID(
+                            frame.connectionID,
+                            statelessResetToken: frame.statelessResetToken
+                        )
+                    ),
+                    in: &eventContext
                 )
-                migration.newDCID(frame.connectionID)
             } catch {
                 // RFC 9000: 19.15:
                 // Transmission errors, timeouts, and retransmissions might cause the same NEW_CONNECTION_ID frame
@@ -6096,54 +8306,131 @@ extension QUICConnection {
             log.info("Attempt to add new CID that exceeds the configured cid limit (\(cidLimit))")
         }
 
+        // Re-point the path only after the insert above: the CID this frame supplies may be
+        // the only replacement left for a DCID it retired.
+        let repointedCurrentPath = withCurrentPath { (path: inout QUICPath) -> Bool in
+            if retiredCIDs.contains(where: { $0.connectionID == path.dcid }) {
+                guard assignNewDCID(to: &path, in: &eventContext) else {
+                    log.error("Asked to retire current DCID but could not allocate a new DCID")
+                    close(
+                        with: .internalError,
+                        "NEW_CONNECTION_ID: unable to allocate a new DCID",
+                        in: &eventContext
+                    )
+                    return false
+                }
+            }
+            return true
+        }
+        guard repointedCurrentPath ?? false else {
+            return false
+        }
+        replaceRetiredDCIDs(retiredCIDs, in: &eventContext)
+        if insertedCID {
+            runMigrationStrategyForPathsAwaitingCID(in: &eventContext)
+        }
         return true
     }
 
+    // Gives the other paths that were using a CID the peer just retired a new one, so that they
+    // keep their state. A path that cannot get one gives up the retired CID and waits for another.
+    private func replaceRetiredDCIDs(
+        _ retiredCIDs: [ManagedConnectionID],
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        guard !retiredCIDs.isEmpty else {
+            return
+        }
+        var pathIDs: [MultiplexingPathIdentifier] = []
+        let currentPathID = self.currentPathID
+        applyToAllPaths { (path: borrowing QUICPath) in
+            if path.pathIdentifier != currentPathID, path.state.holdsCID, !path.hasPreAssignedCIDs,
+                retiredCIDs.contains(where: { $0.connectionID == path.dcid })
+            {
+                pathIDs.append(path.pathIdentifier)
+            }
+        }
+        for pathID in pathIDs {
+            _ = withPath(pathID) { (path: inout QUICPath) in
+                if !assignNewDCID(to: &path, in: &eventContext) {
+                    log.info("No CID to replace the one retired on path \(path.pathIdentifier)")
+                    path.state = .routeEstablished
+                }
+            }
+        }
+    }
+
+    // A path that could not get a CID waits in `routeEstablished`. Each new CID is a chance for it
+    // to get one.
+    private func runMigrationStrategyForPathsAwaitingCID(in eventContext: inout NetworkContext.EventContext) {
+        var events: [MigrationEvent] = []
+        applyToAllPaths { (path: borrowing QUICPath) in
+            if path.state == .routeEstablished {
+                events.append(.pathChanged(path.pathIdentifier))
+            }
+        }
+        guard !events.isEmpty else {
+            return
+        }
+        runMigrationStrategy(events: events, in: &eventContext)
+    }
+
     // For inbound (local) CIDs
-    func retireConnectionID(sequenceNumber: UInt64) {
+    func retireConnectionID(sequenceNumber: UInt64, in eventContext: inout NetworkContext.EventContext) {
         if let retiredCID = localCIDs.retire(sequenceNumber: sequenceNumber) {
             deliverNetworkProtocolEvent(
                 flow: .allFlows,
-                event: .init(quicEvent: .retiredInboundConnectionID(retiredCID))
+                event: .init(quicEvent: .retiredInboundConnectionID(retiredCID)),
+                in: &eventContext
             )
 
             if localCIDs.count < localCIDs.activeConnectionIDLimit {
-                announceNewConnectionIDs(count: 1)
+                announceNewConnectionIDs(count: 1, in: &eventContext)
             }
         }
     }
 
     // For inbound (local) CIDs
-    func retireConnectionID(_ cid: QUICConnectionID) -> UInt64? {
+    func retireConnectionID(
+        _ cid: QUICConnectionID,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> UInt64? {
         guard let managedCID = localCIDs.find(connectionID: cid) else {
             return nil
         }
         let sequenceNumber = managedCID.sequenceNumber
-        retireConnectionID(sequenceNumber: sequenceNumber)
+        retireConnectionID(sequenceNumber: sequenceNumber, in: &eventContext)
         return sequenceNumber
     }
 
     // For outbound (remote) CIDs
-    func sendRetireConnectionIDFrame(_ cid: QUICConnectionID) {
-        guard let sequenceNumber = remoteCIDs.retire(connectionID: cid) else {
+    func sendRetireConnectionIDFrame(_ cid: QUICConnectionID, in eventContext: inout NetworkContext.EventContext) {
+        guard let retiredCID = remoteCIDs.retire(connectionID: cid) else {
             return
         }
 
         // Send a protocol notification up the stack
         deliverNetworkProtocolEvent(
             flow: .allFlows,
-            event: .init(quicEvent: .retiredOutboundConnectionID(cid))
+            event: .init(
+                quicEvent: .retiredOutboundConnectionID(retiredCID.connectionID, statelessResetToken: retiredCID.token)
+            ),
+            in: &eventContext
         )
 
         withPendingItemsForKeyState {
             $0.addRetireConnectionID(
-                FrameRetireConnectionID(sequence: sequenceNumber)
+                FrameRetireConnectionID(sequence: retiredCID.sequenceNumber)
             )
         }
-        sendFrames()
+        sendFrames(in: &eventContext)
     }
 
-    func processRetireConnectionIDFrame(_ frame: FrameRetireConnectionID) -> Bool {
+    @inline(never)
+    func processRetireConnectionIDFrame(
+        _ frame: FrameRetireConnectionID,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         // An endpoint cannot send this frame if it was provided with a zero-
         // length connection ID by its peer. An endpoint that provides a zero-
         // length connection ID MUST treat receipt of a RETIRE_CONNECTION_ID
@@ -6155,26 +8442,51 @@ extension QUICConnection {
             close(
                 with:
                     .protocolViolation,
-                "RETIRE_CONNECTION_ID on a zero-length CID connection"
+                "RETIRE_CONNECTION_ID on a zero-length CID connection",
+                in: &eventContext
             )
             return false
         }
 
+        // RFC 9000 §19.16:
+        //
         // Receipt of a RETIRE_CONNECTION_ID frame containing a sequence number
-        // greater than any previously sent to the peer MAY be treated as a
+        // greater than any previously sent to the peer MUST be treated as a
         // connection error of type PROTOCOL_VIOLATION.
-        guard frame.sequence < largestSentLocalCIDSequenceNumber else {
+        if frame.sequence > largestSentLocalCIDSequenceNumber {
             log.error(
                 "Received RETIRE_CONNECTION_ID with sequence number greater than what we have ever sent in a NEW_CONNECTION_ID"
             )
-            close(with: .protocolViolation, "RETIRE_CONNECTION_ID: invalid sequence number")
+            close(with: .protocolViolation, "RETIRE_CONNECTION_ID: invalid sequence number", in: &eventContext)
             return false
         }
 
-        retireConnectionID(sequenceNumber: frame.sequence)
+        retireConnectionID(sequenceNumber: frame.sequence, in: &eventContext)
 
         return true
     }
+}
+
+/// The packets of a burst that have been built and queued for sending but not yet sealed, in the order they
+/// were built. Their frames are the last frames of the path's send queue.
+///
+/// A burst builds its packets into the batch and `QUICConnection` seals them together. When the batch is
+/// not enabled, each packet is sealed as soon as it is built.
+@available(Network 0.1.0, *)
+struct DeferredSealBatch: ~Copyable {
+    let isEnabled: Bool
+    var packets = NetworkUniqueDeque<Packet>()
+
+    init(isEnabled: Bool) {
+        self.isEnabled = isEnabled
+    }
+}
+
+// MARK: Stats Proccesing
+
+@available(Network 0.1.0, *)
+extension QUICConnection {
+    func synchronizeStats() {}
 }
 
 // MARK: Path Challenge processing
@@ -6182,31 +8494,81 @@ extension QUICConnection {
 @available(Network 0.1.0, *)
 extension QUICConnection {
     @discardableResult
+    @inline(never)
     func handlePathChallengeFrame(
         _ frame: FramePathChallenge,
-        path: QUICPath
+        pathID: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
-        path.handlePathChallenge(frame.data)
+        let challenge = frame.data
+        _ = withPath(pathID) { (path: inout QUICPath) in
+            path.handlePathChallenge(challenge, in: &eventContext)
+        }
         return true
     }
 
+    /// Handles the answer to a PATH_CHALLENGE on a path. Only this path changes, from probing to validated;
+    /// the migration strategy looks at every path, so it runs once the path is no longer borrowed. While a
+    /// packet is being handled it is held back until the packet is done.
+    func handlePathChallengeResponse(
+        path pathID: MultiplexingPathIdentifier,
+        data: UInt64,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        let validated =
+            withPath(pathID) { (path: inout QUICPath) -> Bool in
+                let validated = path.handlePathChallengeResponse(data, in: &eventContext)
+                forwardMigrationTimerResetRequest(from: &path)
+                return validated
+            } ?? false
+        if validated {
+            runMigrationStrategy(events: [.pathChanged(pathID)], in: &eventContext)
+        }
+    }
+
     @discardableResult
+    @inline(never)
     func handlePathChallengeResponseFrame(
         _ frame: FramePathResponse,
-        path: QUICPath
+        pathID: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
-        path.handlePathChallengeResponse(frame.data)
+        handlePathChallengeResponse(path: pathID, data: frame.data, in: &eventContext)
         return true
+    }
+}
+
+// MARK: Test support
+
+@available(Network 0.1.0, *)
+extension QUICConnection {
+    /// Disables active migration on a connection built outside a protocol stack, for tests only.
+    func disableActiveMigrationFromExternalTest() {
+        migration.disableActiveMigration()
     }
 }
 
 #else
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
-public final class QUICConnection: ProtocolInstance, ProtocolInstanceContainer {
+public final class QUICConnection: ProtocolInstance {
     public private(set) var context: NetworkContext
-    public init(context: NetworkContext) { self.context = context }
-    public var reference: ProtocolInstanceReference { ProtocolInstanceReference(custom: self) }
+    public init(context: NetworkContext) {
+        self.context = context
+        self.identifier = InstanceIdentifier(context: context, eventManager: &self.eventManager)
+    }
+    public var identifier: InstanceIdentifier
     public var eventManager = ProtocolEventManager()
+
+    /// Tears down a connection built outside a protocol stack, for tests only.
+    ///
+    /// The stub registers an event state like the real connection does, so it has to offer the same
+    /// way of handing it back: a caller that drops one while it is still registered trips a
+    /// precondition in the event manager, whether or not Swift QUIC is built.
+    public func destroyFromExternalTest() {
+        fromExternal { eventContext in
+            unregisterEventManager(in: &eventContext)
+        }
+    }
 }
 #endif

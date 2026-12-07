@@ -16,24 +16,17 @@
 import Foundation
 #endif
 
-#if !NETWORK_PRIVATE
 @_spi(Essentials)
 @available(Network 0.1.0, *)
-public class EndpointParent: Hashable, Equatable {
-    public func hash(into hasher: inout Hasher) {}
-    static public func == (lhs: EndpointParent, rhs: EndpointParent) -> Bool {
-        false
-    }
-    public var description: String { "" }
-    var redactedDescription: String { "" }
-    public var hash: Int { 0 }
-}
+#if !NETWORK_EMBEDDED
+@dynamicMemberLookup
 #endif
-
-@_spi(Essentials)
-@available(Network 0.1.0, *)
-public final class Endpoint: EndpointParent, EndpointProtocol {
-    public enum EndpointType {
+public struct Endpoint: EndpointProtocol, Hashable, Sendable {
+    /// The payload is boxed (`indirect`) because every endpoint type reaches back
+    /// to `Endpoint` through ``EndpointCommon/parentEndpoint``; that would make
+    /// this a recursive value type otherwise. Boxing also keeps `Endpoint` itself
+    /// pointer-sized regardless of which case it holds.
+    public indirect enum EndpointType: Sendable {
         case address(AddressEndpoint)
         case applicationService(ApplicationServiceEndpoint)
         case bonjour(BonjourEndpoint)
@@ -43,25 +36,59 @@ public final class Endpoint: EndpointParent, EndpointProtocol {
     }
 
     public var type: EndpointType
-    var alternatePort: UInt16? = nil
-    var cnames: [Endpoint]? = nil
-    public var parentEndpoint: Endpoint? = nil
 
-    #if NETWORK_PRIVATE || NETWORK_DRIVERKIT
+    #if NETWORK_DRIVERKIT
     var endpointPrivate = Endpoint.EndpointPrivate()
+    #endif
+
+    // MARK: -- Common state --
+
+    /// The common state shared by every endpoint type, forwarded to whichever
+    /// case `type` currently holds (unwrapped by `EndpointType.common`). All
+    /// individual common fields are reached through the `dynamicMember`
+    /// subscript below rather than through per-field switches.
+    var common: EndpointCommon {
+        get { type.common }
+        set { type.common = newValue }
+    }
+
+    #if !NETWORK_EMBEDDED
+    /// Reads and writes any ``EndpointCommon`` field directly on the endpoint,
+    /// e.g. `endpoint.alternatePort` or `endpoint.parentEndpoint`.
+    public subscript<Value>(dynamicMember keyPath: WritableKeyPath<EndpointCommon, Value>) -> Value {
+        get { common[keyPath: keyPath] }
+        set { common[keyPath: keyPath] = newValue }
+    }
+    #else
+    // Embedded Swift has no key paths; forward the common fields explicitly.
+    var alternatePort: UInt16? {
+        get { common.alternatePort }
+        set { common.alternatePort = newValue }
+    }
+    var cnames: [Endpoint]? {
+        get { common.cnames }
+        set { common.cnames = newValue }
+    }
+    public var parentEndpoint: Endpoint? {
+        get { common.parentEndpoint }
+        set { common.parentEndpoint = newValue }
+    }
+    var ethernetAddress: EthernetAddress? {
+        get { common.ethernetAddress }
+        set { common.ethernetAddress = newValue }
+    }
     #endif
 
     // MARK: -- Initializers --
     public init(_ address: AddressEndpoint) {
         self.type = .address(address)
-        super.init()
     }
 
-    public convenience init(address: IPv4Address, port: UInt16, interface: Interface? = nil) {
+    public init(address: IPv4Address, port: UInt16, interface: Interface? = nil) {
         self.init(AddressEndpoint(address: address, port: port, interface: interface))
     }
 
-    public convenience init(address: IPv6Address, port: UInt16, interface: Interface? = nil) {
+    public init(address: IPv6Address, port: UInt16, interface: Interface? = nil) {
         self.init(AddressEndpoint(address: address, port: port, interface: interface))
     }
 
@@ -79,7 +106,7 @@ public final class Endpoint: EndpointParent, EndpointProtocol {
     }
     #endif
 
-    public convenience init(hostname: String, port: UInt16) {
+    public init(hostname: String, port: UInt16) {
         self.init(HostEndpoint(name: hostname, port: port))
     }
 
@@ -91,12 +118,12 @@ public final class Endpoint: EndpointParent, EndpointProtocol {
         self.type = .url(url)
     }
 
-    convenience init?(url: URL) {
+    init?(url: URL) {
         guard let urlEndpoint = URLEndpoint(url: url) else { return nil }
         self.init(urlEndpoint)
     }
 
-    public convenience init?(urlString: String) {
+    public init?(urlString: String) {
         guard let urlEndpoint = URLEndpoint(string: urlString) else { return nil }
         self.init(urlEndpoint)
     }
@@ -107,7 +134,7 @@ public final class Endpoint: EndpointParent, EndpointProtocol {
 
     // MARK: -- Serialization --
 
-    required init?(serializedData: inout [UInt8]) {
+    init?(serializedData: inout [UInt8]) {
         // First two fields:
         // endpointLength: UInt8
         // endpointFamily: UInt8
@@ -133,7 +160,6 @@ public final class Endpoint: EndpointParent, EndpointProtocol {
             guard let address = IPv4Address(address) else { return nil }
             let endpoint = AddressEndpoint(address: address, port: port)
             self.type = .address(endpoint)
-            super.init()
         case AddressFamily.ipv6.rawValue:
             guard length == 28 else { return nil }
             var port: UInt16 = 0
@@ -150,22 +176,21 @@ public final class Endpoint: EndpointParent, EndpointProtocol {
             var endpoint = AddressEndpoint(address: address, port: port)
             endpoint.scope = scope
             self.type = .address(endpoint)
-            super.init()
         case AddressFamily.unix.rawValue:
             guard length > 2 else { return nil }
-            var path: String = ""
+            var paddedPath = ""
             result = Deserializer.deserialize(&serializedData) { read throws(DeserializationError) in
-                try read.fixedLengthUTF8(&path, byteCount: Int(length - 2))
+                try read.fixedLengthUTF8(&paddedPath, byteCount: Int(length - 2))
             }
             guard result.isValid else { return nil }
+            // The path ends at the first zero byte, whether that is the terminator or sun_path padding
+            let path = paddedPath.utf8.firstIndex(of: 0).map { String(paddedPath[..<$0]) } ?? paddedPath
             guard let endpoint = AddressEndpoint(path) else { return nil }
             self.type = .address(endpoint)
-            super.init()
         case AddressFamily.unspecified.rawValue:
             #if NETWORK_PRIVATE || NETWORK_DRIVERKIT
             guard let endpointType = Self.deserializeEndpointPrivate(&serializedData) else { return nil }
             self.type = endpointType
-            super.init()
             #else
             // Other endpoint type, not handled yet
             return nil
@@ -199,20 +224,6 @@ public final class Endpoint: EndpointParent, EndpointProtocol {
 
     #if !NETWORK_PRIVATE
     func isEqual(to other: Endpoint, flags: EndpointEqualityFlags) -> Bool {
-        if flags.contains(.alternatives) {
-            let alternatePort = alternatePort ?? 0
-            let otherAlternatePort = other.alternatePort ?? 0
-            if alternatePort != otherAlternatePort {
-                return false
-            }
-        }
-
-        if flags.contains(.parent) {
-            if parentEndpoint != other.parentEndpoint {
-                return false
-            }
-        }
-
         switch self.type {
         case .address(let endpoint):
             if case let .address(otherEndpoint) = other.type {
@@ -245,7 +256,7 @@ public final class Endpoint: EndpointParent, EndpointProtocol {
 
     // MARK: -- Description --
 
-    public override var description: String {
+    public var description: String {
         #if !NETWORK_EMBEDDED
         return switch self.type {
         case .address(let endpoint): endpoint.description
@@ -261,7 +272,7 @@ public final class Endpoint: EndpointParent, EndpointProtocol {
     }
 
     #if !NETWORK_PRIVATE
-    override var redactedDescription: String {
+    var redactedDescription: String {
         #if !NETWORK_EMBEDDED
         return switch self.type {
         case .address(let endpoint): endpoint.redactedDescription
@@ -278,6 +289,27 @@ public final class Endpoint: EndpointParent, EndpointProtocol {
     #endif
 
     // MARK: -- Computed Properties --
+
+    /// The domain a policy match is evaluated against, from this endpoint or its parent.
+    var domainForPolicy: String? {
+        var domain: String? =
+            switch self.type {
+            case .bonjour(let bonjourEndpoint):
+                bonjourEndpoint.domainForPolicy
+            case .host(let hostEndpoint):
+                hostEndpoint.domainForPolicy
+            case .srv(let srvEndpoint):
+                srvEndpoint.domainForPolicy
+            case .url(let urlEndpoint):
+                urlEndpoint.domainForPolicy
+            default:
+                nil
+            }
+        if domain == nil, let parentEndpoint = self.parentEndpoint {
+            domain = parentEndpoint.domainForPolicy
+        }
+        return domain
+    }
 
     public var port: UInt16 {
         switch self.type {
@@ -297,45 +329,62 @@ public final class Endpoint: EndpointParent, EndpointProtocol {
     }
 
     var interface: Interface? {
-        get {
-            switch self.type {
-            case .address(let endpoint):
-                return endpoint.interface
-            case .applicationService(let endpoint):
-                return endpoint.interface
-            case .bonjour(let endpoint):
-                return endpoint.interface
-            case .host(let endpoint):
-                return endpoint.interface
-            case .srv(let endpoint):
-                return endpoint.interface
-            case .url(let endpoint):
-                return endpoint.interface
-            }
-        }
+        get { common.interface }
+        set { common.interface = newValue }
+    }
 
-        set {
-            switch self.type {
-            case .address(var endpoint):
-                endpoint.interface = newValue
-                self.type = .address(endpoint)
-            case .applicationService(var endpoint):
-                endpoint.interface = newValue
-                self.type = .applicationService(endpoint)
-            case .bonjour(var endpoint):
-                endpoint.interface = newValue
-                self.type = .bonjour(endpoint)
-            case .host(var endpoint):
-                endpoint.interface = newValue
-                self.type = .host(endpoint)
-            case .srv(var endpoint):
-                endpoint.interface = newValue
-                self.type = .srv(endpoint)
-            case .url(var endpoint):
-                endpoint.interface = newValue
-                self.type = .url(endpoint)
-            }
+    /// The service priority carried by the underlying endpoint, or `0` for endpoint kinds
+    /// that do not carry one.
+    ///
+    /// A `0` means "no priority supplied", not the highest priority: RFC 9460 reserves
+    /// SvcPriority 0 for AliasMode, so it never appears as a usable ServiceMode priority.
+    var priority: UInt16 {
+        switch self.type {
+        case .address(let addressEndpoint):
+            return addressEndpoint.priority
+        case .applicationService(_):
+            return 0
+        case .bonjour(_):
+            return 0
+        case .host(let hostEndpoint):
+            return hostEndpoint.priority
+        case .srv(_):
+            return 0
+        case .url(_):
+            return 0
         }
+    }
+
+    /// The service weight carried by the underlying endpoint, or `0` for endpoint kinds that
+    /// do not carry one. A `0` means no weight was supplied.
+    ///
+    /// What a non-zero value *means* depends on where the endpoint came from: it may be an
+    /// SRV record's `Weight` field, or a synthetic key a caller assigned in order to rank
+    /// equal-priority services. This accessor does not distinguish the two — see
+    /// ``orderByServicePriority(_:)`` for which of them it can order correctly.
+    var weight: UInt16 {
+        switch self.type {
+        case .address(let addressEndpoint):
+            return addressEndpoint.weight
+        case .applicationService(_):
+            return 0
+        case .bonjour(_):
+            return 0
+        case .host(let hostEndpoint):
+            return hostEndpoint.weight
+        case .srv(_):
+            return 0
+        case .url(_):
+            return 0
+        }
+    }
+
+    /// The address family of this endpoint, or `nil` if it does not carry an address.
+    var addressFamily: AddressFamily? {
+        guard case .address(let addressEndpoint) = self.type else {
+            return nil
+        }
+        return addressEndpoint.addressFamily
     }
 
     // MARK: -- Hashing --
@@ -357,7 +406,11 @@ public final class Endpoint: EndpointParent, EndpointProtocol {
         }
     }
 
-    public override var hash: Int {
+    public var hash: Int {
         hashInternal
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(hashInternal)
     }
 }

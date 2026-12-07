@@ -14,12 +14,16 @@
 
 import XCTest
 
-#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux))
+#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux) || os(Android))
 
 #if canImport(SwiftNetwork)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import SwiftNetwork
 #elseif canImport(Network)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
+#endif
+
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
 #endif
 
 #if IMPORT_SWIFTTLS
@@ -39,6 +43,12 @@ import Crypto
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -53,9 +63,7 @@ final class SwiftNetworkQUICStatisticsTests: NetTestCase {
             blockSize: 10240,
             blockCount: 4,
             afterData: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate stats")
-                harness.context.async {
-                    defer { expectation.fulfill() }
+                harness.onContext {
 
                     let clientConnectionStats = harness.state?.clientInstance.stats.connectionStatistics
                     XCTAssertNotNil(clientConnectionStats)
@@ -73,7 +81,6 @@ final class SwiftNetworkQUICStatisticsTests: NetTestCase {
                     XCTAssertEqual(clientConnectionStats[.rxStreamBytes]!, totalSentBytes)
                     XCTAssertEqual(clientConnectionStats[.outboundBidirectionalStreams], 1)
                 }
-                self.wait(for: [expectation], timeout: 5.0)
             }
         )
     }
@@ -84,9 +91,7 @@ final class SwiftNetworkQUICStatisticsTests: NetTestCase {
             blockSize: 10240,
             blockCount: 4,
             afterData: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate stats")
-                harness.context.async {
-                    defer { expectation.fulfill() }
+                harness.onContext {
 
                     let clientConnectionStats = harness.state?.clientInstance.stats.connectionStatistics
                     XCTAssertNotNil(clientConnectionStats)
@@ -108,7 +113,6 @@ final class SwiftNetworkQUICStatisticsTests: NetTestCase {
                     XCTAssertTrue(clientConnectionStats[.txStreamBytes]! > 0)
                     XCTAssertTrue(clientConnectionStats[.rxStreamBytes]! > 0)
                 }
-                self.wait(for: [expectation], timeout: 5.0)
             }
         )
     }

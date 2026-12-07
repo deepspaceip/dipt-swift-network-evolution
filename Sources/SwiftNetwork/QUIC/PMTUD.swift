@@ -22,6 +22,12 @@ internal import DequeModule
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -63,9 +69,22 @@ struct PMTUDState: ~Copyable {
 
     private var failedProbeCount = 0
 
+    // The bytes sent in full-size packets since the current round of probing began. A packet that
+    // is not full would be the same size at a larger MTU, so only full packets show what a larger
+    // MTU would save.
+    private(set) var fullSizeBytesSentInRound: UInt64 = 0
+
+    // A packet with at most this many bytes unused had no room for another STREAM frame: the
+    // largest STREAM frame header is a type byte and three 8-byte variable-length integers (stream
+    // ID, offset and length), and a frame needs at least one byte of data after its header.
+    private static let fullPacketMargin = 1 + 3 * 8
+
     private var interval = PMTUDState.defaultInterval
 
     var timerID: Timer.TimerID? = nil
+
+    /// How long to wait before trying again when the timer fires while a path is borrowed.
+    static let busyPathRetryDelay = NetworkDuration.milliseconds(10)
 
     private var canProbe: Bool {
         get { flags.contains(.canProbe) }
@@ -88,6 +107,15 @@ struct PMTUDState: ~Copyable {
             }
         }
     }
+
+    /// Whether a probe is waiting to be sent, which `tryToSend` does
+    @inline(always)
+    var hasPendingTransmission: Bool { flags.contains(.pendingTransmission) }
+
+    /// Whether a send has anything to ask PMTUD about: it is enabled and still searching. Once the search
+    /// is complete, or when PMTUD is off, sends skip it.
+    @inline(always)
+    var isSearching: Bool { flags.contains(.enabled) && !flags.contains(.searchCompleted) }
 
     private var searchCompleted: Bool {
         get { flags.contains(.searchCompleted) }
@@ -123,16 +151,43 @@ struct PMTUDState: ~Copyable {
     }
     private var flags = Flags()
 
-    mutating func start(on path: QUICPath) {
+    mutating func start(
+        on path: inout QUICPath,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         let connection = path.parentProtocol
 
         if timerID == nil {
-            let pathID = path.identifier
-            timerID = connection.timer.insert(description: "PMTUD") {
-                let innerPath = connection.path(for: pathID)
-                guard let innerPath else { return }
-                innerPath.pmtudState.timerFired(timeNow: connection.now, path: innerPath)
+            let pathID = path.pathIdentifier
+            // The timer is not told its own identifier, so it learns it once `insert` has returned.
+            var ownTimerID: Timer.TimerID?
+            let insertedTimerID = connection.timer.insert(
+                description: "PMTUD",
+                timerNow: connection.now,
+                in: &eventContext
+            ) { firedAt, timerState in
+                // The timer should fire with nothing else holding the path, so it is borrowed for the work
+                let ran: Void? = connection.withPathWork(pathID, replayingSendsIn: &timerState) {
+                    (path: inout QUICPath, ctx) in
+                    path.withPMTUDState { (state: inout PMTUDState, path: inout QUICPath) in
+                        state.timerFired(at: firedAt, path: &path, in: &ctx)
+                    }
+                }
+                // Only `timerFired` restarts the search, and it is only rescheduled from the search itself, so
+                // a fire that is dropped because the path is borrowed would end PMTUD on the path. Try
+                // again shortly. If the path is gone there is nothing to restart.
+                if ran == nil, connection.isPathBorrowed, let ownTimerID {
+                    connection.log.debug("PMTUD timer fired while a path was borrowed, retrying")
+                    connection.timer.reschedule(
+                        identifier: ownTimerID,
+                        fromNow: PMTUDState.busyPathRetryDelay,
+                        timerNow: connection.now,
+                        in: &timerState
+                    )
+                }
             }
+            ownTimerID = insertedTimerID
+            timerID = insertedTimerID
         }
 
         guard connection.allowPMTUD else { return }
@@ -166,7 +221,7 @@ struct PMTUDState: ~Copyable {
 
         self.startPacketNumber = connection.protector.getPacketNumber(for: .applicationData)
 
-        searchCompleted = false
+        restartSearch(on: &path)
 
         let maximumPathMTU = self.maximumPathMTU
         let ipUDPHeaderSize = self.ipUDPHeaderSize
@@ -175,13 +230,24 @@ struct PMTUDState: ~Copyable {
             "PMTUD enabled, max PMTU: \(maximumPathMTU), IP/UDP header size: \(ipUDPHeaderSize), current PMTU: \(currentPathMTU)"
         )
 
-        updateProbeSize(on: path)
-        connection.recordSentPackets {
-            sendProbe(on: path)
+        updateProbeSize(on: &path, in: &eventContext)
+        connection.recordSentPackets(in: &eventContext) { sentPackets, blockState in
+            sendProbe(on: &path, sentPackets: &sentPackets, in: &blockState)
         }
     }
 
-    mutating func canSendProbe(on path: QUICPath) -> Bool {
+    mutating func canSendProbe(on path: inout QUICPath) -> Bool {
+        let connection = path.parentProtocol
+        let hasPendingItems = connection.withPendingItemsForKeyState { pendingItems in
+            pendingItems.hasPendingItems
+        }
+        return canSendProbe(on: &path, hasPendingItems: hasPendingItems)
+    }
+
+    mutating func canSendProbe(
+        on path: inout QUICPath,
+        hasPendingItems: Bool
+    ) -> Bool {
         let connection = path.parentProtocol
         guard enabled, canProbe, !searchCompleted else {
             path.log.datapath("Not probing PMTUD, not in correct state")
@@ -203,9 +269,6 @@ struct PMTUDState: ~Copyable {
             return false
         }
 
-        let hasPendingItems = connection.withPendingItemsForKeyState { pendingItems in
-            pendingItems.hasPendingItems
-        }
         guard !hasPendingItems else {
             path.log.datapath("Not probing PMTUD, already have pending items")
             return false
@@ -216,12 +279,12 @@ struct PMTUDState: ~Copyable {
             return false
         }
 
-        guard path == connection.currentPath else {
+        guard path.pathIdentifier == connection.currentPathID else {
             path.log.datapath("Not probing PMTUD, not the current path")
             return false
         }
 
-        guard shouldProbe(on: path) else {
+        guard shouldProbe(on: &path) else {
             path.log.datapath("Not probing PMTUD, high cost")
             return false
         }
@@ -229,7 +292,11 @@ struct PMTUDState: ~Copyable {
         return true
     }
 
-    mutating func packetTooBigReceived(on path: QUICPath, nextMTU: Int) {
+    mutating func packetTooBigReceived(
+        on path: inout QUICPath,
+        nextMTU: Int,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         if !enabled {
             return
         }
@@ -240,14 +307,14 @@ struct PMTUDState: ~Copyable {
             path.log.info(
                 "Finished searching: packet too big MTU == current MTU: \(currentPathMTU)"
             )
-            searchComplete(on: path)
+            searchComplete(on: &path, in: &eventContext)
         } else if nextMTU > probedMTU {
             path.log.info("Ignore packet too big MTU > probed size: \(probedMTU)")
         } else if PMTUDState.minimumMTU <= nextMTU && nextMTU < currentPathMTU {
             path.log.info("Packet too big MTU < current path MTU \(currentPathMTU)")
             packetTooBigMTU = (packetTooBigMTU == 0) ? nextMTU : min(packetTooBigMTU, nextMTU)
-            path.parentProtocol.recordSentPackets {
-                enterBlackholeDetection(on: path)
+            path.parentProtocol.recordSentPackets(in: &eventContext) { sentPackets, blockState in
+                enterBlackholeDetection(on: &path, sentPackets: &sentPackets, in: &blockState)
             }
         } else if currentPathMTU < nextMTU && nextMTU < probedMTU {
             path.log.info("Current path MTU < packet too big MTU size < probed MTU")
@@ -255,7 +322,12 @@ struct PMTUDState: ~Copyable {
         }
     }
 
-    mutating func probeAcked(on path: QUICPath, packetLen: Int, packetNumber: PacketNumber) {
+    mutating func probeAcked(
+        on path: inout QUICPath,
+        packetLen: Int,
+        packetNumber: PacketNumber,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         if packetNumber < startPacketNumber {
             let startPacketNumber = self.startPacketNumber
             path.log.debug(
@@ -276,7 +348,7 @@ struct PMTUDState: ~Copyable {
         probedMTU = ackedMTU
 
         let connection = path.parentProtocol
-        connection.setMSS(packetLen, on: path)
+        connection.setMSS(packetLen, on: &path)
         path.log.info("Probe for MTU \(ackedMTU) acknowledged")
 
         // Ignore the previous packet-too-big if acked MTU is larger
@@ -285,14 +357,19 @@ struct PMTUDState: ~Copyable {
         }
 
         if ackedMTU < maximumPathMTU {
-            updateProbeSize(on: path)
+            updateProbeSize(on: &path, in: &eventContext)
         } else {
             path.log.debug("Finished searching, reached max MTU")
-            searchComplete(on: path)
+            searchComplete(on: &path, in: &eventContext)
         }
     }
 
-    mutating func probeLost(on path: QUICPath, packetLen: Int, packetNumber: PacketNumber) {
+    mutating func probeLost(
+        on path: inout QUICPath,
+        packetLen: Int,
+        packetNumber: PacketNumber,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         if packetNumber < startPacketNumber {
             let startPacketNumber = self.startPacketNumber
             path.log.debug(
@@ -310,94 +387,155 @@ struct PMTUDState: ~Copyable {
         path.log.info("Lost probe for MTU \(lostMTU), probe count \(failedProbeCount)")
         if failedProbeCount == PMTUDState.maxProbeCount {
             path.log.info("Finished searching: reached maxProbeCount")
-            searchComplete(on: path)
+            searchComplete(on: &path, in: &eventContext)
         } else {
-            updateProbeSize(on: path)
+            updateProbeSize(on: &path, in: &eventContext)
         }
     }
 
-    mutating func ptoEvent(on path: QUICPath, ptoCount: Int) -> NetworkUniqueDeque<SentPacketRecord> {
+    mutating func ptoEvent(
+        on path: inout QUICPath,
+        ptoCount: Int,
+        sentPackets: inout NetworkUniqueDeque<SentPacketRecord>,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         guard !path.isFlowControlled,
             ptoCount > PMTUDState.blackholeThreshold,
             enabled
-        else { return .init() }
-        return enterBlackholeDetection(on: path)
+        else { return }
+        enterBlackholeDetection(on: &path, sentPackets: &sentPackets, in: &eventContext)
     }
 
-    mutating func sendProbe(on path: QUICPath) -> NetworkUniqueDeque<SentPacketRecord> {
+    mutating func sendProbe(
+        on path: inout QUICPath,
+        sentPackets: inout NetworkUniqueDeque<SentPacketRecord>,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        let connection = path.parentProtocol
+        sendProbe(
+            on: &path,
+            sentPackets: &sentPackets,
+            initialPendingItems: &connection.initialPendingItems,
+            handshakePendingItems: &connection.handshakePendingItems,
+            applicationPendingItems: &connection.applicationPendingItems,
+            in: &eventContext
+        )
+    }
+
+    mutating func sendProbe(
+        on path: inout QUICPath,
+        sentPackets: inout NetworkUniqueDeque<SentPacketRecord>,
+        initialPendingItems: inout PendingItems,
+        handshakePendingItems: inout PendingItems,
+        applicationPendingItems: inout PendingItems,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         pendingTransmission = false
-        guard canSendProbe(on: path) else {
-            return .init()
+        countFullSizePackets(in: sentPackets, on: &path)
+        guard canSendProbe(on: &path, hasPendingItems: applicationPendingItems.hasPendingItems) else {
+            return
         }
 
         let connection = path.parentProtocol
 
         if packetTooBigMTU > 0 {
-            updateProbeSize(on: path)
+            updateProbeSize(on: &path, in: &eventContext)
         }
         let probeMSS = (nextProbeMTU - ipUDPHeaderSize)
 
-        connection.withPendingItemsForKeyState { pendingItems in
-            pendingItems.ping = true
-            pendingItems.pmtudProbeMSS = probeMSS
-            pendingItems.paddingApproach = .padToEnd
-        }
-        var discardInitialRecoveryState = false
-        let sentPackets = connection.sendFramesFromRecovery(
-            on: path,
-            discardInitialRecoveryState: &discardInitialRecoveryState
+        applicationPendingItems.ping = true
+        applicationPendingItems.pmtudProbeMSS = probeMSS
+        applicationPendingItems.paddingApproach = .padToEnd
+
+        // The probe is queued but not sent yet. A probe can be driven by the PMTUD
+        // timer rather than by an application write, in which case nothing else
+        // reports the connection active before the packet is transmitted.
+        connection.checkConnectionIdle(
+            unackedPacketCount: connection.ack.unackedPacketCount,
+            in: &eventContext
         )
-        guard !sentPackets.isEmpty else {
+
+        var discardInitialRecoveryState = false
+        let countBeforeSend = sentPackets.count
+        connection.sendFramesFromRecovery(
+            on: &path,
+            sentPackets: &sentPackets,
+            initialPendingItems: &initialPendingItems,
+            handshakePendingItems: &handshakePendingItems,
+            applicationPendingItems: &applicationPendingItems,
+            discardInitialRecoveryState: &discardInitialRecoveryState,
+            in: &eventContext
+        )
+        guard sentPackets.count > countBeforeSend else {
             path.log.error("Failed to send PMTUD probe packet")
-            return sentPackets
+            return
         }
 
         path.log.info("Probe for MTU \(nextProbeMTU) sent")
         canProbe = false
         probedMTU = nextProbeMTU
-
-        return sentPackets
+        // Each probe has to be paid for by the full-size bytes sent after the previous one.
+        fullSizeBytesSentInRound = 0
     }
 
-    mutating func stop(on path: QUICPath) {
+    mutating func stop(connection: QUICConnection) {
         enabled = false
         if let timerID {
-            path.parentProtocol.timer.remove(timerID)
+            connection.timer.remove(timerID)
             self.timerID = nil
         }
     }
 
-    mutating func tryToSend(on path: QUICPath) -> NetworkUniqueDeque<SentPacketRecord> {
-        guard pendingTransmission else { return .init() }
-        return sendProbe(on: path)
-    }
-
-    mutating func timerFired(timeNow: NetworkClock.Instant, path: QUICPath) {
-        path.log.debug("PMTUD timer fired")
-        self.searchCompleted = false
-        self.updateProbeSize(on: path)
-        path.parentProtocol.recordSentPackets {
-            sendProbe(on: path)
+    /// Removes the timer, for a path that is going away.
+    func removeTimer(from connection: QUICConnection) {
+        if let timerID {
+            connection.timer.remove(timerID)
         }
     }
 
-    private mutating func enterBlackholeDetection(on path: QUICPath) -> NetworkUniqueDeque<SentPacketRecord> {
-        guard enabled else { return .init() }
+    mutating func tryToSend(
+        on path: inout QUICPath,
+        sentPackets: inout NetworkUniqueDeque<SentPacketRecord>,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        guard pendingTransmission else { return }
+        sendProbe(on: &path, sentPackets: &sentPackets, in: &eventContext)
+    }
+
+    mutating func timerFired(
+        at timeNow: NetworkClock.Instant,
+        path: inout QUICPath,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        path.log.debug("PMTUD timer fired")
+        self.restartSearch(on: &path)
+        self.updateProbeSize(on: &path, in: &eventContext)
+        path.parentProtocol.recordSentPackets(in: &eventContext) { sentPackets, blockState in
+            sendProbe(on: &path, sentPackets: &sentPackets, in: &blockState)
+        }
+    }
+
+    private mutating func enterBlackholeDetection(
+        on path: inout QUICPath,
+        sentPackets: inout NetworkUniqueDeque<SentPacketRecord>,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        guard enabled else { return }
         path.log.info("Entering blackhole detection, setting path MTU to \(PMTUDState.minimumMTU)")
         currentPathMTU = PMTUDState.minimumMTU
-        searchCompleted = false
+        restartSearch(on: &path)
         failedProbeCount = 0
 
         let connection = path.parentProtocol
         let newMSS = PMTUDState.minimumMTU - ipUDPHeaderSize
-        connection.setMSS(newMSS, on: path)
+        connection.setMSS(newMSS, on: &path)
 
         // Turn off timer
-        timerReschedule(.zero, connection: path.parentProtocol)
+        timerReschedule(.zero, connection: path.parentProtocol, in: &eventContext)
 
         // Reset probe size
-        updateProbeSize(on: path)
-        return sendProbe(on: path)
+        updateProbeSize(on: &path, in: &eventContext)
+        sendProbe(on: &path, sentPackets: &sentPackets, in: &eventContext)
     }
 
     private func findNextMTU(mtu: Int, findLarger: Bool) -> Int {
@@ -425,24 +563,69 @@ struct PMTUDState: ~Copyable {
         }
     }
 
-    private mutating func searchComplete(on path: QUICPath) {
+    /// Adds the bytes of the full-size packets that carry STREAM data among `sentPackets` to the
+    /// count for the current round. Probes are padded to the size under test, so they say nothing
+    /// about how full an ordinary packet is, and a packet without STREAM data says nothing about
+    /// what the application would send at a larger MTU.
+    mutating func countFullSizePackets(
+        in sentPackets: borrowing NetworkUniqueDeque<SentPacketRecord>,
+        on path: inout QUICPath
+    ) {
+        // Nothing reads the count outside a round of probing, and the next round restarts it.
+        if !enabled || searchCompleted {
+            return
+        }
+        let pathIdentifier = path.pathIdentifier
+        let maximumSegmentSize = path.mss
+        for index in 0..<sentPackets.count {
+            let length = sentPackets[index].totalLength
+            if sentPackets[index].sentPath == pathIdentifier
+                && sentPackets[index].numberSpace == .applicationData
+                && sentPackets[index].transmittedItems.pmtudProbeMSS == nil
+                && !sentPackets[index].transmittedItems.sentStreams.isEmpty
+                && length + PMTUDState.fullPacketMargin >= maximumSegmentSize
+            {
+                // A count of bytes sent cannot reach the range of `UInt64`.
+                fullSizeBytesSentInRound &+= UInt64(length)
+            }
+        }
+    }
+
+    private mutating func restartSearch(on path: inout QUICPath) {
+        searchCompleted = false
+        fullSizeBytesSentInRound = 0
+    }
+
+    private mutating func searchComplete(
+        on path: inout QUICPath,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         canProbe = false
         failedProbeCount = 0
         searchCompleted = true
-        timerReschedule(self.interval, connection: path.parentProtocol)
+        timerReschedule(self.interval, connection: path.parentProtocol, in: &eventContext)
         path.log.info("PMTUD completed, current MTU \(currentPathMTU)")
     }
 
-    private mutating func shouldProbe(on path: QUICPath) -> Bool {
+    private mutating func shouldProbe(on path: inout QUICPath) -> Bool {
         let connection = path.parentProtocol
         if connection.pmtudIgnoreCost { return true }
 
         let checkLength = PMTUDState.maxProbeCount * (nextProbeMTU - ipUDPHeaderSize)
         guard path.congestionControlCanSend(packetLength: checkLength) else { return false }
 
-        let sendQueueLength = Int(connection.flowControlState.pendingOutboundBytesToSend)
-        let currentPacketsNeeded = sendQueueLength / currentPathMTU
-        let nextPacketsNeeded = sendQueueLength / nextProbeMTU
+        // Bytes sent in full packets since the round began, plus bytes queued, is a lower bound on
+        // the transfer that a larger MTU would carry. It grows for as long as the connection
+        // sends full packets, so a bulk transfer written in small increments reaches the
+        // amortization threshold below, while an idle connection, or one that sends little or only
+        // small messages, never does.
+        // `Int(clamping:)` keeps the conversion safe where `Int` is 32 bits. The sum of two byte
+        // counts cannot overflow `UInt64`.
+        let transferLength = Int(
+            clamping: fullSizeBytesSentInRound + connection.flowControlState.pendingOutboundBytesToSend
+        )
+        let currentPacketsNeeded = transferLength / currentPathMTU
+        let nextPacketsNeeded = transferLength / nextProbeMTU
 
         let tagSize = connection.protector.getTagSize(for: connection.keyState)
         let shortHeaderSize = Packet.shortHeaderBaseSize
@@ -457,16 +640,24 @@ struct PMTUDState: ~Copyable {
         return false
     }
 
-    private func timerReschedule(_ duration: NetworkDuration, connection: QUICConnection) {
+    private func timerReschedule(
+        _ duration: NetworkDuration,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         guard let timerID else { return }
         connection.timer.reschedule(
             identifier: timerID,
             fromNow: duration,
-            timerNow: connection.now
+            timerNow: connection.now,
+            in: &eventContext
         )
     }
 
-    private mutating func updateProbeSize(on path: QUICPath) {
+    private mutating func updateProbeSize(
+        on path: inout QUICPath,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         if searchCompleted {
             Logger.proto.fault("Attempt to update probe size while search is completed")
             return
@@ -491,6 +682,13 @@ struct PMTUDState: ~Copyable {
                 )
                 if nextProbeSize > maximumPathMTU {
                     nextProbeSize = maximumPathMTU
+                }
+                // Nothing larger to probe (e.g. the current MTU is already at the top of
+                // the MTU table or the path maximum), so the search is done.
+                guard nextProbeSize > currentPathMTU else {
+                    path.log.info("PMTUD: no larger MTU to probe, current MTU \(currentPathMTU)")
+                    searchComplete(on: &path, in: &eventContext)
+                    return
                 }
                 nextProbeMTU = nextProbeSize
                 path.log.info("Increase probe size to \(nextProbeMTU)")

@@ -1,0 +1,14 @@
+name: PR label
+
+permissions:
+  contents: read
+  pull-requests: read
+
+on:
+  pull_request:
+    types: [labeled, unlabeled, opened, reopened, synchronize]
+
+jobs:
+  semver-label-check:
+    name: Semantic version label check
+    uses: swiftlang/github-workflows/.github/workflows/pull_request_label.yml@0.0.19

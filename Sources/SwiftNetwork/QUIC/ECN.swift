@@ -22,6 +22,12 @@ internal import DequeModule
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -115,7 +121,6 @@ struct ECN: ~Copyable, PrefixedLoggable {
         echoEnabled: Bool,
         markingEnabled: Bool,
         l4sEnabled: Bool?,
-        connection: QUICConnection,
         logPrefixer: LogPrefixer
     ) {
         self.log = logPrefixer
@@ -133,28 +138,14 @@ struct ECN: ~Copyable, PrefixedLoggable {
         log.info(
             "ECN init - echo: \(echoEnabled), marking: \(markingEnabled), ECT(1): \(useECT1)"
         )
-
-        // Create ECN path only for the initial path. Wait for
-        // handshake completion for additional one
-        if let currentPath = connection.currentPath,
-            currentPath.isInitialPath
-        {
-            currentPath.ecnState = ECNPathState(ecn: self)
-        }
+        // Per-path ECN state is created in `QUICPath.setup()`.
     }
 
-    func reset(path: QUICPath?) {
-        if let path {
-            if path.ecnState?.ecnMarkingEnabled ?? false {
-                path.ecnState?.state = .probing
-            } else {
-                path.ecnState?.state = .disabled
-            }
-            path.ecnState?.resetValidationCounters()
-            log.info(
-                "Enable ECN echo: \(path.ecnState?.echoEnabled ?? false), enable ECN: \(path.ecnState?.ecnMarkingEnabled ?? false) use ECT(1): \(path.ecnState?.useECT1 ?? false)"
-            )
-        }
+    // Resets the connection-wide, per-packet-number-space ECN counters.
+    //
+    // Per-path state is reset by `ECNPathState.reset(ecn:)`. This must not touch any
+    // `QUICPath.ecnState`, since it may be called while that state is being mutated.
+    func reset() {
         for i in 0..<counters.count {
             let counter = counters[i]
             counter.reset()
@@ -167,34 +158,29 @@ struct ECN: ~Copyable, PrefixedLoggable {
 
     static func processIPCodpoint(
         ecn: borrowing ECN,
-        path: QUICPath?,
+        ecnState: inout ECNPathState,
         stats: inout Statistics,
         packetNumberSpace: PacketNumberSpace,
         flag: IPProtocol.ECN
     ) -> Bool {
-        guard let path else {
-            return false
-        }
-        return path.ecnState?.processIPCodepoint(
+        ecnState.processIPCodepoint(
             ecn: ecn,
             stats: &stats,
             packetNumberSpace: packetNumberSpace,
             flag: flag
-        ) ?? false
+        )
     }
 
+    @inline(always)
     static func outgoingIPCodepoint(
         ecn: borrowing ECN,
-        path: QUICPath?,
+        ecnState: inout ECNPathState,
         stats: inout Statistics,
         packet: inout SentPacketRecord
     ) -> IPProtocol.ECN {
-        guard let path else {
-            return .nonECT
-        }
-        return path.ecnState?.outgoingIPCodepoint(ecn: ecn, stats: &stats, packet: &packet)
-            ?? .nonECT
+        ecnState.outgoingIPCodepoint(ecn: ecn, stats: &stats, packet: &packet)
     }
+
 }
 
 // Per path explicit congestion notification state
@@ -206,7 +192,7 @@ struct ECNPathState: ~Copyable, PrefixedLoggable {
     static let lossThreshold: (ect0: Int, ect1: Int) = (3, 10)
 
     // ECN counters for path
-    private var counters: ECNCounters
+    private var counters = ECNCounters()
 
     var state = ECNState.disabled
     private var validationSentPacketCount = 0
@@ -225,10 +211,13 @@ struct ECNPathState: ~Copyable, PrefixedLoggable {
     }
     private var flags = ECN.Flags()
 
+    init() {
+        self.log = LogPrefixer()
+    }
+
     init(ecn: borrowing ECN) {
         self.log = ecn.log
         self.flags = ecn.flags
-        counters = ECNCounters()
         if markingEnabled {  // state is disabled by default
             state = .probing
         }
@@ -243,14 +232,14 @@ struct ECNPathState: ~Copyable, PrefixedLoggable {
         }
     }
 
-    mutating func reset(ecn: inout ECN, path: QUICPath? = nil) {
+    mutating func reset(ecn: borrowing ECN) {
         state = markingEnabled ? .probing : .disabled
-        validationSentPacketCount = 0
-        validationAckElicitingLostPacketCount = 0
-
-        ecn.reset(path: path)
+        resetValidationCounters()
+        ecn.reset()
         resetCounters()
-        log.info("ECN reset - new state = \(state)")
+        log.info(
+            "ECN reset - new state = \(state), echo: \(echoEnabled), marking: \(markingEnabled), ECT(1): \(useECT1)"
+        )
     }
 
     mutating func resetValidationCounters() {
@@ -323,13 +312,12 @@ struct ECNPathState: ~Copyable, PrefixedLoggable {
     // Returns count of CE feedback received in the QUIC header
     mutating func validateAck(
         ecn: borrowing ECN,
-        frame: FrameAck,
+        frame: borrowing FrameAck,
         previousLargestAcked: PacketNumber,
         newlyAckedECNPackets: UInt64
     ) -> Int {
-        let ackFrame = frame
-        let largestAcked = ackFrame.largest
-        let packetNumberSpace = ackFrame.packetNumberSpace
+        let largestAcked = frame.largest
+        let packetNumberSpace = frame.packetNumberSpace
         let counters = ecnCounters(ecn: ecn, packetNumberSpace: packetNumberSpace)
 
         // An endpoint MUST NOT fail ECN validation as a result of processing an ACK frame that
@@ -345,14 +333,14 @@ struct ECNPathState: ~Copyable, PrefixedLoggable {
         if state.shouldNotUseECN {
             return 0
         }
-        if ackFrame.ecnCounter == nil, newlyAckedECNPackets > 0 {
+        if frame.ecnCounter == nil, newlyAckedECNPackets > 0 {
             log.info(
                 "ECN validation failed due to receiving an ACK without ECN even though we sent \(newlyAckedECNPackets) ECT packets"
             )
             fsmChange(state: .unsupported)
             return 0
         }
-        guard let ackFrameECNCounter = ackFrame.ecnCounter else {
+        guard let ackFrameECNCounter = frame.ecnCounter else {
             log.info(
                 "Receiving ACK frame without ECN counts is ok only if newly ACKed packets were not originally sent with ECT"
             )
@@ -392,15 +380,15 @@ struct ECNPathState: ~Copyable, PrefixedLoggable {
         }
 
         // Could happen if there is packet reordering OR if there is a bug in receiver side implementation
-        var feedback = counters.currentECNFeedback
+        let feedback = counters.currentECNFeedback
         if ackFrameECNCounter.ect0 < feedback.ect0 {
             log.error(
-                "\(packetNumberSpace) received ECT(0) count \(ackFrameECNCounter.ect0) < current ECT(0) count \(feedback.ect0)"
+                "\(packetNumberSpace) Received ECT(0) count \(ackFrameECNCounter.ect0) < current ECT(0) count \(feedback.ect0)"
             )
             return counters.largestCECount
         } else if ackFrameECNCounter.ect1 < feedback.ect1 {
             log.error(
-                "\(packetNumberSpace) received ECT(1) count \(ackFrameECNCounter.ect1) < current ECT(1) count \(feedback.ect1)"
+                "\(packetNumberSpace) Received ECT(1) count \(ackFrameECNCounter.ect1) < current ECT(1) count \(feedback.ect1)"
             )
             return counters.largestCECount
         } else if ackFrameECNCounter.ce < feedback.ce {
@@ -417,11 +405,9 @@ struct ECNPathState: ~Copyable, PrefixedLoggable {
 
         let deltaSum = delta.ce + (useECT1 ? delta.ect1 : delta.ect0)
         if deltaSum >= newlyAckedECNPackets {
-            feedback.ect0 = ackFrameECNCounter.ect0
-            feedback.ect1 = ackFrameECNCounter.ect1
-            feedback.ce = ackFrameECNCounter.ce
+            counters.currentECNFeedback = ackFrameECNCounter
             log.datapath(
-                "received ECN feedback updated, pn_space: \(packetNumberSpace)), ECT(0) count: \(ackFrameECNCounter.ect0), ECT(1) count: \(ackFrameECNCounter.ect1), CE count: \(ackFrameECNCounter.ce), packets sent with ECT: \(counters.txECNPackets)"
+                "Received ECN feedback updated, pn_space: \(packetNumberSpace)), ECT(0) count: \(ackFrameECNCounter.ect0), ECT(1) count: \(ackFrameECNCounter.ect1), CE count: \(ackFrameECNCounter.ce), packets sent with ECT: \(counters.txECNPackets)"
             )
             counters.largestCECount = ackFrameECNCounter.ce
 
@@ -446,6 +432,7 @@ struct ECNPathState: ~Copyable, PrefixedLoggable {
 
     // Returns the IP ECN flag that should be set on the outgoing packet
     // based on the state machine
+    @inline(always)
     mutating func outgoingIPCodepoint(
         ecn: borrowing ECN,
         stats: inout Statistics,

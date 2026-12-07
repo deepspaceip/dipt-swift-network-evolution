@@ -12,14 +12,19 @@
 //
 //===----------------------------------------------------------------------===//
 
+import Synchronization
 import XCTest
 
-#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux))
+#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux) || os(Android))
 
 #if canImport(SwiftNetwork)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import SwiftNetwork
 #elseif canImport(Network)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
+#endif
+
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
 #endif
 
 #if IMPORT_SWIFTTLS
@@ -39,6 +44,12 @@ import Crypto
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -57,12 +68,15 @@ final class SwiftNetworkQUICSpinBitTests: NetTestCase {
         // it from the server.
 
         var hasSpinBit = true
+        let observedSpinBitValues = Mutex<Set<Bool>>([])
+        let observeFirstByteHandler: BridgeObserveFirstByteHandler = { firstByte in
+            guard (firstByte & 0xC0) == 0x40 else { return }
+            observedSpinBitValues.withLock { values -> Void in values.insert((firstByte & 0x20) != 0) }
+        }
         QUICTestHarness().runQUICTest(
             dataBlock: Array("Hello World!".utf8),
             afterHandshake: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate spin bit")
-                harness.context.async {
-                    defer { expectation.fulfill() }
+                harness.onContext {
                     guard let clientInstance = harness.state?.clientInstance,
                         let serverInstance = harness.state?.serverInstance
                     else {
@@ -76,43 +90,46 @@ final class SwiftNetworkQUICSpinBitTests: NetTestCase {
                         return
                     }
                 }
-                self.wait(for: [expectation], timeout: 5.0)
             },
             afterData: { harness in
                 guard hasSpinBit else {
                     return
                 }
 
-                let expectation = XCTestExpectation(description: "Wait to validate spin bit")
-                harness.context.async {
-                    defer { expectation.fulfill() }
-
-                    let clientSpinBit = harness.state?.clientInstance.currentPath?.spinValue ?? false
-                    let serverSpinBit = harness.state?.serverInstance.currentPath?.spinValue ?? false
-                    XCTAssertFalse(clientSpinBit, "Client should have the spin bit set to false")
-                    XCTAssertTrue(serverSpinBit, "Server should have the spin bit set to true")
+                harness.onContext {
+                    XCTAssertFalse(
+                        observedSpinBitValues.withLock { $0.isEmpty },
+                        "BridgeDatagramProtocol should have observed short-header packets with spin bit values"
+                    )
+                    XCTAssertTrue(
+                        observedSpinBitValues.withLock { $0.contains(true) },
+                        "BridgeDatagramProtocol should have observed at least one packet with spin bit set"
+                    )
                 }
-            }
+            },
+            bridgeObserveFirstByteHandler: observeFirstByteHandler
         )
     }
 
     func testQUICSpinBitDisabled() throws {
         let clientOptions = QUICProtocol.options()
-        clientOptions.connectionOptions.disableSpinBit = true
-        clientOptions.connectionOptions.spinBitValue = false
+        clientOptions.modifyConnectionOptions { $0.disableSpinBit = true }
+        clientOptions.modifyConnectionOptions { $0.spinBitValue = false }
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.disableSpinBit = true
-        serverOptions.connectionOptions.spinBitValue = false
+        serverOptions.modifyConnectionOptions { $0.disableSpinBit = true }
+        serverOptions.modifyConnectionOptions { $0.spinBitValue = false }
         QUICTestHarness().runQUICTest(
             dataBlock: Array("Hello World!".utf8),
             clientOptions: clientOptions,
             serverOptions: serverOptions,
             afterData: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate spin bit")
-                harness.context.async {
-                    defer { expectation.fulfill() }
-                    let clientSpinBit = harness.state?.clientInstance.currentPath?.spinValue ?? false
-                    let serverSpinBit = harness.state?.serverInstance.currentPath?.spinValue ?? false
+                harness.onContext {
+                    let clientSpinBit =
+                        harness.state?.clientInstance.withCurrentPath { (path: inout QUICPath) in path.spinValue }
+                        ?? false
+                    let serverSpinBit =
+                        harness.state?.serverInstance.withCurrentPath { (path: inout QUICPath) in path.spinValue }
+                        ?? false
                     XCTAssertFalse(clientSpinBit, "Client should have the spin bit set to false")
                     XCTAssertFalse(serverSpinBit, "Server should have the spin bit set to true")
                 }

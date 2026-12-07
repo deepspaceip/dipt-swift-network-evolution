@@ -23,6 +23,12 @@ import class Foundation.JSONSerialization
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -166,7 +172,7 @@ struct EventParametersSet: EventProtocol {
     let maxIdleTimeout: Int?
     let maxUDPPayloadSize: Int?
     let ackDelayExponent: Int?
-    let maxAckDelay: Int?
+    let maxAckDelay: NetworkDuration?
     let activeConnectionIDLimit: Int?
     let initialMaxData: Int?
     let initialMaxStreamDataBidirectionalRemote: Int?
@@ -189,7 +195,8 @@ struct EventParametersSet: EventProtocol {
         data["max_idle_timeout"] = maxIdleTimeout
         data["max_udp_payload_size"] = maxUDPPayloadSize
         data["ack_delay_exponent"] = ackDelayExponent
-        data["max_ack_delay"] = maxAckDelay
+        // qlog reports max_ack_delay in milliseconds, matching the wire encoding.
+        data["max_ack_delay"] = maxAckDelay.map { Int($0.milliseconds) }
         data["active_connection_id_limit"] = activeConnectionIDLimit
         data["initial_max_data"] = initialMaxData
         data["initial_max_stream_data_bidi_local"] = initialMaxStreamDataBidirectionalLocal
@@ -225,7 +232,8 @@ struct EventPacket {
 
 @available(Network 0.1.0, *)
 struct PacketHeader {
-    let packetNumber: PacketNumber
+    // Not present in Version Negotiation and Retry packets.
+    let packetNumber: PacketNumber?
     let packetSize: UInt64
     let payloadLength: UInt64
     var version: QUICVersion = .v1
@@ -254,9 +262,51 @@ struct PacketHeader {
         }
     }
 
+    // Returns nil for packets that failed decryption, as their header is not known.
+    init?(parsedPacket: borrowing PacketParser.ParsedPacket) {
+        switch parsedPacket {
+        case .versionNegotiation(let vn):
+            self.init(
+                version: .negotiation,
+                packetSize: vn.length,
+                destinationConnectionID: vn.destinationConnectionID,
+                sourceConnectionID: vn.sourceConnectionID
+            )
+        case .retry(let retry):
+            self.init(
+                version: retry.version,
+                packetSize: retry.length,
+                destinationConnectionID: retry.destinationConnectionID,
+                sourceConnectionID: retry.sourceConnectionID
+            )
+        case .failedDecryption:
+            return nil
+        case .protected(let packet):
+            self.init(packet: packet)
+        }
+    }
+
+    private init(
+        version: QUICVersion,
+        packetSize: Int,
+        destinationConnectionID: QUICConnectionID,
+        sourceConnectionID: QUICConnectionID
+    ) {
+        self.packetNumber = nil
+        self.packetSize = UInt64(packetSize)
+        self.payloadLength = UInt64.max
+        self.version = version
+        self.scil = sourceConnectionID.length
+        self.scid = sourceConnectionID.description
+        self.dcil = destinationConnectionID.length
+        self.dcid = destinationConnectionID.description
+    }
+
     func dumpData() -> [String: Any] {
         var data: [String: Any] = [:]
-        data["packet_number"] = String(packetNumber.value)
+        if let packetNumber {
+            data["packet_number"] = String(packetNumber.value)
+        }
         data["packet_size"] = QLog.wrapUInt64IfNotMax(packetSize)
         data["length"] = QLog.wrapUInt64IfNotMax(payloadLength)
         data["version"] = version.rawValue
@@ -369,8 +419,11 @@ enum Event {
 @available(Network 0.1.0, *)
 struct EventFrame {
     var frame: QUICShorthandFrame
-    init(frame: QUICShorthandFrame) {
+    // The ack_delay_exponent of the endpoint that sent the frame.
+    var ackDelayExponent: Int
+    init(frame: QUICShorthandFrame, ackDelayExponent: Int) {
         self.frame = frame
+        self.ackDelayExponent = ackDelayExponent
     }
 
     func dumpData() -> [String: Any] {
@@ -383,7 +436,9 @@ struct EventFrame {
             data["frame_type"] = "ping"
         case .ack(let frame):
             data["frame_type"] = "ack"
-            data["ack_delay"] = frame.delay
+            // RFC 9000 Section 19.3: the ACK Delay field is decoded by multiplying it by 2 to
+            // the power of the sender's ack_delay_exponent.
+            data["ack_delay"] = frame.delay << ackDelayExponent
             if let ecnCounter = frame.ecnCounter {
                 data["ect0"] = ecnCounter.ect0
                 data["ect1"] = ecnCounter.ect1
@@ -480,11 +535,23 @@ struct EventFrames {
     var frames: [EventFrame] = []
 
     init() {}
-    init(packet: borrowing Packet) {
+    init(packet: borrowing Packet, ackDelayExponent: Int) {
         if let shorthandFrames = packet.shorthandFrames {
             for shorthandFrame in shorthandFrames {
-                self.frames.append(.init(frame: shorthandFrame))
+                self.frames.append(.init(frame: shorthandFrame, ackDelayExponent: ackDelayExponent))
             }
+        }
+    }
+    init(parsedPacket: borrowing PacketParser.ParsedPacket, ackDelayExponent: Int) {
+        switch parsedPacket {
+        case .protected(let packet):
+            self.init(packet: packet, ackDelayExponent: ackDelayExponent)
+        case .versionNegotiation:
+            self.init()
+        case .retry:
+            self.init()
+        case .failedDecryption:
+            self.init()
         }
     }
     func dumpData() -> [Any] {
@@ -519,20 +586,30 @@ enum PacketType: String {
 
     @available(Network 0.1.0, *)
     init(packet: borrowing Packet) {
-        if packet.versionNegotiation {
-            self = .versionNegotiation
-        } else if packet.keyState == .initial {
+        switch packet.keyState {
+        case .initial:
             self = .initial
-        } else if packet.keyState == .handshake {
+        case .handshake:
             self = .handshake
-        } else if packet.keyState == .earlyData {
+        case .earlyData:
             self = .zeroRTT
-        } else if packet.keyState == .phase0 || packet.keyState == .phase1 {
+        case .phase0, .phase1:
             self = .oneRTT
-        } else if packet.retry {
+        }
+    }
+
+    // Returns nil for packets that failed decryption, as their type is not known.
+    @available(Network 0.1.0, *)
+    init?(parsedPacket: borrowing PacketParser.ParsedPacket) {
+        switch parsedPacket {
+        case .versionNegotiation:
+            self = .versionNegotiation
+        case .retry:
             self = .retry
-        } else {
-            self = .unknown
+        case .failedDecryption:
+            return nil
+        case .protected(let packet):
+            self.init(packet: packet)
         }
     }
 }
@@ -585,11 +662,14 @@ final class QLog {
     private var eventsList: [Event]
     private var topLevelObject: [String: Any]
     private var disableTimestamps: Bool = false
-    private let startTime = NetworkClock.Instant.now
+    private let context: NetworkContext
+    private let startTime: NetworkClock.Instant
     var configuration: QLogConfiguration?
 
-    public init(configuration: QLogConfiguration? = nil) {
+    public init(configuration: QLogConfiguration? = nil, context: NetworkContext) {
         self.configuration = configuration
+        self.context = context
+        self.startTime = context.now
         self.eventsList = []
         self.topLevelObject = [:]
         self.topLevelObject["qlog_version"] = "draft-01"
@@ -630,10 +710,10 @@ final class QLog {
         }
     }
 
-    func packetSent(_ packet: borrowing Packet, timestamp: NetworkClock.Instant = .now) {
+    func packetSent(_ packet: borrowing Packet, ackDelayExponent: Int, timestamp: NetworkClock.Instant) {
         let packetType = PacketType(packet: packet)
         let packetHeader = PacketHeader(packet: packet)
-        let frameList = EventFrames(packet: packet)
+        let frameList = EventFrames(packet: packet, ackDelayExponent: ackDelayExponent)
         let packetEvent = EventPacket(
             packetType: packetType,
             packetHeader: packetHeader,
@@ -646,14 +726,21 @@ final class QLog {
     }
 
     func packetReceived(
-        _ packet: borrowing Packet,
+        _ parsedPacket: borrowing PacketParser.ParsedPacket,
         coalesced isCoalesced: Bool,
-        timestamp: NetworkClock.Instant = .now
+        ackDelayExponent: Int,
+        timestamp: NetworkClock.Instant
     ) {
+        // Packets that failed decryption are not logged as received.
+        guard let packetType = PacketType(parsedPacket: parsedPacket),
+            let packetHeader = PacketHeader(parsedPacket: parsedPacket)
+        else {
+            return
+        }
         let packetEvent = EventPacket(
-            packetType: PacketType(packet: packet),
-            packetHeader: PacketHeader(packet: packet),
-            frameList: EventFrames(packet: packet),
+            packetType: packetType,
+            packetHeader: packetHeader,
+            frameList: EventFrames(parsedPacket: parsedPacket, ackDelayExponent: ackDelayExponent),
             isCoalesced: isCoalesced,
             trigger: .sentReceivedTrigger(.unknown)
         )
@@ -664,7 +751,7 @@ final class QLog {
     func packetLost(
         _ packet: borrowing SentPacketRecord,
         trigger: QLogPacketLostTrigger?,
-        timestamp: NetworkClock.Instant = .now
+        timestamp: NetworkClock.Instant
     ) {
         let packetEvent = EventPacket(
             packetType: PacketType(packet: packet),
@@ -688,7 +775,7 @@ final class QLog {
         slowStartThresh: UInt64 = UInt64.max,
         packetsInFlight: UInt64 = UInt64.max,
         inRecovery: Bool?,
-        timestamp: NetworkClock.Instant = .now
+        timestamp: NetworkClock.Instant
     ) {
         let metricEvent = EventMetrics(
             minRTT: minRTT,
@@ -709,7 +796,7 @@ final class QLog {
     public func recoveryUpdated(
         ptoCount: UInt64,
         inRecovery: Bool?,
-        timestamp: NetworkClock.Instant = .now
+        timestamp: NetworkClock.Instant
     ) {
         metricsUpdated(
             minRTT: .zero,
@@ -731,8 +818,9 @@ final class QLog {
         bytesInFlight: UInt64 = UInt64.max,
         slowStartThresh: UInt64 = UInt64.max,
         packetsInFlight: UInt64 = UInt64.max,
-        timestamp: NetworkClock.Instant = .now
+        timestamp: NetworkClock.Instant? = nil
     ) {
+        let timestamp = timestamp ?? context.now
         metricsUpdated(
             minRTT: .zero,
             smoothedRTT: .zero,
@@ -753,7 +841,7 @@ final class QLog {
         smoothedRTT: NetworkDuration,
         latestRTT: NetworkDuration,
         rttVariance: NetworkDuration,
-        timestamp: NetworkClock.Instant = .now
+        timestamp: NetworkClock.Instant
     ) {
         metricsUpdated(
             minRTT: minRTT,
@@ -771,11 +859,11 @@ final class QLog {
     }
 
     func streamStateUpdated(
-        stream: QUICStreamInstance,
+        stream: borrowing QUICStreamInstance,
         oldStreamState: QLogStreamState,
         newStreamState: QLogStreamState,
         streamSide: QLogStreamSide?,
-        timestamp: NetworkClock.Instant = .now
+        timestamp: NetworkClock.Instant
     ) {
         if let streamID = stream.streamID, let streamType = stream.streamType {
             let streamEvent = StreamEvent(
@@ -797,8 +885,9 @@ final class QLog {
         oldState: QLogCongestionState?,
         newState: QLogCongestionState?,
         trigger: QLogCongestionTrigger?,
-        timestamp: NetworkClock.Instant = .now
+        timestamp: NetworkClock.Instant? = nil
     ) {
+        let timestamp = timestamp ?? context.now
         let congestionEvent = EventCongestionStateUpdated(
             oldCongestionState: oldState,
             newCongestionState: newState,
@@ -816,7 +905,7 @@ final class QLog {
         owner: QLogOwner?,
         oldStreamType: QUICStreamType,
         newStreamType: QUICStreamType,
-        timestamp: NetworkClock.Instant = .now
+        timestamp: NetworkClock.Instant
     ) {
         let streamTypeSetEvent = StreamTypeSetEvent(
             streamID: streamID,
@@ -843,7 +932,7 @@ final class QLog {
         maxIdleTimeout: Int?,
         maxUDPPayloadSize: Int?,
         ackDelayExponent: Int?,
-        maxAckDelay: Int?,
+        maxAckDelay: NetworkDuration?,
         activeConnectionIDLimit: Int?,
         initialMaxData: Int?,
         initialMaxStreamDataBidirectionalRemote: Int?,
@@ -852,7 +941,7 @@ final class QLog {
         initialMaxStreamsBidirectional: Int?,
         initialMaxStreamsUnidirectional: Int?,
         preferredAddress: PreferredAddress?,
-        timestamp: NetworkClock.Instant = .now
+        timestamp: NetworkClock.Instant
     ) {
         let parametersEvent = EventParametersSet(
             owner: owner,
@@ -882,7 +971,8 @@ final class QLog {
 
     public func parametersSet(
         owner: QLogOwner?,
-        transportParameters: TransportParameters
+        transportParameters: TransportParameters,
+        timestamp: NetworkClock.Instant
     ) {
         parametersSet(
             owner: owner,
@@ -899,7 +989,7 @@ final class QLog {
             maxUDPPayloadSize: transportParameters[TransportParameterTypes.maxUDPPayloadSize]?
                 .value,
             ackDelayExponent: transportParameters[TransportParameterTypes.ackDelayExponent]?.value,
-            maxAckDelay: transportParameters[TransportParameterTypes.maxAckDelay]?.value,
+            maxAckDelay: transportParameters[TransportParameterTypes.maxAckDelay]?.duration,
             activeConnectionIDLimit: transportParameters[
                 TransportParameterTypes.activeConnectionIDLimit
             ]?.value,
@@ -920,7 +1010,8 @@ final class QLog {
                 TransportParameterTypes.initialMaxStreamsUnidirectional
             ]?.value,
             preferredAddress: transportParameters[TransportParameterTypes.preferredAddress]?
-                .preferredAddress
+                .preferredAddress,
+            timestamp: timestamp
         )
     }
 

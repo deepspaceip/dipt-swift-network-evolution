@@ -22,6 +22,12 @@ internal import DequeModule
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -50,6 +56,9 @@ struct PacketContainerEntry: ~Copyable, NetworkComparable {
 struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
     struct InnerState: ~Copyable, PrefixedLoggable {
         var log: LogPrefixer
+        /// The packet number space this state tracks. Packet numbers are only comparable within one
+        /// space, so a packet belongs here only if it was built for this space.
+        let packetNumberSpace: PacketNumberSpace
         var ackElicitingPacketsInFlight = 0
         var timeOfLastSentAckElicitingPacket = NetworkClock.Instant.zero
         var largestSentPacketNumber = PacketNumber.none
@@ -57,6 +66,8 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         var lossTime = NetworkClock.Instant.zero
         var currentAckBitstring = AckBitstring()
         var prevAckBitstring = AckBitstring()
+        // Reused storage for the XOR of the two bitstrings above.
+        var ackXorScratch = [UInt64]()
         var largerPacketCount = 0
 
         // Persistent Congestion Detection Variables
@@ -77,8 +88,23 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         // Entries are always added in order of packet number (larger numbers appended to the end)
         var outstandingPackets = NetworkUniqueDeque<PacketContainerEntry>(minimumCapacity: 10)
 
+        // Number of entries in `outstandingPackets` that have been declared lost. Lost packets
+        // stay for at least one RTT, until the next ACK that newly acknowledges something, so
+        // that a late ACK for one can be recognized as a spurious loss.
+        var lostPacketCount = 0
+
+        // Whether any packet is still awaiting acknowledgment.
         var hasOutstandingPackets: Bool {
-            !outstandingPackets.isEmpty
+            outstandingPackets.count > lostPacketCount
+        }
+
+        // The number of the oldest packet that is still awaiting acknowledgment and hasn't
+        // been declared lost.
+        var oldestUnlostPacketNumber: PacketNumber? {
+            for index in 0..<outstandingPackets.count where outstandingPackets[index].lostTime == .zero {
+                return outstandingPackets[index].packet.number
+            }
+            return nil
         }
 
         mutating func iterateSentPacketEntries(_ access: (inout PacketContainerEntry) -> Bool) {
@@ -97,24 +123,61 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             outstandingPackets.append(PacketContainerEntry(packet, sentTime: sentTime))
         }
 
+        /// Finds the index of `packetNumber` in `outstandingPackets`, or `nil`.
+        ///
+        /// Entries are sorted by packet number but sparse — acknowledged and
+        /// retransmitted packets are removed from the middle — so index and packet
+        /// number drift apart. The strict ordering still means packet numbers rise
+        /// by at least one per slot, which lets the first and last entries bound
+        /// the search window arithmetically before probing anything else:
+        ///
+        /// - from the front: `index <= frontIndex + (target - frontNumber)`
+        /// - from the back:  `index >= backIndex - (backNumber - target)`
+        ///
+        /// When no packets have been dropped between the two ends, those bounds
+        /// meet on the answer and no binary search runs at all. That covers the
+        /// dominant case of acknowledgements arriving in ascending order. Any gaps
+        /// only widen the window, so the binary search below stays a fallback
+        /// rather than the common path.
         @_optimize(speed)
         func indexOfPacketNumber(_ packetNumber: PacketNumber) -> Int? {
-            guard !outstandingPackets.isEmpty else { return nil }
-            var left = 0
-            var right = outstandingPackets.count - 1
+            let entryCount = outstandingPackets.count
+            guard entryCount > 0 else { return nil }
+
+            let target = packetNumber.value
+
+            // Front entry: the overwhelmingly common lookup, since packets are
+            // acknowledged oldest-first.
+            let frontNumber = outstandingPackets[0].packet.number.value
+            if frontNumber == target { return 0 }
+            if frontNumber > target { return nil }
+
+            var right = entryCount &- 1
+            let backNumber = outstandingPackets[right].packet.number.value
+            if backNumber == target { return right }
+            if backNumber < target { return nil }
+
+            // Both ends are strictly inside the range now, so narrow the window
+            // using the density bounds described above.
+            var left = 1
+            let fromFront = target &- frontNumber
+            if fromFront < Int64(right) {
+                right = Int(fromFront)
+            }
+            let fromBack = backNumber &- target
+            if fromBack < Int64(entryCount &- 1 &- left) {
+                left = entryCount &- 1 &- Int(fromBack)
+            }
+
             while left <= right {
-                let middle = left + (right - left) / 2
-                let middlePacketNumber = outstandingPackets[middle].packet.number
-                if outstandingPackets[left].packet.number == packetNumber {
-                    return left
-                } else if outstandingPackets[right].packet.number == packetNumber {
-                    return right
-                } else if middlePacketNumber == packetNumber {
+                let middle = left &+ (right &- left) / 2
+                let middleNumber = outstandingPackets[middle].packet.number.value
+                if middleNumber == target {
                     return middle
-                } else if middlePacketNumber < packetNumber {
-                    left = middle + 1
+                } else if middleNumber < target {
+                    left = middle &+ 1
                 } else {
-                    right = middle - 1
+                    right = middle &- 1
                 }
             }
             return nil
@@ -123,13 +186,43 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         @_optimize(speed)
         mutating func removeSentPacket(_ packetNumber: PacketNumber) -> PacketContainerEntry? {
             if let index = indexOfPacketNumber(packetNumber) {
-                let removedEntry = outstandingPackets.remove(at: index)
-                if removedEntry.packet.largerPacket, largerPacketCount > 0 {
-                    largerPacketCount -= 1
-                }
-                return removedEntry
+                return removeSentPacket(at: index)
             }
             return nil
+        }
+
+        @_optimize(speed)
+        mutating func removeSentPacket(at index: Int) -> PacketContainerEntry {
+            // `remove(at:)` is O(count) and runs the full gap-closing analysis
+            // even when there is nothing to shift. Acknowledgements arrive
+            // oldest-first, so the front case dominates; `removeFirst()` is
+            // documented O(1) and just advances the head slot.
+            let removedEntry =
+                index == 0
+                ? outstandingPackets.removeFirst()
+                : outstandingPackets.remove(at: index)
+            if removedEntry.packet.largerPacket, largerPacketCount > 0 {
+                largerPacketCount &-= 1
+            }
+            if removedEntry.lostTime != .zero, lostPacketCount > 0 {
+                lostPacketCount &-= 1
+            }
+            return removedEntry
+        }
+
+        // Keeps a packet that was declared lost after its contents have been queued for
+        // retransmission. Its frames now belong to the retransmission, so they are cleared to
+        // keep a late ACK for this packet from acknowledging them a second time.
+        mutating func retainLostPacket(_ packetNumber: PacketNumber) {
+            guard let index = indexOfPacketNumber(packetNumber) else { return }
+            // A lost packet no longer counts as a large packet in flight for PMTUD.
+            if outstandingPackets[index].packet.largerPacket {
+                outstandingPackets[index].packet.largerPacket = false
+                if largerPacketCount > 0 {
+                    largerPacketCount &-= 1
+                }
+            }
+            outstandingPackets[index].packet.transmittedItems = TransmittedItems()
         }
 
         func findSentPacketEntry<R>(index: Int, access: (borrowing PacketContainerEntry) -> R) -> R {
@@ -155,22 +248,34 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         }
 
         mutating func reset(connection: QUICConnection?) {
+            reset(connection: connection) { (pathID: MultiplexingPathIdentifier, bytes: Int) in
+                connection?.refundCongestionControlCharge(bytes: bytes, on: pathID)
+            }
+        }
+
+        /// Resets the state, handing each discarded in-flight packet to `refund` to be taken out of the congestion
+        /// control of the path it was sent on.
+        mutating func reset(
+            connection: QUICConnection?,
+            refund: (_ pathID: MultiplexingPathIdentifier, _ bytes: Int) -> Void
+        ) {
             iterateSentPacketEntries { entry in
                 guard entry.packet.isInFlightEligible, entry.lostTime == .zero else {
                     return true
                 }
 
-                let pathID = entry.packet.sentPath
-                guard let path = connection?.path(for: pathID) else {
+                let sentPathID = entry.packet.sentPath
+                guard let connection, sentPathID != .none else {
                     return true
                 }
 
                 let sentLength = entry.packet.totalLength
-                connection?.log.datapath("Discarding packet of length \(sentLength)")
-                path.congestionControlPacketDiscarded(bytesSent: sentLength, qlog: connection?.qLog)
+                connection.log.datapath("Discarding packet of length \(sentLength)")
+                refund(sentPathID, sentLength)
                 return true
             }
             outstandingPackets.removeAll()
+            lostPacketCount = 0
             ackElicitingPacketsInFlight = 0
             timeOfLastSentAckElicitingPacket = .zero
             largestSentPacketNumber = PacketNumber.none
@@ -196,41 +301,46 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             timeThreshold = Constants.timeReorderThreshold
         }
 
+        // `largestLostSentTime` must be the sent time of the largest packet in the loss batch
+        // being reported. Congestion control compares it to the start of its recovery period, so
+        // passing a time from an earlier batch can hide a new congestion event.
         func notifyLossToPath(
             packetNumber: PacketNumber,
-            pathID: MultiplexingPathIdentifier,
+            sentPathID: MultiplexingPathIdentifier,
             bytesLost: Int,
+            largestLostSentTime: NetworkClock.Instant,
             connection: QUICConnection
         ) -> Bool {
-            guard let path = connection.path(for: pathID) else {
+            log.datapath(
+                "In-flight bytes declared lost on path \(sentPathID), largest lost packet \(packetNumber) was sent at \(largestLostSentTime)"
+            )
+            guard
+                let reducedCongestionWindow = connection.withPath(
+                    sentPathID,
+                    { (path: inout QUICPath) -> Bool in
+                        path.congestionControlPacketsLost(
+                            bytesLost: bytesLost,
+                            largestLostSentTime: largestLostSentTime,
+                            mss: path.mss,
+                            smoothedRTT: path.rtt.smoothedRTT
+                        )
+                    }
+                )
+            else {
                 return false
             }
-            var reducedCongestionWindow: Bool = false
-            log.datapath(
-                "In-flight bytes declared lost on path \(pathID), largest lost packet \(largestLostPacketNumber) was sent at \(largestLostSentTime)"
-            )
-            reducedCongestionWindow = path.congestionControlPacketsLost(
-                bytesLost: bytesLost,
-                largestLostSentTime: largestLostSentTime,
-                mss: path.mss,
-                smoothedRTT: path.rtt.smoothedRTT
-            )
             if reducedCongestionWindow {
                 log.datapath(
-                    "\(packetNumber) detected lost on path \(pathID) and caused congestion window reduction"
+                    "\(packetNumber) detected lost on path \(sentPathID) and caused congestion window reduction"
                 )
             }
             return reducedCongestionWindow
         }
 
         mutating func updateCongestionOnPath(
-            _ pathID: MultiplexingPathIdentifier,
+            _ sentPathID: MultiplexingPathIdentifier,
             connection: QUICConnection
         ) {
-            guard let path = connection.path(for: pathID) else {
-                return
-            }
-
             //
             // Collapse congestion window if in persistent congestion.
             //
@@ -255,112 +365,210 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             // space.
             //
 
-            if Recovery.inPersistentCongestion(
-                rtt: path.rtt,
-                largestTime: largestLostSentTime,
-                smallestTime: smallestLostSentTime
-            ) {
-                log.datapath(
-                    "Persistent congestion detected on path \(path.identifier), setting congestion window to minimum"
-                )
-                path.congestionControlPersistentCongestion(mss: path.mss, qlog: nil)
-                log.datapath(
-                    "Congestion window of path \(path.identifier) is now \(path.congestionControlWindow)"
-                )
-                if path.pacer.enabled {
-                    path.resetPacer()
-                }
+            let largestLostSentTime = self.largestLostSentTime
+            let smallestLostSentTime = self.smallestLostSentTime
+            let log = self.log
+            let inPersistentCongestion =
+                connection.withPath(sentPathID) { (path: inout QUICPath) -> Bool in
+                    guard
+                        Recovery.inPersistentCongestion(
+                            rtt: path.rtt,
+                            largestTime: largestLostSentTime,
+                            smallestTime: smallestLostSentTime
+                        )
+                    else {
+                        return false
+                    }
+                    log.datapath(
+                        "Persistent congestion detected on path \(path.pathIdentifier), setting congestion window to minimum"
+                    )
+                    path.congestionControlPersistentCongestion(mss: path.mss, qlog: nil)
+                    log.datapath(
+                        "Congestion window of path \(path.pathIdentifier) is now \(path.congestionControlWindow)"
+                    )
+                    if path.pacer.enabled {
+                        path.resetPacer()
+                    }
+                    // Endpoints SHOULD set the minRTT to the newest RTT sample after persistent congestion is established.
+                    path.rtt.minRTT = path.rtt.latestRTT
+                    return true
+                } ?? false
+            if inPersistentCongestion {
                 // Reset the smallest lost sent time.
-                smallestLostSentTime = NetworkClock.Instant.maximum
-                // Endpoints SHOULD set the minRTT to the newest RTT sample after persistent congestion is established.
-                path.rtt.minRTT = path.rtt.latestRTT
+                self.smallestLostSentTime = NetworkClock.Instant.maximum
             }
         }
 
+        // Reports the lost packets to the path each of them was sent on.
         mutating func declarePacketLost(
             _ lostPackets: [PacketIdentifier],
             connection: QUICConnection
         ) {
             // We assume that the packets are in packet-number order. Verify that
             // the sent time of each packet is after that of the earlier packet.
-            var totalLength: Int = 0
-            let lostPacketCount = lostPackets.count
-            for lostPacketIndex in 0..<lostPacketCount {
-                let isLastPacket = (lostPacketIndex == (lostPacketCount - 1))
-                let lostPacketIdentifier = lostPackets[lostPacketIndex]
-                var reducedCongestionWindow = false
-                var smallestLostSentTime = self.smallestLostSentTime
-                var largestLostSentTime = self.largestLostSentTime
-                var largestLostPacketNumber = self.largestLostPacketNumber
-                var pathID: MultiplexingPathIdentifier = .none
+            var totalLength = 0
+            var previousSentPathID: MultiplexingPathIdentifier = .none
+            var lastPacketNumber = PacketNumber.none
 
-                findSentPacketEntry(packetNumber: lostPacketIdentifier.number) { entry in
+            for lostPacketIdentifier in lostPackets {
+                var sentPathID: MultiplexingPathIdentifier = .none
+                var sentTime: NetworkClock.Instant = .zero
+                var isPmtudProbe = false
+                var packetLength = 0
+
+                let found = findSentPacketEntry(packetNumber: lostPacketIdentifier.number) { entry in
+                    sentPathID = entry.packet.sentPath
+                    sentTime = entry.sentTime
+                    isPmtudProbe = entry.packet.transmittedItems.pmtudProbeMSS != nil
                     if entry.packet.isInFlightEligible {
-                        totalLength += entry.packet.totalLength
+                        packetLength = entry.packet.totalLength
                     }
 
-                    if entry.packet.isECNValidationPacket, let path = connection.path(for: entry.packet.sentPath) {
-                        path.ecnState?.validationPacketLost()
+                    if entry.packet.isECNValidationPacket {
+                        _ = connection.withPath(sentPathID) { (path: inout QUICPath) in
+                            path.ecnState.validationPacketLost()
+                        }
                     }
 
-                    if largestLostPacketNumber + 1 != entry.packet.number {
-                        // Not a continuous loss, reset sent times.
-                        smallestLostSentTime = entry.sentTime
-                    } else {
-                        smallestLostSentTime = min(
-                            smallestLostSentTime,
-                            entry.sentTime
-                        )
-                    }
-
-                    if _slowPath(largestLostSentTime > entry.sentTime) {
-                        connection.log.fault("Later packets should always be sent later")
-                    }
-                    largestLostSentTime = entry.sentTime
-                    largestLostPacketNumber = entry.packet.number
-
-                    if _slowPath(largestLostSentTime < smallestLostSentTime) {
-                        connection.log.fault("Later packets should have later sent time")
-                    }
                     Recovery.logPacketLost(
                         packet: entry.packet,
                         trigger: .reordering,
                         connection: connection
                     )
+                }
+                guard found else { continue }
 
-                    if isLastPacket {
-                        reducedCongestionWindow = notifyLossToPath(
-                            packetNumber: entry.packet.number,
-                            pathID: entry.packet.sentPath,
+                // If the path is now different, stop counting totalLength.
+                if sentPathID != previousSentPathID {
+                    if previousSentPathID != .none {
+                        let reducedCongestionWindow = notifyLossToPath(
+                            packetNumber: lastPacketNumber,
+                            sentPathID: previousSentPathID,
                             bytesLost: totalLength,
+                            largestLostSentTime: largestLostSentTime,
                             connection: connection
                         )
-                        pathID = entry.packet.sentPath
+                        if reducedCongestionWindow {
+                            modifySentPacketEntry(packetNumber: lastPacketNumber) { entry in
+                                entry.reducedCongestionWindow = true
+                            }
+                        }
+                        updateCongestionOnPath(previousSentPathID, connection: connection)
                     }
+                    totalLength = 0
                 }
 
-                self.smallestLostSentTime = smallestLostSentTime
-                self.largestLostSentTime = largestLostSentTime
-                self.largestLostPacketNumber = largestLostPacketNumber
+                totalLength += packetLength
+                previousSentPathID = sentPathID
+                lastPacketNumber = lostPacketIdentifier.number
 
-                if reducedCongestionWindow, let lastPacketIdentifier = lostPackets.last {
-                    modifySentPacketEntry(packetNumber: lastPacketIdentifier.number) { entry in
+                // The loss of a PMTUD probe is not a reliable signal of congestion (RFC 9000
+                // section 14.4), so a probe does not update the persistent congestion
+                // detection variables.
+                if isPmtudProbe {
+                    continue
+                }
+
+                if largestLostPacketNumber + 1 != lostPacketIdentifier.number {
+                    // Not a continuous loss, reset sent times.
+                    smallestLostSentTime = sentTime
+                } else {
+                    smallestLostSentTime = min(
+                        smallestLostSentTime,
+                        sentTime
+                    )
+                }
+
+                if _slowPath(largestLostSentTime > sentTime) {
+                    connection.log.fault("Later packets should always be sent later")
+                }
+                largestLostSentTime = sentTime
+                largestLostPacketNumber = lostPacketIdentifier.number
+
+                if _slowPath(largestLostSentTime < smallestLostSentTime) {
+                    connection.log.fault("Later packets should have later sent time")
+                }
+            }
+
+            // Report the final run of lost packets to the path it was sent on.
+            if previousSentPathID != .none {
+                let reducedCongestionWindow = notifyLossToPath(
+                    packetNumber: lastPacketNumber,
+                    sentPathID: previousSentPathID,
+                    bytesLost: totalLength,
+                    largestLostSentTime: largestLostSentTime,
+                    connection: connection
+                )
+                if reducedCongestionWindow {
+                    modifySentPacketEntry(packetNumber: lastPacketNumber) { entry in
                         entry.reducedCongestionWindow = true
                     }
                 }
-
-                updateCongestionOnPath(pathID, connection: connection)
+                updateCongestionOnPath(previousSentPathID, connection: connection)
             }
         }
 
+        /// Bytes acked on one path during an ACK frame, reported to its congestion controller in one
+        /// call instead of one per packet. The path is the one the ACK arrived on; packets sent on
+        /// any other path are not added, see `packetAcked`.
+        struct AckedBytesBatch {
+            let pathID: MultiplexingPathIdentifier
+            private var recoveryStartTime: NetworkClock.Instant
+            private var bytesAcked = 0
+            private var creditedBytes = 0
+
+            init(pathID: MultiplexingPathIdentifier, connection: QUICConnection) {
+                self.pathID = pathID
+                self.recoveryStartTime = .zero
+                refreshRecoveryStartTime(connection: connection)
+            }
+
+            /// Whether a packet grows the window depends on its sent time against the recovery start
+            /// time. A spurious-loss undo can change that time mid-ACK, so it is read again after one
+            /// (`refreshRecoveryStartTime`), rather than from the path for every packet.
+            mutating func add(bytes: Int, sentTime: NetworkClock.Instant) {
+                bytesAcked += bytes
+                if sentTime > recoveryStartTime {
+                    creditedBytes += bytes
+                }
+            }
+
+            mutating func refreshRecoveryStartTime(connection: QUICConnection) {
+                recoveryStartTime =
+                    connection.withPath(pathID) { (path: inout QUICPath) in path.congestionControlRecoveryStartTime }
+                    ?? recoveryStartTime
+            }
+
+            /// Must run before anything that can read or change the controller mid-ACK, and before
+            /// the ACK bracket closes.
+            mutating func flush(connection: QUICConnection) {
+                guard bytesAcked != 0 || creditedBytes != 0 else { return }
+                let bytesAcked = self.bytesAcked
+                let creditedBytes = self.creditedBytes
+                _ = connection.withPath(pathID) { (path: inout QUICPath) in
+                    path.congestionControlPacketsAcked(bytesAcked: bytesAcked, creditedBytes: creditedBytes)
+                }
+                self.bytesAcked = 0
+                self.creditedBytes = 0
+            }
+        }
+
+        // The path the packet was sent on may have been torn down since, for example after a migration.
+        // The packet is still retired, but there is no path to credit.
         mutating func packetAcked(
-            sentPath: QUICPath,
+            sentPath sentPathID: MultiplexingPathIdentifier,
             sentEntry: borrowing PacketContainerEntry,
-            connection: QUICConnection
+            ackedBytes: inout AckedBytesBatch,
+            connection: QUICConnection,
+            in eventContext: inout NetworkContext.EventContext
         ) {
             if sentEntry.lostTime == .zero && sentEntry.packet.isInFlightEligible {
                 if sentEntry.packet.isAckEliciting {
-                    ackElicitingPacketsInFlight -= 1
+                    if ackElicitingPacketsInFlight > 0 {
+                        ackElicitingPacketsInFlight -= 1
+                    } else {
+                        log.fault("Cannot decrement ackElicitingPacketsInFlight below zero")
+                    }
                     let number = sentEntry.packet.number
                     log.datapath(
                         "Ack eliciting packet \(number) acked, decrementing ackElicitingPacketsInFlight to: \(ackElicitingPacketsInFlight)"
@@ -375,10 +583,22 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
 
                     log.datapath("Non-Ack eliciting packet \(number) acked")
                 }
-                sentPath.congestionControlPacketsAcked(
-                    bytesAcked: sentEntry.packet.isInFlightEligible ? sentEntry.packet.totalLength : 0,
-                    sentTime: sentEntry.sentTime
-                )
+                let bytes = sentEntry.packet.isInFlightEligible ? sentEntry.packet.totalLength : 0
+                if sentPathID == ackedBytes.pathID {
+                    ackedBytes.add(bytes: bytes, sentTime: sentEntry.sentTime)
+                } else {
+                    // An ACK is expected to cover only packets sent on the path it arrived on. If
+                    // that ever changes, credit the other path directly and continue on.
+                    let sentTime = sentEntry.sentTime
+                    _ = connection.withPath(sentPathID) { (sentPath: inout QUICPath) in
+                        sentPath.congestionControlPacketsAcked(bytesAcked: bytes, sentTime: sentTime)
+                    }
+                }
+            }
+
+            // A PMTUD probe ack checks congestion control, so it has to see the bytes already acked.
+            if sentEntry.packet.transmittedItems.pmtudProbeMSS != nil {
+                ackedBytes.flush(connection: connection)
             }
 
             // Acknowledge the data sent with the packet
@@ -386,7 +606,8 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                 sentEntry.packet,
                 packetNumber: sentEntry.packet.number,
                 packetNumberSpace: sentEntry.packet.numberSpace,
-                sentPath: sentPath
+                sentPath: sentPathID,
+                in: &eventContext
             )
         }
 
@@ -397,7 +618,6 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             ackedTime: NetworkClock.Instant,
             sRTT: NetworkDuration,
             latestRTT: NetworkDuration,
-            path: QUICPath,
             connection: QUICConnection
         ) {
             if Recovery.adaptiveTimeThreshold {
@@ -432,8 +652,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         }
 
         private mutating func findNewlyAckedPackets(
-            ackFrame: FrameAck,
-            path: QUICPath
+            ackFrame: borrowing FrameAck
         ) -> AckBitstringSequence {
             var oldestSentPacketNumber: PacketNumber? = nil
             if !outstandingPackets.isEmpty {
@@ -460,21 +679,24 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             return prevAckBitstring.xor(
                 other: &currentAckBitstring,
                 firstPN: oldestSentPacketNumber,
-                lastPN: ackFrame.largest
+                lastPN: ackFrame.largest,
+                scratch: &ackXorScratch
             )
         }
 
-        @inline(__always)
+        @inline(always)
         mutating func findNewlyAckedPackets(
-            ackFrame: FrameAck,
-            path: QUICPath,
+            ackFrame: borrowing FrameAck,
+            pathID: MultiplexingPathIdentifier,
             now: NetworkClock.Instant,
-            connection: QUICConnection
+            connection: QUICConnection,
+            in eventContext: inout NetworkContext.EventContext
         ) -> Bool {
             let packetNumberSpace = ackFrame.packetNumberSpace
             var newlyECTAcked: UInt64 = 0
+            var ackedBytes = AckedBytesBatch(pathID: pathID, connection: connection)
 
-            let newlyAckedPacketNumbers = findNewlyAckedPackets(ackFrame: ackFrame, path: path)
+            let newlyAckedPacketNumbers = findNewlyAckedPackets(ackFrame: ackFrame)
 
             for newlyAckedPacketNumber in newlyAckedPacketNumbers {
                 let ackedEntry = removeSentPacket(newlyAckedPacketNumber)
@@ -489,34 +711,50 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                     newlyECTAcked += 1
                 }
 
-                guard let sentPath = connection.path(for: ackedEntry.packet.sentPath) else {
-                    continue
-                }
-
-                if ackedEntry.lostTime != .zero {
-                    let sRTT = sentPath.rtt.smoothedRTT
-                    let latestRTT = sentPath.rtt.latestRTT
+                let sentPathID = ackedEntry.packet.sentPath
+                if ackedEntry.lostTime != .zero,
+                    let (sRTT, latestRTT) = connection.withPath(
+                        sentPathID,
+                        { (sentPath: inout QUICPath) in (sentPath.rtt.smoothedRTT, sentPath.rtt.latestRTT) }
+                    )
+                {
+                    connection.stats.increment(.txSpuriousLostPackets)
+                    let lostPacketNumber = ackedEntry.packet.number
+                    log.datapath(
+                        "Packet \(lostPacketNumber) was acknowledged after being declared lost (spurious loss)"
+                    )
                     spuriousLoss(
-                        packetNumber: ackedEntry.packet.number,
+                        packetNumber: lostPacketNumber,
                         packetNumberSpace: packetNumberSpace,
                         packetSentTime: ackedEntry.sentTime,
                         ackedTime: now,
                         sRTT: sRTT,
                         latestRTT: latestRTT,
-                        path: path,
                         connection: connection
                     )
                     if ackedEntry.reducedCongestionWindow {
-                        path.congestionControlSpuriousRetransmit(qlog: connection.qLog)
+                        log.datapath(
+                            "Spurious loss of \(lostPacketNumber) undoes the congestion window reduction on path \(sentPathID)"
+                        )
+                        // The undo restores the recovery start time that later packets are judged by.
+                        ackedBytes.flush(connection: connection)
+                        let qLog = connection.qLog
+                        _ = connection.withPath(sentPathID) { (sentPath: inout QUICPath) in
+                            sentPath.congestionControlSpuriousRetransmit(qlog: qLog)
+                        }
+                        ackedBytes.refreshRecoveryStartTime(connection: connection)
                     }
                 }
 
                 packetAcked(
-                    sentPath: sentPath,
+                    sentPath: sentPathID,
                     sentEntry: ackedEntry,
-                    connection: connection
+                    ackedBytes: &ackedBytes,
+                    connection: connection,
+                    in: &eventContext
                 )
             }
+            ackedBytes.flush(connection: connection)
 
             // Process ECN after packet_acked.
             // Update the total acked packets that were sent with ECT
@@ -532,50 +770,61 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             }
 
             let ceCount =
-                path.ecnState?.validateAck(
-                    ecn: connection.ecn,
-                    frame: ackFrame,
-                    previousLargestAcked: previousLargestAcked,
-                    newlyAckedECNPackets: newlyECTAcked
-                ) ?? 0
+                connection.withPath(pathID) { (path: inout QUICPath) -> Int in
+                    path.ecnState.validateAck(
+                        ecn: connection.ecn,
+                        frame: ackFrame,
+                        previousLargestAcked: previousLargestAcked,
+                        newlyAckedECNPackets: newlyECTAcked
+                    )
+                } ?? 0
             connection.stats.increment(
                 .ecnCapablePacketsAcknowledged,
                 by: Int(newlyECTAcked)
             )
             connection.stats.increment(.ecnCapablePacketsMarked, by: ceCount)
             // Process ECN only after we reach capable
-            if path.ecnState?.state == .capable {
-                if packetNumberSpace == .applicationData {
-                    log.fault("We got validated before applicationData")
-                }
-                // Process ECN only if there are any newly ACKed ECT packets
-                if newlyECTAcked > 0 {
-                    let sRTT = path.rtt.smoothedRTT
-                    path.congestionControlProcessECN(
-                        ceCount: ceCount,
-                        packetsAcked: totalEctAcked,
-                        largestSentPN: largestSentPacketNumber.value,
-                        largestAckedPN: largestAckedPacketNumber.value,
-                        largestAckedSentTime: largestAckedPNSentTime,
-                        mss: path.mss,
-                        smoothedRTT: sRTT
-                    )
+            let totalEctAcked = self.totalEctAcked
+            let largestSentPacketNumber = self.largestSentPacketNumber
+            let largestAckedPNSentTime = self.largestAckedPNSentTime
+            let log = self.log
+            _ = connection.withPath(pathID) { (path: inout QUICPath) in
+                if path.ecnState.state == .capable {
+                    if packetNumberSpace == .applicationData {
+                        log.fault("We got validated before applicationData")
+                    }
+                    // Process ECN only if there are any newly ACKed ECT packets
+                    if newlyECTAcked > 0 {
+                        let sRTT = path.rtt.smoothedRTT
+                        path.congestionControlProcessECN(
+                            ceCount: ceCount,
+                            packetsAcked: totalEctAcked,
+                            largestSentPN: largestSentPacketNumber.value,
+                            largestAckedPN: largestAckedPacketNumber.value,
+                            largestAckedSentTime: largestAckedPNSentTime,
+                            mss: path.mss,
+                            smoothedRTT: sRTT
+                        )
+                    }
                 }
             }
             swap(&prevAckBitstring, &currentAckBitstring)
             return true
         }
 
+        /// Tracks `sentPacket`, which must have been built for this state's packet number space.
+        // The path has already been told about the packet and has marked whether it is a large one: the
+        // send that built the packet had the path in hand, so Recovery does not look it up here.
         @_optimize(speed)
-        mutating func sentPacket(
+        mutating func trackSentPacket(
             _ sentPacket: consuming SentPacketRecord,
             time: NetworkClock.Instant,
             connection: QUICConnection
         ) {
-            guard let sentPath = connection.path(for: sentPacket.sentPath) else {
-                log.fault("Sent packet with no valid path")
-                return
-            }
+            assert(
+                sentPacket.numberSpace == self.packetNumberSpace,
+                "A \(sentPacket.numberSpace) packet must not be tracked in the \(self.packetNumberSpace) space"
+            )
             let packetNumberSpace = sentPacket.numberSpace
             let packetNumber = sentPacket.number
             log.datapath("Loss recovery: sent \(packetNumberSpace) \(packetNumber)")
@@ -584,27 +833,28 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                 log.fault(
                     "Should not send \(packetNumber) after \(largestSentPacketNumber)"
                 )
+                // The send that built the packet has already charged the path for it, and nothing will ever
+                // acknowledge or lose it, so take the charge back.
+                if sentPacket.isInFlightEligible {
+                    connection.refundCongestionControlCharge(
+                        bytes: sentPacket.totalLength,
+                        on: sentPacket.sentPath
+                    )
+                }
                 return
             }
 
             largestSentPacketNumber = packetNumber
-            if sentPacket.totalLength > sentPath.minimumMSS,
-                sentPacket.totalLength <= sentPath.mss
-            {
-                sentPacket.largerPacket = true
-            }
             // Remove old non-ack eliciting packets. Currently, non-ack eliciting packets are added only for L4S.
             if connection.isL4SEnabled {
                 removeStalePackets(
                     packetNumberSpace: packetNumberSpace,
-                    path: sentPath,
                     time: time
                 )
             }
             // Save this sent packet in our list of transmitted packets.
             let isInFlightEligible = sentPacket.isInFlightEligible
             let isAckEliciting = sentPacket.isAckEliciting
-            let sentLength = sentPacket.totalLength
 
             // Tracking all in-flight-eligible packets in recovery so their bytes
             // are counted in bytesInFlight and properly decremented on ACK or loss.
@@ -632,7 +882,6 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                     log.datapath("Non-Ack eliciting packet \(packetNumber) sent")
 
                 }
-                sentPath.congestionControlPacketsSent(bytesSent: sentLength, qlog: connection.qLog)
                 Recovery.logAckElicitingPacketsInFlight(
                     packetCount: ackElicitingPacketsInFlight,
                     connection: connection
@@ -642,26 +891,9 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
 
         func removeStalePackets(
             packetNumberSpace: PacketNumberSpace,
-            path: QUICPath?,
             time: NetworkClock.Instant
         ) {
             // To be handled for L4S
-        }
-
-        @discardableResult
-        mutating func recordSentPackets(
-            _ packets: consuming NetworkUniqueDeque<SentPacketRecord>,
-            connection: QUICConnection
-        ) -> Bool {
-            var packets = packets
-            guard !packets.isEmpty else {
-                return false
-            }
-            while !packets.isEmpty {
-                let packet = packets.remove(at: 0)
-                sentPacket(packet, time: connection.now, connection: connection)
-            }
-            return true
         }
     }
 
@@ -692,6 +924,8 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
     var receivedHandshakeAck: Bool = false
     var received1RTTAck: Bool = false
     private(set) var computedTimeout: NetworkDuration = .zero
+    private(set) var firstPTOTimestamp: NetworkClock.Instant?
+    private(set) var ptoLimitReached: Bool = false
 
     static let adaptiveTimeThreshold: Bool = true
     static let adaptivePacketThreshold: Bool = true
@@ -712,12 +946,13 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         self.connection = connection
         self.timerID = timerID
         self.log = logPrefixer
-        self.initialInnerState = InnerState(log: log)
-        self.handshakeInnerState = InnerState(log: log)
-        self.applicationDataInnerState = InnerState(log: log)
+        self.initialInnerState = InnerState(log: log, packetNumberSpace: .initial)
+        self.handshakeInnerState = InnerState(log: log, packetNumberSpace: .handshake)
+        self.applicationDataInnerState = InnerState(log: log, packetNumberSpace: .applicationData)
     }
 
-    fileprivate mutating func sentPacket(
+    /// Records `sentPacket` in the state of the packet number space it was built for.
+    fileprivate mutating func recordSentPacket(
         _ sentPacket: consuming SentPacketRecord,
         time: NetworkClock.Instant,
         connection: QUICConnection
@@ -726,8 +961,34 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         withMutableInnerState(packetNumberSpace: packetNumberSpace, packet: sentPacket) {
             innerState,
             sentPacket in
-            innerState.sentPacket(sentPacket, time: time, connection: connection)
+            innerState.trackSentPacket(sentPacket, time: time, connection: connection)
         }
+    }
+
+    /// Records each packet in the state of the packet number space it was built for, without
+    /// touching the timer. A send builds packets for every space with something pending, not only
+    /// the space that prompted it.
+    private mutating func recordSentPacketsInTheirOwnSpaces(
+        _ packets: consuming NetworkUniqueDeque<SentPacketRecord>,
+        connection: QUICConnection
+    ) {
+        let now = connection.now
+        while let packet = packets.popFirst() {
+            let time = packet.pacedSendTime ?? now
+            recordSentPacket(packet, time: time, connection: connection)
+        }
+    }
+
+    /// Moves `packets` to the end of `collected`, and returns whether there were any.
+    private static func collect(
+        _ packets: consuming NetworkUniqueDeque<SentPacketRecord>,
+        into collected: inout NetworkUniqueDeque<SentPacketRecord>
+    ) -> Bool {
+        let hadPackets = !packets.isEmpty
+        while let packet = packets.popFirst() {
+            collected.append(packet)
+        }
+        return hadPackets
     }
 
     private var inBatch = false
@@ -737,27 +998,39 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         inBatch = true
         shouldResetTimer = false
     }
-    mutating func endBatch(connection: QUICConnection) {
+
+    // Asks for the timer to be set again when the current batch ends.
+    mutating func requestTimerReset() {
+        shouldResetTimer = true
+    }
+
+    mutating func endBatch(
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         inBatch = false
         if shouldResetTimer {
             shouldResetTimer = false
-            resetTimer(connection: connection)
+            resetTimer(now: connection.now, connection: connection, in: &eventContext)
         }
     }
 
+    // Note: drains 'sentPackets', leaving the caller's storage empty and reusable.
+    @_optimize(speed)
     mutating func recordSentPackets(
-        _ sentPackets: consuming NetworkUniqueDeque<SentPacketRecord>,
-        connection: QUICConnection
+        _ sentPackets: inout NetworkUniqueDeque<SentPacketRecord>,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
     ) {
-        var sentPackets = sentPackets
-        while !sentPackets.isEmpty {
-            let packet = sentPackets.remove(at: 0)
-            sentPacket(packet, time: connection.now, connection: connection)
+        let now = connection.now
+        while let packet = sentPackets.popFirst() {
+            let time = packet.pacedSendTime ?? now
+            recordSentPacket(packet, time: time, connection: connection)
         }
         if inBatch {
             shouldResetTimer = true
         } else {
-            resetTimer(connection: connection)
+            resetTimer(now: now, connection: connection, in: &eventContext)
         }
     }
 
@@ -827,7 +1100,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
     static func logAckElicitingPacketsInFlight(packetCount: Int, connection: QUICConnection) {
         #if QlogOutput
         if let qLog = connection.qLog {
-            qLog.congestionControlUpdated(packetsInFlight: UInt64(packetCount))
+            qLog.congestionControlUpdated(packetsInFlight: UInt64(packetCount), timestamp: connection.now)
         }
         #endif
     }
@@ -841,7 +1114,8 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         if let qLog = connection.qLog {
             qLog.packetLost(
                 packet,
-                trigger: trigger
+                trigger: trigger,
+                timestamp: connection.now
             )
         }
         #endif
@@ -850,9 +1124,10 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
     mutating func findLostPacketInner(
         pnSpace: PacketNumberSpace,
         timeNow: NetworkClock.Instant,
-        connection: QUICConnection
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
-        connection.applyToAllPaths { path in
+        connection.applyToAllMutablePaths { path in
             let maxRTT = max(path.rtt.latestRTT, path.rtt.smoothedRTT)
             let lossDelay = withImmutableInnerState(packetNumberSpace: pnSpace) {
                 max(Recovery.timerGranularity, maxRTT + (maxRTT >> $0.timeThreshold))
@@ -882,8 +1157,11 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
 
                 var lostPacketSentTime: NetworkClock.Instant
                 var pathLossDelay: NetworkDuration
-                if let path = connection.path(for: entry.packet.sentPath) {
-                    pathLossDelay = path.recoveryState.lossDelay
+                if let lossDelay = connection.withPath(
+                    entry.packet.sentPath,
+                    { (path: inout QUICPath) in path.recoveryState.lossDelay }
+                ) {
+                    pathLossDelay = lossDelay
                     lostPacketSentTime = timeNow - pathLossDelay
                 } else {
                     // We lost the path where this packet was
@@ -904,11 +1182,16 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                     if entry.packet.ectMarked {
                         connection.stats.increment(.ecnCapablePacketsLost)
                     }
-                    // Defer removing from sent_packet up to 1 RTT
-                    // and set the lost time.
+                    // Defer removing from sent_packet for at least one
+                    // RTT and set the lost time.
+                    // See `retransmitPackets` and `removeLostPackets`.
                     entry.lostTime = timeNow
                     if entry.packet.isAckEliciting {
-                        ackElicitingPacketsInFlight -= 1
+                        if ackElicitingPacketsInFlight > 0 {
+                            ackElicitingPacketsInFlight -= 1
+                        } else {
+                            connection.log.fault("Cannot decrement ackElicitingPacketsInFlight below zero")
+                        }
                     }
                     lostPackets.append(entry.packet.identifier)
                     Recovery.logAckElicitingPacketsInFlight(
@@ -928,6 +1211,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             }
             innerState.ackElicitingPacketsInFlight = ackElicitingPacketsInFlight
             innerState.lossTime = lossTime
+            innerState.lostPacketCount += lostPackets.count
         }
 
         if !lostPackets.isEmpty {
@@ -935,7 +1219,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             withMutableInnerState(packetNumberSpace: pnSpace) { innerState in
                 innerState.declarePacketLost(lostPackets, connection: connection)
             }
-            retransmitPackets(lostPackets, connection: connection)
+            retransmitPackets(lostPackets, connection: connection, in: &eventContext)
             lostPacket = true
         }
         return lostPacket
@@ -943,70 +1227,96 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
 
     mutating func retransmitPackets(
         _ lostPackets: [PacketIdentifier],
-        connection: QUICConnection
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
     ) {
         for identifier in lostPackets {
             var discardInitialRecoveryState = false
+            var sentPackets = NetworkUniqueDeque<SentPacketRecord>()
             withMutableInnerState(packetNumberSpace: identifier.space) {
                 innerState in
-                guard let entry = innerState.removeSentPacket(identifier.number) else {
+                // The lost packet stays in `outstandingPackets` (see `removeLostPackets`), so a
+                // late ACK for it is still recognized as a spurious loss.
+                let found = innerState.findSentPacketEntry(packetNumber: identifier.number) { entry in
+                    sentPackets = connection.retransmitPacket(
+                        entry.packet,
+                        discardInitialRecoveryState: &discardInitialRecoveryState,
+                        in: &eventContext
+                    )
+                }
+                guard found else {
                     return
                 }
-                let sentPackets = connection.retransmitPacket(
-                    entry.packet,
-                    discardInitialRecoveryState: &discardInitialRecoveryState
-                )
-                innerState.recordSentPackets(sentPackets, connection: connection)
+                innerState.retainLostPacket(identifier.number)
             }
+            recordSentPacketsInTheirOwnSpaces(sentPackets, connection: connection)
             if discardInitialRecoveryState {
                 self.resetPNSpace(packetNumberSpace: .initial, connection: connection)
-                connection.withCurrentPath {
-                    self.resetPTOCount(path: $0)
+                _ = connection.withCurrentPath { (path: inout QUICPath) in
+                    self.resetPTOCount(path: &path)
                 }
             }
         }
 
         // We may have lost a PMTUD probe, so check if we want to resend it
-        connection.withCurrentPath { path in
-            let sentPackets = path.pmtudState.tryToSend(on: path)
-            recordSentPackets(sentPackets, connection: connection)
-            return
+        resendPMTUDProbeIfNeeded(path: nil, connection: connection, in: &eventContext)
+    }
+
+    // Probing for the path MTU sends packets, so the path is borrowed for work while it does.
+    private mutating func resendPMTUDProbeIfNeeded(
+        path pathID: MultiplexingPathIdentifier?,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        guard let pathID = pathID ?? connection.currentPathID else { return }
+        var sentPackets = NetworkUniqueDeque<SentPacketRecord>()
+        let probed: Void? = connection.withPathWorkFromRecovery(pathID) { (path: inout QUICPath) in
+            path.withPMTUDState { (state: inout PMTUDState, path: inout QUICPath) in
+                state.tryToSend(on: &path, sentPackets: &sentPackets, in: &eventContext)
+            }
         }
+        guard probed != nil else { return }
+        recordSentPackets(&sentPackets, connection: connection, in: &eventContext)
     }
 
     @discardableResult
     mutating func findLostPacket(
         pnSpace: PacketNumberSpace? = nil,
-        path: QUICPath? = nil,
-        timeNow: NetworkClock.Instant = NetworkClock.Instant.now,
-        connection: QUICConnection
+        path: MultiplexingPathIdentifier? = nil,
+        timeNow: NetworkClock.Instant,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
         var packetLost = false
         if let pnSpace {
             packetLost = findLostPacketInner(
                 pnSpace: pnSpace,
                 timeNow: timeNow,
-                connection: connection
+                connection: connection,
+                in: &eventContext
             )
         } else {
             if findLostPacketInner(
                 pnSpace: .initial,
                 timeNow: timeNow,
-                connection: connection
+                connection: connection,
+                in: &eventContext
             ) {
                 packetLost = true
             }
             if findLostPacketInner(
                 pnSpace: .handshake,
                 timeNow: timeNow,
-                connection: connection
+                connection: connection,
+                in: &eventContext
             ) {
                 packetLost = true
             }
             if findLostPacketInner(
                 pnSpace: .applicationData,
                 timeNow: timeNow,
-                connection: connection
+                connection: connection,
+                in: &eventContext
             ) {
                 packetLost = true
             }
@@ -1014,29 +1324,42 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         if packetLost {
             // We may have lost a PMTUD probe, so check if we
             // want to resend it.
-            let path = path ?? connection.currentPath
-            if let path {
-                let sentPackets = path.pmtudState.tryToSend(on: path)
-                recordSentPackets(sentPackets, connection: connection)
-            }
-            connection.sendAllEnqueuedOutboundDatagrams()
+            resendPMTUDProbeIfNeeded(path: path, connection: connection, in: &eventContext)
+            connection.sendAllEnqueuedOutboundDatagrams(in: &eventContext)
         }
         return packetLost
     }
 
-    mutating func removeLostPackets(ackedPath: QUICPath, now: NetworkClock.Instant) {
-        applyToAllInnerStatesMutable { innerState, pnSpace in
+    // Drops packets that were declared lost more than one RTT ago, measured on the path they
+    // were sent on. This only runs from ACK processing, when the ACK newly acknowledges
+    // something, so a lost packet is kept for at least one RTT, until the next ACK.
+    mutating func removeLostPackets(
+        now: NetworkClock.Instant,
+        connection: QUICConnection
+    ) {
+        applyToAllInnerStatesMutable { innerState, _ in
+            // Nothing is ever lost in the common case, so skip the walk.
+            guard innerState.lostPacketCount > 0 else { return }
             var index = 0
             while index < innerState.outstandingPackets.count {
-                let packetNumber = innerState.outstandingPackets[index].packet.number
                 let lostTime = innerState.outstandingPackets[index].lostTime
-                let connection = ackedPath.parentProtocol
-                let largestAckedPacketNumber = connection.largestAckedPacketNumber(space: pnSpace)
-                if lostTime != .zero, packetNumber > largestAckedPacketNumber {
-                    let lostDuration = lostTime.duration(to: now)
-                    if lostDuration > ackedPath.rtt.smoothedRTT {
-                        // Remove packet and don't increment index (so the next loop looks at the new value in this index)
-                        innerState.outstandingPackets.remove(at: index)
+                if lostTime != .zero {
+                    let sentPathID = innerState.outstandingPackets[index].packet.sentPath
+                    let smoothedRTT: NetworkDuration
+                    if let sentPathRTT = connection.withPath(
+                        sentPathID,
+                        { (sentPath: inout QUICPath) in sentPath.rtt.smoothedRTT }
+                    ) {
+                        smoothedRTT = sentPathRTT
+                    } else {
+                        // An ACK can't be matched to a path that is gone, so remove it now.
+                        smoothedRTT = .zero
+                    }
+                    if lostTime.duration(to: now) > smoothedRTT {
+                        _ = innerState.removeSentPacket(at: index)
+                        if innerState.lostPacketCount == 0 {
+                            return
+                        }
                         continue
                     }
                 }
@@ -1076,7 +1399,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
     func getEarliestTime(
         earliestTimeType: EarliestTimeType,
         connection: QUICConnection
-    ) -> (NetworkClock.Instant, PacketNumberSpace) {
+    ) -> (time: NetworkClock.Instant, space: PacketNumberSpace) {
         var earliestTime: NetworkClock.Instant = .zero
         var pnSpace: PacketNumberSpace = .initial
         let handshakeCompleted = connection.state == .connected
@@ -1093,59 +1416,100 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         return (earliestTime, pnSpace)
     }
 
-    func setTimer(delay: NetworkDuration, connection: QUICConnection) {
+    /// The space with ack-eliciting packets in flight whose last ack-eliciting packet was sent earliest.
+    /// RFC 9002 Section 6.2.4 requires the probe in a space that is waiting for an acknowledgment, and
+    /// a space whose packets were all acknowledged has no probe to send. The application data space
+    /// is skipped until the handshake is complete. Returns `nil` when no space is eligible, for example
+    /// when only application data is in flight before the handshake completes.
+    func spaceToProbeWithPacketsInFlight(connection: QUICConnection) -> PacketNumberSpace? {
+        let handshakeCompleted = connection.state == .connected
+        var earliestTime: NetworkClock.Instant = .zero
+        var earliestSpace: PacketNumberSpace?
+        applyToAllInnerStatesImmutable { innerState, packetNumberSpace in
+            guard innerState.ackElicitingPacketsInFlight > 0 else {
+                return
+            }
+            if packetNumberSpace == .applicationData && !handshakeCompleted {
+                return
+            }
+            let sentTime = innerState.timeOfLastSentAckElicitingPacket
+            if earliestSpace == nil || sentTime < earliestTime {
+                earliestTime = sentTime
+                earliestSpace = packetNumberSpace
+            }
+        }
+        return earliestSpace
+    }
+
+    func setTimer(
+        delay: NetworkDuration,
+        now: NetworkClock.Instant,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         guard let timerID = timerID else {
             return
         }
         connection.timer.reschedule(
             identifier: timerID,
             fromNow: delay,
-            timerNow: connection.now
+            timerNow: now,
+            in: &eventContext
         )
         log.datapath("Reset loss recovery timer [T\(timerID)] to \(delay)")
     }
 
-    func resetPTOCount(path: QUICPath) {
+    mutating func resetPTOCount(path: inout QUICPath) {
         path.recoveryState.PTOCount = 0
+        firstPTOTimestamp = nil
         log.datapath("PTO count reset to 0")
     }
 
-    mutating func sendPTO(connection: QUICConnection, path: QUICPath) {
+    mutating func sendPTO(
+        connection: QUICConnection,
+        path: inout QUICPath,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         var sentPTO = false
-        let (_, pnSpace) = getEarliestTime(
-            earliestTimeType: EarliestTimeType.lastSentAckElicitingTime,
-            connection: connection
-        )
-        var hasAckEliciting = false
-        connection.withPendingItems(for: pnSpace) { pendingItems in
-            hasAckEliciting = pendingItems.hasAckElicitingPendingItems
-        }
-        let peerCompletedValidation = peerCompletedValidation(connection: connection)
-        var shouldClearTimer = false
+
         var discardInitialRecoveryState = false
+        // Recording needs the whole `Recovery`, which the loop below holds exclusively, so the packets
+        // every space's probe built are collected here and recorded once it ends.
+        var probePackets = NetworkUniqueDeque<SentPacketRecord>(minimumCapacity: 2)
         applyToAllInnerStatesMutable { innerState, packetNumberSpace in
             let ackElicitingPacketsInFlight = innerState.ackElicitingPacketsInFlight
-            if ackElicitingPacketsInFlight == 0 {
+            guard ackElicitingPacketsInFlight > 0 else {
                 return
             }
+
             connection.log.datapath(
-                "PTO \(path.recoveryState.PTOCount) (\(packetNumberSpace)) fired on path \(path.identifier) with \(ackElicitingPacketsInFlight) ack-eliciting packets in flight"
+                "PTO \(path.recoveryState.PTOCount) (\(packetNumberSpace)) fired on path \(path.pathIdentifier) with \(ackElicitingPacketsInFlight) ack-eliciting packets in flight"
             )
+
+            let hasAckEliciting = connection.withPendingItems(for: packetNumberSpace) {
+                $0.hasAckElicitingPendingItems
+            }
+
             if hasAckEliciting {
                 connection.log.datapath("Sending next frames with new data as PTOs")
-                sentPTO = true
                 let packets = connection.sendFramesFromRecovery(
-                    on: path,
+                    on: &path,
                     ignoreCongestionWindow: true,
-                    discardInitialRecoveryState: &discardInitialRecoveryState
+                    discardInitialRecoveryState: &discardInitialRecoveryState,
+                    in: &eventContext
                 )
-                if !innerState.recordSentPackets(packets, connection: connection) {
+                // Only a collected packet counts as a probe; the pending items may write no payload.
+                if Recovery.collect(packets, into: &probePackets) {
+                    sentPTO = true
+                } else {
                     connection.log.datapath(
                         "Unable to force send PTOs, likely flow-controlled or unavailable"
                     )
                 }
-            } else if ackElicitingPacketsInFlight > 0 {
+
+            } else {
                 connection.log.datapath("Retransmitting two tail-packets as PTO")
+
                 var addedPackets = 0
                 let packetCount = innerState.outstandingPackets.count
                 for i in 0..<packetCount {
@@ -1155,7 +1519,14 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
 
                     var packets: NetworkUniqueDeque<SentPacketRecord>?
                     var packetIsAckEliciting: Bool?
+                    var packetIsLost = false
                     innerState.findSentPacketEntry(index: i) { entry in
+                        // Its contents were already queued for retransmission when it was
+                        // declared lost.
+                        guard entry.lostTime == .zero else {
+                            packetIsLost = true
+                            return
+                        }
                         Recovery.logPacketLost(
                             packet: entry.packet,
                             trigger: .pto,
@@ -1167,11 +1538,16 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                         }
                         packets = connection.retransmitOnePacketForced(
                             packet: entry.packet,
-                            path: path,
-                            discardInitialRecoveryState: &discardInitialRecoveryState
+                            path: &path,
+                            discardInitialRecoveryState: &discardInitialRecoveryState,
+                            in: &eventContext
                         )
                     }
-                    if let packets, innerState.recordSentPackets(packets, connection: connection) {
+                    if packetIsLost {
+                        continue
+                    }
+
+                    if let packets, Recovery.collect(packets, into: &probePackets) {
                         sentPTO = true
                         addedPackets += 1
                     } else {
@@ -1184,43 +1560,57 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                 }
             }
         }
+        recordSentPacketsInTheirOwnSpaces(probePackets, connection: connection)
 
         if !sentPTO {
-            connection.log.datapath("Sending a PING as PTO")
-            if peerCompletedValidation {
+            if totalAckElicitingPacketsInFlight == 0, peerCompletedValidation(connection: connection) {
+                // Nothing is in flight to probe for, so the state must have changed between arming the
+                // timer and it firing (e.g. the handshake completed and cleared the in-flight packets).
+                // `resetTimer` cancels the timer for this state once we return.
                 connection.log.fault("PTO fired after validation")
-                shouldClearTimer = true
+                return
+            }
+
+            // Send an ack-eliciting probe because either:
+            // - packets are in flight, RFC 9002 Section 6.2.4 requires a probe
+            // - nothing is in flight and the peer has not validated our address, RFC 9002 Section 6.2.2.1
+            // requires an anti-deadlock packet to unblock the server.
+            // The PING is padded when it goes out in an initial packet.
+            connection.log.datapath("Sending a PING as PTO")
+            // With packets in flight the probe goes in the space with the earliest ack-eliciting send time.
+            // With none in flight, or none in an eligible space (RFC 9002 Section 6.2.2.1), a client sends a
+            // Handshake packet if it has Handshake keys, and otherwise a padded Initial packet.
+            let packetNumberSpace: PacketNumberSpace
+            if let spaceWithPacketsInFlight = spaceToProbeWithPacketsInFlight(connection: connection) {
+                packetNumberSpace = spaceWithPacketsInFlight
+            } else if connection.protector.sealKeyReady(for: .handshake) {
+                packetNumberSpace = .handshake
             } else {
-                // Anti deadlock PING frame (i.e PADDED PING). The PING will be padded when we send an initial packet.
-                let pnSpace =
-                    !connection.receivedHandshakePacket
-                    ? PacketNumberSpace.initial : PacketNumberSpace.applicationData
-                connection.withPendingItems(for: pnSpace) { item in
-                    item.ping = true
-                }
-                sentPTO = true
-                withMutableInnerState(packetNumberSpace: pnSpace) { innerState in
-                    let packets = connection.sendFramesFromRecovery(
-                        on: path,
-                        ignoreCongestionWindow: true,
-                        discardInitialRecoveryState: &discardInitialRecoveryState
-                    )
-                    if !innerState.recordSentPackets(packets, connection: connection) {
-                        connection.log.datapath(
-                            "Unable to force send PTOs, likely flow-controlled or unavailable"
-                        )
-                    }
-                }
+                packetNumberSpace = .initial
             }
+            connection.withPendingItems(for: packetNumberSpace) { item in
+                item.ping = true
+            }
+
+            sentPTO = true
+
+            let packets = connection.sendFramesFromRecovery(
+                on: &path,
+                ignoreCongestionWindow: true,
+                discardInitialRecoveryState: &discardInitialRecoveryState,
+                in: &eventContext
+            )
+            if packets.isEmpty {
+                connection.log.datapath(
+                    "Unable to force send PTOs, likely flow-controlled or unavailable"
+                )
+            }
+            recordSentPacketsInTheirOwnSpaces(packets, connection: connection)
         }
-        if shouldClearTimer {
-            setTimer(delay: .zero, connection: connection)
-        }
+
         if discardInitialRecoveryState {
-            self.resetPNSpace(packetNumberSpace: .initial, connection: connection)
-            connection.withCurrentPath {
-                self.resetPTOCount(path: $0)
-            }
+            self.resetPNSpace(packetNumberSpace: .initial, connection: connection, borrowedPath: &path)
+            self.resetPTOCount(path: &path)
         }
         guard sentPTO else {
             log.error("Could not send PTO")
@@ -1234,7 +1624,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             qLog.recoveryUpdated(
                 ptoCount: UInt64(path.recoveryState.PTOCount),
                 inRecovery: nil,
-                timestamp: .now
+                timestamp: connection.now
             )
         }
         #endif
@@ -1244,15 +1634,24 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             innerState.largerPacketCount > 0
         }
         if hasLargerPacketCount {
-            let sentPackets = path.pmtudState.ptoEvent(
-                on: path,
-                ptoCount: path.recoveryState.PTOCount
-            )
-            recordSentPackets(sentPackets, connection: connection)
+            var sentPackets = NetworkUniqueDeque<SentPacketRecord>()
+            let ptoCount = path.recoveryState.PTOCount
+            path.withPMTUDState { (state: inout PMTUDState, path: inout QUICPath) in
+                state.ptoEvent(
+                    on: &path,
+                    ptoCount: ptoCount,
+                    sentPackets: &sentPackets,
+                    in: &eventContext
+                )
+            }
+            recordSentPackets(&sentPackets, connection: connection, in: &eventContext)
         }
     }
 
-    mutating func timerFired(timeNow: NetworkClock.Instant) {
+    mutating func timerFired(
+        at timeNow: NetworkClock.Instant,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         guard let connection = connection else {
             return
         }
@@ -1262,14 +1661,30 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         )
         if lossTime != .zero {
             log.datapath("Recovery timer fired, finding lost packets")
-            findLostPacket(connection: connection)
+            findLostPacket(timeNow: timeNow, connection: connection, in: &eventContext)
         } else {
             log.datapath("Recovery timer fired, PTO")
-            connection.withCurrentPath { path in
-                sendPTO(connection: connection, path: path)
+            if connection.maxPTODuration > .zero, let firstPTOTimestamp {
+                let ptoDuration = firstPTOTimestamp.duration(to: timeNow)
+                if ptoDuration >= connection.maxPTODuration {
+                    log.error("PTO limit reached after \(ptoDuration), closing connection")
+                    ptoLimitReached = true
+                    return
+                }
+            }
+            firstPTOTimestamp = firstPTOTimestamp ?? timeNow
+            // The PTO sends packets, so the current path is borrowed for work while it does. Sends that waited for
+            // the path are replayed by whoever claimed the send path around the recovery timer.
+            if let currentPathID = connection.currentPathID {
+                let sentPTO: Void? = connection.withPathWorkFromRecovery(currentPathID) { (path: inout QUICPath) in
+                    sendPTO(connection: connection, path: &path, in: &eventContext)
+                }
+                if sentPTO == nil {
+                    connection.log.error("PTO timer fired after the current path was released")
+                }
             }
         }
-        resetTimer(connection: connection)
+        resetTimer(now: timeNow, connection: connection, in: &eventContext)
     }
 
     static func PTOPeriod(
@@ -1309,21 +1724,29 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         guard rtt.hasInitialMeasurement else {
             return false
         }
-        let pto = self.computedPTO(rtt: rtt)
+        // There is no persistent congestion period before a lost packet has updated the sent
+        // times, when `smallestTime` still holds its initial (or post-persistent-congestion
+        // reset) maximum and `largestTime` is zero or stale. Skipping here also keeps the
+        // addition below from overflowing.
+        guard largestTime >= smallestTime else {
+            return false
+        }
+        let pto = Recovery.computedPTO(rtt: rtt)
         return (largestTime >= smallestTime + pto * Constants.persistentCongestionThreshold)
     }
 
-    mutating func resetTimer(connection: QUICConnection) {
-        var ackElicitingPacketsInFlight = 0
+    mutating func resetTimer(
+        now: NetworkClock.Instant,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         // if there are ack eliciting packets on any of the innerStates, the L4S error should not be emitted
-        applyToAllInnerStatesImmutable { innerState, _ in
-            ackElicitingPacketsInFlight += innerState.ackElicitingPacketsInFlight
-        }
-
-        if ackElicitingPacketsInFlight == 0 && peerCompletedValidation(connection: connection) {
+        if totalAckElicitingPacketsInFlight == 0 && peerCompletedValidation(connection: connection) {
             log.datapath("No ack eliciting packets in flight, cancelling timer")
-            setTimer(delay: .zero, connection: connection)
-            connection.withCurrentPath { path in
+            // Nothing is in flight to probe for, so no PTO episode is running.
+            firstPTOTimestamp = nil
+            setTimer(delay: .zero, now: now, connection: connection, in: &eventContext)
+            _ = connection.withCurrentPath { (path: inout QUICPath) in
                 guard path.isValidated else { return }
                 var bytesInFlight: UInt64 = 0
                 bytesInFlight = path.congestionControlBytesInFlight
@@ -1334,14 +1757,13 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                 // as those containing PADDING frames) to bytes_in_flight.
                 if !connection.isL4SEnabled && bytesInFlight != 0 {
                     log.error(
-                        "No ack eliciting outstanding packets, bytesInFlight on path \(path.identifier) is \(bytesInFlight), and not 0"
+                        "No ack eliciting outstanding packets, bytesInFlight on path \(path.pathIdentifier) is \(bytesInFlight), and not 0"
                     )
                 }
             }
             return
         }
         var timeout: NetworkDuration = .zero
-        let now = connection.now
         let (lossTime, _) = getEarliestTime(earliestTimeType: .lossTime, connection: connection)
         if lossTime != .zero {
             // Time threshold loss detection.
@@ -1351,45 +1773,86 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                 // lossTime has already passed
                 timeout = .microseconds(1000)
             }
-            setTimer(delay: timeout, connection: connection)
+            setTimer(delay: timeout, now: now, connection: connection, in: &eventContext)
+        } else if connection.isAtAntiAmplificationLimit(
+            initialPacketsOnly: hasOnlyInitialAckElicitingPacketsInFlight
+        ) {
+            // A PTO sends nothing while the server is at the limit, and packets sent on PTO count against
+            // it, so the timer stays unarmed until the client's datagrams raise the budget.
+            log.debug("Server is at the anti-amplification limit, cancelling timer")
+            // Time spent waiting for the client is not PTO time, so the next PTO starts a new episode
+            // instead of finding the PTO duration limit already spent.
+            firstPTOTimestamp = nil
+            setTimer(delay: .zero, now: now, connection: connection, in: &eventContext)
         } else {
             // Arm PTO
             let (sentTime, pnSpace) = getEarliestTime(
                 earliestTimeType: .lastSentAckElicitingTime,
                 connection: connection
             )
-            // Consider arming the PTO on the current path
-            connection.withCurrentPath { path in
-                if pnSpace == .applicationData && !connection.isHandshakeConfirmed {
-                    log.datapath("Handshake not confirmed, cancelling timer")
-                    setTimer(delay: .zero, connection: connection)
+            // Consider arming the PTO on the current path. A path that is being worked on, in the middle of
+            // a send, is read from what was true when that work began.
+            guard connection.currentPathID != nil else { return }
+            if pnSpace == .applicationData && !connection.isHandshakeConfirmed {
+                log.datapath("Handshake not confirmed, cancelling timer")
+                setTimer(delay: .zero, now: now, connection: connection, in: &eventContext)
+                _ = connection.withCurrentPath { (path: inout QUICPath) in
                     path.recoveryState.PTOPeriod = .zero
-                    return
                 }
-                timeout = Recovery.computedPTO(rtt: path.rtt)
-                timeout = timeout << path.recoveryState.PTOCount
-                path.recoveryState.PTOPeriod = timeout
-                // Check if sentTime has already elapsed
-                if sentTime + timeout > now {
-                    computedTimeout = now.duration(to: sentTime + timeout)
-                } else {
-                    computedTimeout = timeout
-                }
-                log.datapath("Resetting recovery timer to \(computedTimeout)")
-                setTimer(delay: computedTimeout, connection: connection)
+                return
             }
+            let (probeTimeout, ptoCount) =
+                connection.withCurrentPath { (path: inout QUICPath) in
+                    (Recovery.computedPTO(rtt: path.rtt), path.recoveryState.PTOCount)
+                }
+                ?? (connection.currentPathState.probeTimeout, connection.currentPathState.ptoCount)
+            timeout = probeTimeout << ptoCount
+            _ = connection.withCurrentPath { (path: inout QUICPath) in
+                path.recoveryState.PTOPeriod = timeout
+            }
+            // Check if sentTime has already elapsed
+            if sentTime + timeout > now {
+                computedTimeout = now.duration(to: sentTime + timeout)
+            } else {
+                computedTimeout = timeout
+            }
+            // The limit is only checked when the timer fires, so do not let the backoff carry the timer past
+            // it: the connection closes when the limit is reached, not at the first backed-off PTO after it.
+            // A zero delay cancels the timer, so keep the delay at least a timer granularity.
+            if connection.maxPTODuration > .zero, let firstPTOTimestamp {
+                let untilLimit = now.duration(to: firstPTOTimestamp.advanced(by: connection.maxPTODuration))
+                computedTimeout = min(computedTimeout, max(untilLimit, Recovery.timerGranularity))
+            }
+            log.datapath("Resetting recovery timer to \(computedTimeout)")
+            setTimer(delay: computedTimeout, now: now, connection: connection, in: &eventContext)
         }
     }
 
-    mutating func resetAll() {
+    mutating func resetAll(in eventContext: inout NetworkContext.EventContext) {
         let connection = connection
         applyToAllInnerStatesMutable { innerState, _ in
             innerState.reset(connection: connection)
         }
 
         // TODO: Later, instead use a timer on the many-to-many to delay teardown on close
-        self.connection?.timer.stop()
+        self.connection?.timer.stop(in: &eventContext)
         self.connection = nil
+    }
+
+    /// Stops the packets sent on a path that has been torn down from being counted against another path.
+    ///
+    /// A path's identifier is reused as soon as the path is removed, so a packet that still names it would have its
+    /// ack or loss taken out of the congestion control of whichever path is next given the identifier, which never
+    /// counted the packet as in flight.
+    mutating func detachPackets(from pathID: MultiplexingPathIdentifier) {
+        applyToAllInnerStatesMutable { innerState, _ in
+            innerState.iterateSentPacketEntries { entry in
+                if entry.packet.sentPath == pathID {
+                    entry.packet.sentPath = .none
+                }
+                return true
+            }
+        }
     }
 
     var hasOutstandingPackets: Bool {
@@ -1400,6 +1863,22 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             }
         }
         return hasOutstandingPackets
+    }
+
+    // The PTO timer is shared across packet number spaces, so decisions about whether there is
+    // anything left to probe for consider every space.
+    var totalAckElicitingPacketsInFlight: Int {
+        var totalAckElicitingPacketsInFlight = 0
+        applyToAllInnerStatesImmutable { innerState, _ in
+            totalAckElicitingPacketsInFlight += innerState.ackElicitingPacketsInFlight
+        }
+        return totalAckElicitingPacketsInFlight
+    }
+
+    // Whether the only ack-eliciting packets in flight are in the Initial space.
+    var hasOnlyInitialAckElicitingPacketsInFlight: Bool {
+        let total = totalAckElicitingPacketsInFlight
+        return total > 0 && total == initialInnerState.ackElicitingPacketsInFlight
     }
 
     mutating func resetPNSpace(
@@ -1416,10 +1895,35 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         }
     }
 
+    /// Like `resetPNSpace(packetNumberSpace:connection:)`, for a caller that has `borrowedPath` borrowed. No
+    /// other path can be looked up while one is borrowed, so what was sent on that path is refunded directly.
+    mutating func resetPNSpace(
+        packetNumberSpace: PacketNumberSpace,
+        connection: QUICConnection,
+        borrowedPath: inout QUICPath
+    ) {
+        withMutableInnerState(packetNumberSpace: packetNumberSpace) {
+            innerState in
+            let qLog = connection.qLog
+            innerState.reset(connection: connection) { (pathID: MultiplexingPathIdentifier, bytes: Int) in
+                if pathID == borrowedPath.pathIdentifier {
+                    borrowedPath.congestionControlPacketDiscarded(bytesSent: bytes, qlog: qLog)
+                } else {
+                    connection.refundCongestionControlCharge(bytes: bytes, on: pathID)
+                }
+            }
+            Recovery.logAckElicitingPacketsInFlight(
+                packetCount: innerState.ackElicitingPacketsInFlight,
+                connection: connection
+            )
+        }
+    }
+
     mutating func receivedAck(
         ack: consuming FrameAck,
-        ackedPath: QUICPath,
-        connection: QUICConnection
+        ackedPath ackedPathID: MultiplexingPathIdentifier,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
     ) {
         let packetNumberSpace = ack.packetNumberSpace
         if packetNumberSpace == PacketNumberSpace.handshake {
@@ -1427,7 +1931,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         } else if packetNumberSpace == PacketNumberSpace.applicationData {
             received1RTTAck = true
         }
-        ackedPath.congestionControlAckBegin()
+        _ = connection.withPath(ackedPathID) { (ackedPath: inout QUICPath) in ackedPath.congestionControlAckBegin() }
 
         let timeNow = connection.now
         var foundNewlyAckedPackets = false
@@ -1454,26 +1958,35 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             ) { largestAckedEntry in
                 if largestAckedEntry.packet.isAckEliciting {
                     // Then we take a new RTT sample if it is valid
-                    if let sentPath = connection.path(for: largestAckedEntry.packet.sentPath) {
+                    let sentPathID = largestAckedEntry.packet.sentPath
+                    if connection.hasPath(sentPathID) {
                         if ack.packetNumberSpace != PacketNumberSpace.applicationData {
                             innerState.log.datapath("Using ack delay \(ack.delay)")
                             ack.setDelay(0)
                         }
-                        sentPath.rtt.processNewSample(
-                            ackDuration: largestAckedEntry.sentTime.duration(to: timeNow),
-                            packetAckedTime: connection.now,
-                            ackDelay: .microseconds(ack.delay)
-                        )
-                        #if QlogOutput
-                        if let qLog = connection.qLog {
-                            qLog.rttUpdated(
-                                minRTT: sentPath.rtt.minRTT,
-                                smoothedRTT: sentPath.rtt.smoothedRTT,
-                                latestRTT: sentPath.rtt.latestRTT,
-                                rttVariance: sentPath.rtt.RTTVariance
+                        // RFC 9000 Section 19.3: the ACK Delay field is decoded by multiplying it
+                        // by 2 to the power of the peer's ack_delay_exponent.
+                        let ackDuration = largestAckedEntry.sentTime.duration(to: timeNow)
+                        let ackDelay = NetworkDuration.microseconds(ack.delay << connection.ack.remoteDelayExponent)
+                        let qLog = connection.qLog
+                        _ = connection.withPath(sentPathID) { (sentPath: inout QUICPath) in
+                            sentPath.rtt.processNewSample(
+                                ackDuration: ackDuration,
+                                packetAckedTime: timeNow,
+                                ackDelay: ackDelay
                             )
+                            #if QlogOutput
+                            if let qLog {
+                                qLog.rttUpdated(
+                                    minRTT: sentPath.rtt.minRTT,
+                                    smoothedRTT: sentPath.rtt.smoothedRTT,
+                                    latestRTT: sentPath.rtt.latestRTT,
+                                    rttVariance: sentPath.rtt.RTTVariance,
+                                    timestamp: timeNow
+                                )
+                            }
+                            #endif
                         }
-                        #endif
                     }
                 } else {
                     innerState.log.datapath(
@@ -1493,9 +2006,10 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
 
             foundNewlyAckedPackets = innerState.findNewlyAckedPackets(
                 ackFrame: ack,
-                path: ackedPath,
+                pathID: ackedPathID,
                 now: timeNow,
-                connection: connection
+                connection: connection,
+                in: &eventContext
             )
         }
 
@@ -1503,13 +2017,11 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         if !foundNewlyAckedPackets {
             log.datapath("No newly acked packets, returning")
             // Update the congestion window based on the previously saved per ACK receive state
-            ackedPath.congestionControlAckEnd(
-                rtt: ackedPath.rtt,
-                path: ackedPath,
-                mss: ackedPath.mss,
-                packetsLost: false,
-                qlog: connection.qLog
-            )
+            let qLog = connection.qLog
+            _ = connection.withPath(ackedPathID) { (ackedPath: inout QUICPath) in
+                ackedPath.congestionControlAckEnd(mss: ackedPath.mss, packetsLost: false, qlog: qLog)
+                connection.holdStateIfCurrent(ackedPath)
+            }
             return
         }
 
@@ -1517,11 +2029,8 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         let largestAckedPacketNumber = connection.largestAckedPacketNumber(space: packetNumberSpace)
         withImmutableInnerState(packetNumberSpace: packetNumberSpace) {
             innerState in
-            if !innerState.outstandingPackets.isEmpty {
-                oldestSentEntryPacketNumber = innerState.findSentPacketEntry(index: 0) {
-                    $0.packet.number
-                }
-            }
+            // Packets already declared lost can't be declared lost again.
+            oldestSentEntryPacketNumber = innerState.oldestUnlostPacketNumber
         }
 
         // Don't detect lost packets when this ACK has no impact on the list of outstanding packets.
@@ -1531,32 +2040,35 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         {
             packetsLost = findLostPacket(
                 pnSpace: packetNumberSpace,
-                path: ackedPath,
+                path: ackedPathID,
                 timeNow: timeNow,
-                connection: connection
+                connection: connection,
+                in: &eventContext
             )
         }
         // Update the congestion window based on the previously saved per ACK received state
-        ackedPath.congestionControlAckEnd(
-            rtt: ackedPath.rtt,
-            path: ackedPath,
-            mss: ackedPath.mss,
-            packetsLost: packetsLost,
-            qlog: connection.qLog
-        )
-        removeLostPackets(ackedPath: ackedPath, now: timeNow)
+        let ackEndQLog = connection.qLog
+        let anyPacketsLost = packetsLost
+        _ = connection.withPath(ackedPathID) { (ackedPath: inout QUICPath) in
+            ackedPath.congestionControlAckEnd(mss: ackedPath.mss, packetsLost: anyPacketsLost, qlog: ackEndQLog)
+            connection.holdStateIfCurrent(ackedPath)
+        }
+        removeLostPackets(now: timeNow, connection: connection)
 
         // Any work/frames to send triggered by receiving this ACK is scheduled
         // in pendingItems and will be sent as part after inboundStopping
 
         if peerCompletedValidation(connection: connection) {
-            ackedPath.recoveryState.PTOCount = 0
+            _ = connection.withPath(ackedPathID) { (ackedPath: inout QUICPath) in
+                ackedPath.recoveryState.PTOCount = 0
+            }
+            firstPTOTimestamp = nil
         }
 
         if inBatch {
             shouldResetTimer = true
         } else {
-            resetTimer(connection: connection)
+            resetTimer(now: timeNow, connection: connection, in: &eventContext)
         }
 
         // Now that we have deal with all the ACK'ed packets,

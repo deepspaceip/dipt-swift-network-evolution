@@ -19,6 +19,12 @@ import Dispatch
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -45,7 +51,7 @@ internal struct System {
             Duration.milliseconds(1) / Duration.microseconds(1)
         ) /* microseconds per millisecond */
 
-        #if os(Linux) || (NETWORK_STANDALONE && !NETWORK_DRIVERKIT)
+        #if os(Linux) || os(Android) || (NETWORK_STANDALONE && !NETWORK_DRIVERKIT)
         private static let timebaseNumerator: UInt64 = 0
         private static let timebaseDenominator: UInt64 = 0
         #else
@@ -59,7 +65,7 @@ internal struct System {
         #endif
 
         static func now() -> UInt64 {
-            #if os(Linux)
+            #if os(Linux) || os(Android)
             return DispatchTime.now().uptimeNanoseconds / Time.NSEC_PER_USEC
             #elseif NETWORK_STANDALONE && !NETWORK_DRIVERKIT
             return 0
@@ -77,7 +83,7 @@ internal struct System {
         }
 
         static func nowAbsoluteNanoseconds() -> UInt64 {
-            #if os(Linux)
+            #if os(Linux) || os(Android)
             return DispatchTime.now().uptimeNanoseconds
             #elseif NETWORK_STANDALONE && !NETWORK_DRIVERKIT
             return 0
@@ -91,7 +97,23 @@ internal struct System {
 
         static func nanosecondsToAbsolute(nanoseconds: UInt64) -> UInt64 {
             // N.B.: swapped numerator/denominator
-            nanoseconds * timebaseDenominator / timebaseNumerator
+            guard timebaseNumerator != 0 else { return nanoseconds }
+            return nanoseconds * timebaseDenominator / timebaseNumerator
+        }
+
+        static func absoluteToNanoseconds(_ absolute: UInt64) -> UInt64 {
+            guard timebaseDenominator != 0 else { return absolute }
+            return (absolute * timebaseNumerator) / timebaseDenominator
+        }
+
+        static func continuousToMicroseconds(_ continuous: UInt64) -> UInt64 {
+            guard timebaseDenominator != 0 else { return continuous / NSEC_PER_USEC }
+            return (continuous * timebaseNumerator) / timebaseDenominator / NSEC_PER_USEC
+        }
+
+        static func microsecondsToContinuous(_ microseconds: UInt64) -> UInt64 {
+            guard timebaseNumerator != 0 else { return microseconds * NSEC_PER_USEC }
+            return microseconds * NSEC_PER_USEC * timebaseDenominator / timebaseNumerator
         }
     }
 }

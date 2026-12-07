@@ -15,6 +15,12 @@
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -133,6 +139,11 @@ struct QUICStreamID: Comparable, Hashable {
     }
 
     var quicStreamType: QUICStreamType { self.isBidirectional ? .bidirectional : .unidirectional }
+
+    func _rawHashValue(seed: Int) -> Int {
+        // This is a 'Hashable' fast path which elides the creation of Hasher
+        self.value._rawHashValue(seed: seed)
+    }
 }
 
 // MARK: QUICStreamID computations

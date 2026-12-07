@@ -42,6 +42,7 @@ public enum DeserializationResult: CustomStringConvertible, Equatable, Sendable 
     case success(parsedBytes: Int, remainingBytes: Int)
     case error(DeserializationError)
 
+    @usableFromInline
     static let success: Self = .success(parsedBytes: 0, remainingBytes: 0)
 
     public var description: String {
@@ -75,14 +76,20 @@ public enum DeserializationResult: CustomStringConvertible, Equatable, Sendable 
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
 public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escapable>: ~Copyable, ~Escapable {
-    private var factory: Factory
-    private var currentSpan: RawSpan
-    private var currentSpanByteCount = 0
-    private var availableByteCount: Int
-    private var scratchSpace = [16 of UInt8](repeating: 0)
-    private var cursor = 0
-    private var previousSpanAggregateByteCount = 0
-    private(set) var internalResult: DeserializationResult = .success
+    @usableFromInline
+    var factory: Factory
+    @usableFromInline
+    var currentSpan: RawSpan
+    @usableFromInline
+    var availableByteCount: Int
+    @usableFromInline
+    var scratchSpace: [16 of UInt8]?  // Initialized lazily
+    @usableFromInline
+    var cursor = 0
+    @usableFromInline
+    var previousSpanAggregateByteCount = 0
+    @usableFromInline
+    var internalResult: DeserializationResult = .success
 
     /// Extracts the factory from the deserializer, consuming the deserializer in the process.
     @_lifetime(copy self)
@@ -98,10 +105,21 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
         self.refill()
     }
 
+    // Simple initializer for single span case with empty span factory
+    @_lifetime(copy span)
+    init(_ span: RawSpan) where Factory == EmptySpanFactory {
+        let byteCount = span.byteCount
+        self.availableByteCount = byteCount
+        self.currentSpan = span
+        self.factory = EmptySpanFactory()
+    }
+
     /// Refills the deserializer with the next span from the factory, and resets the cursor and internal result so deserialization can continue.
     ///
     /// - Returns: A Boolean value that indicates whether the factory had another span available; returns `false` when no more spans remain.
     @discardableResult
+    @inlinable
+    @inline(always)
     mutating func refill() -> Bool {
         guard let span = factory.nextSpan() else {
             return false
@@ -109,20 +127,22 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
         previousSpanAggregateByteCount += cursor
         currentSpan = span
         cursor = 0
-        currentSpanByteCount = currentSpan.byteCount
         return true
     }
-    private var remaining: Int {
+    @inlinable
+    @inline(always)
+    var remaining: Int {
         // This will never be negative since cursor is only advanced
         // by moveCursor, which checks to ensure that cursor never
         // moves beyond the remaining length
         #if DEBUG
-        precondition(currentSpanByteCount >= cursor)
+        precondition(currentSpan.byteCount >= cursor)
         #endif
-        return currentSpanByteCount - cursor
+        return currentSpan.byteCount &- cursor
     }
-    private var totalBytesParsed: Int {
-        previousSpanAggregateByteCount + cursor
+    @usableFromInline
+    var totalBytesParsed: Int {
+        previousSpanAggregateByteCount &+ cursor
     }
     var finalResult: DeserializationResult {
         switch internalResult {
@@ -138,36 +158,55 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
         case .error: return internalResult
         }
     }
-    private func hasRoom(_ length: Int) -> Bool {
-        internalResult.isValid && remaining >= length
+
+    @inlinable
+    @inline(always)
+    func hasRoom(_ length: Int) -> Bool {
+        (currentSpan.byteCount &- cursor) >= length
     }
 
+    @inlinable
+    @inline(always)
     mutating func invalidate(_ error: DeserializationError) throws(DeserializationError) -> Never {
         internalResult = .error(error)
         throw error
     }
 
-    private mutating func moveCursor(_ amount: Int) throws(DeserializationError) {
-        guard amount <= remaining else {
-            try invalidate(.bufferTooShort)
-        }
+    @inlinable
+    @inline(always)
+    mutating func moveCursorUnchecked(_ amount: Int) {
         // It is safe to always add the amount to the cursor, since the length
         // was already checked. So, we use &+= which skips the more expensive
         // overflow check.
         cursor &+= amount
     }
 
+    @inlinable
+    @inline(always)
+    mutating func moveCursor(_ amount: Int) throws(DeserializationError) {
+        guard amount <= remaining else {
+            try invalidate(.bufferTooShort)
+        }
+        moveCursorUnchecked(amount)
+    }
+
     /// Reads a fixed-size value across span boundaries, using the stored scratch space and refilling as needed.
     ///
     /// Call this method when `hasRoom` fails but `internalResult` is still valid.
-    private mutating func readFragmented<T: BitwiseCopyable>(_ value: inout T) throws(DeserializationError) {
+    @inlinable
+    @inline(never)
+    mutating func readFragmented<T: BitwiseCopyable>(_ value: inout T) throws(DeserializationError) {
         let length = MemoryLayout<T>.size
         precondition(length <= 16)
+        if scratchSpace == nil {
+            // Lazy initialize on first use
+            scratchSpace = .init(repeating: 0)
+        }
         var filled = 0
         while filled < length {
-            let available = min(remaining, length - filled)
+            let available = min(remaining, length &- filled)
             for i in 0..<available {
-                scratchSpace[filled + i] = currentSpan[cursor + i]
+                scratchSpace![filled &+ i] = currentSpan[cursor &+ i]
             }
             try moveCursor(available)
             filled += available
@@ -177,10 +216,11 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
                 }
             }
         }
-        value = scratchSpace.span.bytes.unsafeLoadUnaligned(as: T.self)
+        value = scratchSpace!.span.bytes.unsafeLoadUnaligned(as: T.self)
     }
 
     /// Reads a fixed-size value across span boundaries, with optional network-to-host byte order conversion.
+    @inline(always)
     private mutating func readFragmented<T: BitwiseCopyable & FixedWidthInteger>(
         _ value: inout T,
         networkByteOrder: Bool
@@ -195,20 +235,24 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
     ///
     /// Reads a fixed-size `BitwiseCopyable` value, using the fast path when the current
     /// span has enough data, or falling back to `readFragmented(_:)`.
-    private mutating func readFixedSize<T: BitwiseCopyable>(_ value: inout T) throws(DeserializationError) {
+    @inlinable
+    @inline(always)
+    mutating func readFixedSize<T: BitwiseCopyable>(_ value: inout T) throws(DeserializationError) {
         let length = MemoryLayout<T>.size
         guard hasRoom(length) else {
             try readFragmented(&value)
             return
         }
         value = currentSpan.unsafeLoadUnaligned(fromByteOffset: cursor, as: T.self)
-        try moveCursor(length)
+        moveCursorUnchecked(length)
     }
 
     /// Reads an optional fixed-size, bitwise-copyable value.
     ///
     /// Reads an optional fixed-size `BitwiseCopyable` value.
-    private mutating func readFixedSize<T: BitwiseCopyable & FixedWidthInteger>(
+    @inlinable
+    @inline(always)
+    mutating func readFixedSize<T: BitwiseCopyable & FixedWidthInteger>(
         _ value: inout T?
     ) throws(DeserializationError) {
         var tempValue: T = 0
@@ -217,7 +261,9 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
     }
 
     /// Reads a fixed-size integer value with optional network-to-host byte order conversion.
-    private mutating func readFixedSize<T: BitwiseCopyable & FixedWidthInteger>(
+    @inlinable
+    @inline(always)
+    mutating func readFixedSize<T: BitwiseCopyable & FixedWidthInteger>(
         _ value: inout T,
         networkByteOrder: Bool
     ) throws(DeserializationError) {
@@ -228,7 +274,9 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
     }
 
     /// Reads an optional fixed-size integer value with optional network-to-host byte order conversion.
-    private mutating func readFixedSize<T: BitwiseCopyable & FixedWidthInteger>(
+    @inlinable
+    @inline(always)
+    mutating func readFixedSize<T: BitwiseCopyable & FixedWidthInteger>(
         _ value: inout T?,
         networkByteOrder: Bool
     ) throws(DeserializationError) {
@@ -238,9 +286,12 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
     }
 
     @_optimize(speed)
+    @inlinable
+    @inline(always)
     mutating func decodeVariableLength() throws(DeserializationError) -> (UInt64, Int) {
         // Ensure at least 1 byte is available to peek at the length prefix
-        if !hasRoom(MemoryLayout<UInt8>.size) {
+        // Spans may be empty, so keep refilling until one has a byte
+        while !hasRoom(MemoryLayout<UInt8>.size) {
             guard refill() else {
                 try invalidate(.bufferTooShort)
             }
@@ -249,7 +300,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
         switch firstBits {
         case 0:
             let value = UInt64(currentSpan[cursor])
-            try moveCursor(MemoryLayout<UInt8>.size)
+            moveCursorUnchecked(MemoryLayout<UInt8>.size)
             return (value, 1)
         case 1:
             var raw: UInt16 = 0
@@ -266,6 +317,8 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
         }
     }
 
+    @inlinable
+    @inline(always)
     static func valueMatches(lhs: UnsafeRawBufferPointer, rhs: RawSpan, rhsOffset: Int, count: Int) -> Bool {
         #if !NETWORK_EMBEDDED
         return rhs.withUnsafeBytes { rhs in
@@ -284,7 +337,9 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
         #endif
     }
 
-    fileprivate mutating func validateValue<T: BitwiseCopyable>(expect value: T) throws(DeserializationError) {
+    @inlinable
+    @inline(always)
+    mutating func validateValue<T: BitwiseCopyable>(expect value: T) throws(DeserializationError) {
         let length = MemoryLayout<T>.size
         guard hasRoom(length) else {
             // Read fragmented bytes into scratch space, then compare
@@ -308,139 +363,203 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             try invalidate(.validationFailed)
         }
 
-        try moveCursor(length)
+        moveCursorUnchecked(length)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint8(_ value: inout UInt8) throws(DeserializationError) {
         try readFixedSize(&value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint8(_ value: inout UInt8?) throws(DeserializationError) {
         try readFixedSize(&value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint8(expect value: UInt8) throws(DeserializationError) {
         try validateValue(expect: value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func int8(_ value: inout Int8) throws(DeserializationError) {
         try readFixedSize(&value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func int8(_ value: inout Int8?) throws(DeserializationError) {
         try readFixedSize(&value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func int8(expect value: Int8) throws(DeserializationError) {
         try validateValue(expect: value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint16(_ value: inout UInt16) throws(DeserializationError) {
         try readFixedSize(&value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint16(_ value: inout UInt16?) throws(DeserializationError) {
         try readFixedSize(&value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint16(expect value: UInt16) throws(DeserializationError) {
         try validateValue(expect: value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func int16(_ value: inout Int16) throws(DeserializationError) {
         try readFixedSize(&value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func int16(_ value: inout Int16?) throws(DeserializationError) {
         try readFixedSize(&value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func int16(expect value: Int16) throws(DeserializationError) {
         try validateValue(expect: value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint32(_ value: inout UInt32) throws(DeserializationError) {
         try readFixedSize(&value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint32(_ value: inout UInt32?) throws(DeserializationError) {
         try readFixedSize(&value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint32(expect value: UInt32) throws(DeserializationError) {
         try validateValue(expect: value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint64(_ value: inout UInt64) throws(DeserializationError) {
         try readFixedSize(&value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint64(_ value: inout UInt64?) throws(DeserializationError) {
         try readFixedSize(&value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint64(expect value: UInt64) throws(DeserializationError) {
         try validateValue(expect: value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint16NetworkByteOrder(_ value: inout UInt16) throws(DeserializationError) {
         try readFixedSize(&value, networkByteOrder: true)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint16NetworkByteOrder(_ value: inout UInt16?) throws(DeserializationError) {
         try readFixedSize(&value, networkByteOrder: true)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint16NetworkByteOrder(expect value: UInt16) throws(DeserializationError) {
         try validateValue(expect: value.bigEndian)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint32NetworkByteOrder(_ value: inout UInt32) throws(DeserializationError) {
         try readFixedSize(&value, networkByteOrder: true)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint32NetworkByteOrder(_ value: inout UInt32?) throws(DeserializationError) {
         try readFixedSize(&value, networkByteOrder: true)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint32NetworkByteOrder(expect value: UInt32) throws(DeserializationError) {
         try validateValue(expect: value.bigEndian)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint64NetworkByteOrder(_ value: inout UInt64) throws(DeserializationError) {
         try readFixedSize(&value, networkByteOrder: true)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint64NetworkByteOrder(_ value: inout UInt64?) throws(DeserializationError) {
         try readFixedSize(&value, networkByteOrder: true)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uint64NetworkByteOrder(expect value: UInt64) throws(DeserializationError) {
         try validateValue(expect: value.bigEndian)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func vle<T: FixedWidthInteger>(_ value: inout T) throws(DeserializationError) {
         guard let parsedValue = T(exactly: try decodeVariableLength().0) else {
-            throw .parsingFailed
+            try invalidate(.parsingFailed)
         }
         value = parsedValue
     }
 
+    @inlinable
+    @inline(always)
     public mutating func vle<T: FixedWidthInteger>(_ value: inout T?) throws(DeserializationError) {
         guard let parsedValue = T(exactly: try decodeVariableLength().0) else {
-            throw .parsingFailed
+            try invalidate(.parsingFailed)
         }
         value = parsedValue
     }
 
+    @inlinable
+    @inline(always)
     public mutating func vle(_ value: inout UInt64) throws(DeserializationError) {
         value = try decodeVariableLength().0
     }
 
+    @inlinable
+    @inline(always)
     public mutating func vle(_ value: inout UInt64?) throws(DeserializationError) {
         value = try decodeVariableLength().0
     }
 
+    @inlinable
+    @inline(always)
     public mutating func vle(expect value: UInt64) throws(DeserializationError) {
         let (decoded, _) = try decodeVariableLength()
         guard decoded == value else {
@@ -448,39 +567,59 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
         }
     }
 
+    @inlinable
+    @inline(always)
     public mutating func vle<T: FixedWidthInteger>(expect value: T) throws(DeserializationError) {
         try vle(expect: UInt64(value))
     }
 
+    @inlinable
+    @inline(always)
     public mutating func vleWithSize<T: FixedWidthInteger>(
         _ value: inout T,
         _ size: inout Int
     ) throws(DeserializationError) {
         let variable = try decodeVariableLength()
-        value = T(variable.0)
+        guard let parsedValue = T(exactly: variable.0) else {
+            try invalidate(.parsingFailed)
+        }
+        value = parsedValue
         size = variable.1
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uuid(_ value: inout SystemUUID) throws(DeserializationError) {
         try readFixedSize(&value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uuid(_ value: inout SystemUUID?) throws(DeserializationError) {
         var tempValue = SystemUUID.empty
         try readFixedSize(&tempValue)
         value = tempValue
     }
 
+    @inlinable
+    @inline(always)
     public mutating func uuid(expect value: SystemUUID) throws(DeserializationError) {
         try validateValue(expect: value)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func fixedLengthUTF8(_ value: inout String, byteCount: Int) throws(DeserializationError) {
         guard byteCount > 0 else {
             return
         }
 
         guard hasRoom(byteCount) else {
+            // Fast fail if total available bytes across all spans is insufficient
+            guard availableByteCount - totalBytesParsed >= byteCount else {
+                try invalidate(.bufferTooShort)
+            }
+
             // Allocate scratch space and read across spans
             var scratch = [UInt8](repeating: 0, count: byteCount)
             var filled = 0
@@ -488,7 +627,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
                 let available = min(remaining, byteCount - filled)
                 if available > 0 {
                     for i in 0..<available {
-                        scratch[filled + i] = currentSpan[cursor + i]
+                        scratch[filled &+ i] = currentSpan[cursor &+ i]
                     }
                     try moveCursor(available)
                     filled += available
@@ -499,7 +638,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
                     }
                 }
             }
-            let scratchSpan = Span<UInt8>(_bytes: scratch.span.bytes)
+            let scratchSpan = Span<UInt8>(viewing: scratch.span.bytes)
             guard let utf8Span = try? UTF8Span(validating: scratchSpan) else {
                 try invalidate(.parsingFailed)
             }
@@ -515,7 +654,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             return
         }
 
-        let span = Span<UInt8>(_bytes: currentSpan.extracting(cursor..<(cursor + byteCount)))
+        let span = Span<UInt8>(viewing: currentSpan.extracting(cursor..<(cursor &+ byteCount)))
         guard let utf8Span = try? UTF8Span(validating: span) else {
             try invalidate(.parsingFailed)
         }
@@ -529,9 +668,11 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             value = truncatedString
         }
 
-        try moveCursor(byteCount)
+        moveCursorUnchecked(byteCount)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func fixedLengthUTF8(_ value: inout String?, byteCount: Int) throws(DeserializationError) {
         var tempValue = ""
         try fixedLengthUTF8(&tempValue, byteCount: byteCount)
@@ -539,7 +680,8 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
     }
 
     @_optimize(speed)
-    @inline(__always)
+    @inlinable
+    @inline(always)
     public mutating func buffer(_ value: inout [UInt8], length: Int) throws(DeserializationError) {
         guard length > 0 else {
             return
@@ -551,7 +693,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             while filled < length {
                 let available = min(remaining, length - filled)
                 if available > 0 {
-                    let source = currentSpan.extracting(unchecked: cursor..<(cursor + available))
+                    let source = currentSpan.extracting(unchecked: cursor..<(cursor &+ available))
                     source.withUnsafeBytes { buffer in
                         value.append(contentsOf: buffer)
                     }
@@ -567,54 +709,62 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             return
         }
 
-        let source = currentSpan.extracting(unchecked: cursor..<(cursor + length))
+        let source = currentSpan.extracting(unchecked: cursor..<(cursor &+ length))
         source.withUnsafeBytes { buffer in
             value.append(contentsOf: buffer)
         }
-        cursor &+= length
+        moveCursorUnchecked(length)
     }
 
+    /// Compares across span boundaries, refilling from the factory as each span is exhausted.
+    @usableFromInline
+    @inline(never)
+    mutating func spanExpectFragmented(expect value: RawSpan, length: Int) throws(DeserializationError) {
+        // Fast fail if total available bytes across all spans is insufficient
+        guard availableByteCount - totalBytesParsed >= length else {
+            try invalidate(.bufferTooShort)
+        }
+
+        var matched = 0
+        while matched < length {
+            let available = min(remaining, length - matched)
+            if available > 0 {
+                let matches = value.withUnsafeBytes { expectedBytes in
+                    let slice = UnsafeRawBufferPointer(
+                        start: expectedBytes.baseAddress! + matched,
+                        count: available
+                    )
+                    return Deserializer.valueMatches(
+                        lhs: slice,
+                        rhs: currentSpan,
+                        rhsOffset: cursor,
+                        count: available
+                    )
+                }
+                guard matches else {
+                    try invalidate(.validationFailed)
+                }
+                try moveCursor(available)
+                matched += available
+            }
+            if matched < length {
+                guard refill() else {
+                    try invalidate(.bufferTooShort)
+                }
+            }
+        }
+    }
+
+    @inlinable
+    @inline(always)
     public mutating func span(expect value: RawSpan) throws(DeserializationError) {
         let length = value.byteCount
         guard length > 0 else {
             return
         }
 
-        // Fast fail if total available bytes across all spans is insufficient
-        guard availableByteCount - totalBytesParsed >= length else {
-            try invalidate(.bufferTooShort)
-        }
-
         guard hasRoom(length) else {
-            // Compare across span boundaries
-            var matched = 0
-            while matched < length {
-                let available = min(remaining, length - matched)
-                if available > 0 {
-                    let matches = value.withUnsafeBytes { expectedBytes in
-                        let slice = UnsafeRawBufferPointer(
-                            start: expectedBytes.baseAddress! + matched,
-                            count: available
-                        )
-                        return Deserializer.valueMatches(
-                            lhs: slice,
-                            rhs: currentSpan,
-                            rhsOffset: cursor,
-                            count: available
-                        )
-                    }
-                    guard matches else {
-                        try invalidate(.validationFailed)
-                    }
-                    try moveCursor(available)
-                    matched += available
-                }
-                if matched < length {
-                    guard refill() else {
-                        try invalidate(.bufferTooShort)
-                    }
-                }
-            }
+            try spanExpectFragmented(expect: value, length: length)
             return
         }
 
@@ -625,10 +775,44 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             try invalidate(.validationFailed)
         }
 
-        try moveCursor(length)
+        moveCursorUnchecked(length)
+    }
+
+    /// Reads across span boundaries directly into the destination.
+    @usableFromInline
+    @inline(never)
+    mutating func spanFragmented(
+        _ value: inout MutableSpan<UInt8>,
+        lengthToCopy: Int
+    ) throws(DeserializationError) {
+        var filled = 0
+        while filled < lengthToCopy {
+            let available = min(remaining, lengthToCopy - filled)
+            if available > 0 {
+                let source = currentSpan.extracting(unchecked: cursor..<(cursor &+ available))
+                source.withUnsafeBytes { fromBuffer in
+                    value.withUnsafeMutableBytes { toBuffer in
+                        let dest = UnsafeMutableRawBufferPointer(
+                            start: toBuffer.baseAddress! + filled,
+                            count: available
+                        )
+                        dest.copyMemory(from: fromBuffer)
+                    }
+                }
+                try moveCursor(available)
+                filled += available
+            }
+            if filled < lengthToCopy {
+                guard refill() else {
+                    try invalidate(.bufferTooShort)
+                }
+            }
+        }
     }
 
     @_optimize(speed)
+    @inlinable
+    @inline(always)
     public mutating func span(_ value: inout MutableSpan<UInt8>, length: Int? = nil) throws(DeserializationError) {
         let lengthToCopy: Int
         if let length {
@@ -645,49 +829,30 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
         }
 
         guard hasRoom(lengthToCopy) else {
-            // Read across spans directly into the destination
-            var filled = 0
-            while filled < lengthToCopy {
-                let available = min(remaining, lengthToCopy - filled)
-                if available > 0 {
-                    let source = currentSpan.extracting(unchecked: cursor..<(cursor + available))
-                    source.withUnsafeBytes { fromBuffer in
-                        value.withUnsafeMutableBytes { toBuffer in
-                            let dest = UnsafeMutableRawBufferPointer(
-                                start: toBuffer.baseAddress! + filled,
-                                count: available
-                            )
-                            dest.copyMemory(from: fromBuffer)
-                        }
-                    }
-                    try moveCursor(available)
-                    filled += available
-                }
-                if filled < lengthToCopy {
-                    guard refill() else {
-                        try invalidate(.bufferTooShort)
-                    }
-                }
-            }
+            try spanFragmented(&value, lengthToCopy: lengthToCopy)
             return
         }
 
-        let source = currentSpan.extracting(unchecked: cursor..<(cursor + lengthToCopy))
+        let source = currentSpan.extracting(unchecked: cursor..<(cursor &+ lengthToCopy))
         source.withUnsafeBytes { fromBuffer in
             value.withUnsafeMutableBytes { toBuffer in
                 toBuffer.copyMemory(from: fromBuffer)
             }
         }
 
-        try moveCursor(lengthToCopy)
+        moveCursorUnchecked(lengthToCopy)
     }
 
+    @inlinable
+    @inline(always)
     public mutating func string(_ value: inout String) throws(DeserializationError) {
         var byteCount: UInt16 = 0
         try self.uint16(&byteCount)
         try self.fixedLengthUTF8(&value, byteCount: Int(byteCount))
     }
 
+    @inlinable
+    @inline(always)
     public mutating func string(appendTo value: inout [String]) throws(DeserializationError) {
         var byteCount: UInt16 = 0
         try self.uint16(&byteCount)
@@ -699,7 +864,8 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
     }
 
     @_optimize(speed)
-    @inline(__always)
+    @inlinable
+    @inline(always)
     public mutating func buffer(_ value: inout [UInt8]) throws(DeserializationError) {
         // Drain the current span and all subsequent spans
         repeat {
@@ -708,11 +874,13 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
                 source.withUnsafeBytes { buffer in
                     value.append(contentsOf: buffer)
                 }
-                cursor = currentSpanByteCount
+                cursor = currentSpan.byteCount
             }
         } while refill()
     }
 
+    @inlinable
+    @inline(always)
     public mutating func skip(_ length: Int) throws(DeserializationError) {
         guard hasRoom(length) else {
             var skipped = 0
@@ -729,7 +897,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             return
         }
 
-        try moveCursor(length)
+        moveCursorUnchecked(length)
     }
 
     private static func deserialize(
@@ -761,30 +929,42 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
     }
 
     public static func deserialize(
-        _ bytes: RawSpan,
+        _ span: RawSpan,
         _ builder: (_ buffer: inout Deserializer) throws(DeserializationError) -> Void
-    ) -> DeserializationResult where Factory == SingleSpanFactory {
-        deserialize(SingleSpanFactory(bytes), builder)
+    ) -> DeserializationResult where Factory == EmptySpanFactory {
+        var deserializer = Deserializer(span)
+        do {
+            try builder(&deserializer)
+        } catch {
+            // Error already recorded in internalResult via invalidate
+        }
+        return deserializer.finalResult
     }
 
+    @inlinable
+    @inline(always)
     public static func deserialize(
         _ buffer: Span<UInt8>,
         _ builder: (_ buffer: inout Deserializer) throws(DeserializationError) -> Void
-    ) -> DeserializationResult where Factory == SingleSpanFactory {
+    ) -> DeserializationResult where Factory == EmptySpanFactory {
         deserialize(buffer.bytes, builder)
     }
 
+    @inlinable
+    @inline(always)
     public static func deserialize(
         _ bytes: [UInt8],
         _ builder: (_ buffer: inout Deserializer) throws(DeserializationError) -> Void
-    ) -> DeserializationResult where Factory == SingleSpanFactory {
+    ) -> DeserializationResult where Factory == EmptySpanFactory {
         deserialize(bytes.span.bytes, builder)
     }
 
+    @inlinable
+    @inline(always)
     static func deserialize(
         _ bytes: inout [UInt8],
         _ builder: (_ buffer: inout Deserializer) throws(DeserializationError) -> Void
-    ) -> DeserializationResult where Factory == SingleSpanFactory {
+    ) -> DeserializationResult where Factory == EmptySpanFactory {
         let result = deserialize(bytes.span.bytes, builder)
         if case .success(let parsedBytes, _) = result {
             bytes = Array(bytes[parsedBytes...])
@@ -793,11 +973,13 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
     }
 
     @_optimize(speed)
+    @inlinable
+    @inline(always)
     public static func deserialize(
         _ frame: inout Frame,
         claim: Bool,
         _ builder: (_ buffer: inout Deserializer) throws(DeserializationError) -> Void
-    ) -> DeserializationResult where Factory == SingleSpanFactory {
+    ) -> DeserializationResult where Factory == EmptySpanFactory {
         var result: DeserializationResult = .success
         if let bytes = frame.bytes {
             result = deserialize(bytes, builder)
@@ -812,6 +994,8 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
 
     #if !NETWORK_EMBEDDED
     @_optimize(speed)
+    @inlinable
+    @inline(always)
     public static func deserialize(
         _ frameArray: inout FrameArray,
         claim: Bool,

@@ -20,6 +20,12 @@ internal import DequeModule
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -43,7 +49,7 @@ public struct Parameters: Hashable, CustomStringConvertible {
         }
     }
 
-    public enum MultipathServiceType: UInt8, Hashable, CustomStringConvertible {
+    public enum MultipathServiceType: UInt8, Hashable, CustomStringConvertible, Sendable {
         case disabled = 0
         case handover = 1
         case interactive = 2
@@ -63,7 +69,7 @@ public struct Parameters: Hashable, CustomStringConvertible {
         }
     }
 
-    public enum ExpiredDNSBehavior: Hashable, CustomStringConvertible {
+    public enum ExpiredDNSBehavior: Hashable, CustomStringConvertible, Sendable {
         /// Let the system determine whether or not to allow expired DNS answers
         case systemDefault
         /// Explicitly allow the use of expired DNS answers
@@ -84,7 +90,7 @@ public struct Parameters: Hashable, CustomStringConvertible {
         }
     }
 
-    public enum ServiceClass: UInt8, CustomStringConvertible {
+    public enum ServiceClass: UInt8, CustomStringConvertible, Sendable {
         /// Default priority traffic
         case bestEffort = 0
         /// Bulk traffic, or traffic that can be de-prioritized behind foreground traffic
@@ -550,6 +556,16 @@ public struct Parameters: Hashable, CustomStringConvertible {
         dataMode = .datagram
     }
 
+    public init(tcp: RequiredProtocolConfiguration<TCPProtocol>) {
+        self = Self.init()
+        let tcpOptions = TCPProtocol.options()
+        if case .customize(let handler) = tcp {
+            handler(tcpOptions)
+        }
+        defaultStack.transport = .tcp(tcpOptions)
+        dataMode = .stream
+    }
+
     init(quicConnection: RequiredProtocolConfiguration<QUICConnectionProtocol>) {
         self = Self.init()
         let quicOptions = QUICConnectionProtocol.options()
@@ -574,7 +590,7 @@ public struct Parameters: Hashable, CustomStringConvertible {
             let quicConnectionOptions = QUICConnectionProtocol.options()
             handler(quicConnectionOptions)
             if let innerOptions = quicConnectionOptions.perProtocolOptions {
-                quicOptions.perProtocolOptions?.quicConnectionOptions = innerOptions
+                quicOptions.perProtocolOptions?.modifyQUICConnectionOptions { $0 = innerOptions }
             }
         }
         defaultStack.transport = .quic(quicOptions)
@@ -610,7 +626,7 @@ public struct Parameters: Hashable, CustomStringConvertible {
 
         let quicOptions = QUICConnectionProtocol.options()
         quicOptions.prohibitJoining = true
-        quicOptions.perProtocolOptions?.tlsOptions = tlsOptions
+        quicOptions.modifyPerProtocolOptions { $0.tlsOptions = tlsOptions }
         if case .customize(let handler) = quicConnection {
             handler(quicOptions)
         }
@@ -663,12 +679,12 @@ public struct Parameters: Hashable, CustomStringConvertible {
             let quicConnectionOptions = QUICConnectionProtocol.options()
             handler(quicConnectionOptions)
             if let innerOptions = quicConnectionOptions.perProtocolOptions {
-                quicOptions.perProtocolOptions?.quicConnectionOptions = innerOptions
+                quicOptions.perProtocolOptions?.modifyQUICConnectionOptions { $0 = innerOptions }
             }
         }
 
         quicOptions.prohibitJoining = true
-        quicOptions.perProtocolOptions?.quicConnectionOptions.tlsOptions = tlsOptions
+        quicOptions.perProtocolOptions?.modifyQUICConnectionOptions { $0.tlsOptions = tlsOptions }
 
         let tcpOptions = TCPProtocol.options()
         if case .customize(let handler) = tcpFallback {
@@ -721,6 +737,12 @@ public struct Parameters: Hashable, CustomStringConvertible {
         allowSocketAccess = true
     }
     #endif
+
+    /// Creates default parameters that run on `context`, activating it.
+    public init(context: NetworkContext) {
+        self = Self.init()
+        self.context = context
+    }
 
     public var context: NetworkContext {
         get { pathParameters.context }
@@ -808,6 +830,7 @@ extension Parameters {
         if usesTLS { description += ", tls" }
         if prohibitExpensivePaths { description += ", no expensive" }
         if prohibitConstrainedPaths { description += ", no constrained" }
+        if prohibitLocalNetwork { description += ", no local network" }
         if prohibitCellularPaths { description += ", no cellular" }
         if preferNoProxy { description += ", prefer no proxy" }
         if noProxyPathSelection { description += ", no proxy path selection" }
@@ -1016,6 +1039,10 @@ extension Parameters {
         get { pathParameters.pathValue.prohibitConstrainedPaths }
         set { pathParameters.pathValue.prohibitConstrainedPaths = newValue }
     }
+    var prohibitLocalNetwork: Bool {
+        get { pathParameters.pathValue.prohibitLocalNetwork }
+        set { pathParameters.pathValue.prohibitLocalNetwork = newValue }
+    }
     var prohibitCellularPaths: Bool {
         get { pathParameters.prohibitedInterfaceTypes?.contains(.cellular) ?? false }
     }
@@ -1174,10 +1201,37 @@ extension Parameters {
 @_spi(Essentials)
 @available(Network 0.1.0, *)
 public final class MutableParametersStorage: Hashable, CustomStringConvertible {
-    internal var p: Parameters
+    final class Box {
+        var parameters: Parameters
+        init(_ parameters: Parameters) { self.parameters = parameters }
+    }
+
+    private var box: Box
+
+    internal var p: Parameters {
+        get { box.parameters }
+        set {
+            makeUnique()
+            box.parameters = newValue
+        }
+        _modify {
+            makeUnique()
+            yield &box.parameters
+        }
+    }
 
     public init(_ parameters: Parameters) {
-        self.p = parameters
+        self.box = Box(parameters)
+    }
+
+    init(sharing other: MutableParametersStorage) {
+        self.box = other.box
+    }
+
+    private func makeUnique() {
+        if !isKnownUniquelyReferenced(&box) {
+            box = Box(box.parameters)
+        }
     }
 
     public var description: String {

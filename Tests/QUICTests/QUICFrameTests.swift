@@ -22,6 +22,10 @@ import XCTest
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
 #endif
 
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
+#endif
+
 @available(Network 0.1.0, *)
 extension Frame {
     var allBytesCopy: [UInt8]? {
@@ -57,14 +61,37 @@ extension FrameDatagram {
 }
 
 @available(Network 0.1.0, *)
+extension QUICConnection {
+    /// Advertises DATAGRAM support, which a connection built outside a protocol stack doesn't.
+    fileprivate func setLocalMaxDatagramFrameSizeFromExternalTest(_ size: UInt16) {
+        let options = QUICProtocol.options()
+        options.modifyPerProtocolOptions { streamOptions in
+            streamOptions.modifyQUICConnectionOptions { $0.maxDatagramFrameSize = size }
+        }
+        setupLocalTransportParameters(quicOptions: options)
+    }
+}
+
+@available(Network 0.1.0, *)
 class QUICFrameTests: XCTestCase {
 
     var stats: Statistics!
     var connection: QUICConnection!
 
     override func setUp() {
-        connection = QUICConnection(context: NetworkContext.implicitContext)
+        connection = NetworkContext.implicitContext.onQueue {
+            let connection = QUICConnection(context: NetworkContext.implicitContext)
+            connection.setLocalMaxDatagramFrameSizeFromExternalTest(65535)
+            return connection
+        }
         stats = Statistics()
+    }
+
+    override func tearDown() {
+        // The connection was built directly rather than attached to a stack, so nothing else
+        // hands its event state back.
+        connection.context.onQueue { self.connection.destroyFromExternalTest() }
+        connection = nil
     }
 
     // MARK: Padding (0x00)
@@ -90,6 +117,27 @@ class QUICFrameTests: XCTestCase {
         var frame = Frame(copyBuffer: bytes)
         let paddingFrame = try FramePadding(frame: &frame, packetNumberSpace: .applicationData)
         XCTAssertEqual(paddingFrame.extraPadding, 0)
+        frame.finalize(success: true)
+    }
+
+    func testPaddingInitStopsAtFirstNonZeroByte() throws {
+        // Offset 0 is the frame type byte, so start at 1
+        for sentinelOffset in 1..<87 {
+            var bytes = [UInt8](repeating: 0x00, count: 87)
+            bytes[sentinelOffset] = 0xff
+
+            var frame = Frame(copyBuffer: bytes)
+            let paddingFrame = try FramePadding(frame: &frame, packetNumberSpace: .applicationData)
+            XCTAssertEqual(paddingFrame.extraPadding, sentinelOffset - 1)
+            frame.finalize(success: true)
+        }
+    }
+
+    func testPaddingInitAllZeroes() throws {
+        let bytes = [UInt8](repeating: 0x00, count: 87)
+        var frame = Frame(copyBuffer: bytes)
+        let paddingFrame = try FramePadding(frame: &frame, packetNumberSpace: .applicationData)
+        XCTAssertEqual(paddingFrame.extraPadding, 86)
         frame.finalize(success: true)
     }
 
@@ -149,6 +197,19 @@ class QUICFrameTests: XCTestCase {
         XCTAssertEqual(ackFrame.ranges[0].gap, 0)
         XCTAssertEqual(ackFrame.ranges[0].range, 33)
         frame.finalize(success: true)
+    }
+
+    func testAckInitMissingRanges() throws {
+        // Header declares a range count but no ACK range bytes follow
+        let bytes: [UInt8] = [0x02, 0x2c, 0x21, 0x00]
+        var frame = Frame(copyBuffer: bytes)
+        do {
+            _ = try FrameAck(frame: &frame, packetNumberSpace: .applicationData)
+            XCTFail("Expected FrameAck parsing to fail")
+        } catch {
+            // Expected: the frame is missing its ACK ranges
+        }
+        frame.finalize(success: false)
     }
 
     func testAckInitMultiRange() throws {
@@ -721,116 +782,128 @@ class QUICFrameTests: XCTestCase {
     }
 
     func testStreamLengthWriting() throws {
-        let expectedBytes: [UInt8] = [
-            0x0a,
-            0x06,
-            0x04,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] = [
+                0x0a,
+                0x06,
+                0x04,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
-        defer {
-            stream.sendBuffer.empty()
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
+            stream.send.buffer.addSendData(sendData, isLast: false)
+            _ = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 0,
+                length: lengthToWrite,
+                isFinal: false
+            )
+            XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
         }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
-        stream.sendBuffer.addSendData(sendData, isLast: false)
-        _ = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 0,
-            length: lengthToWrite,
-            isFinal: false
-        )
-        XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
     }
 
     func testStreamLengthEmptyWriting() throws {
-        let expectedBytes: [UInt8] = [
-            0x0a,
-            0x04,
-            0x00,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] = [
+                0x0a,
+                0x04,
+                0x00,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
-        _ = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 0,
-            length: 0,
-            isFinal: false
-        )
-        XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
+            _ = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 0,
+                length: 0,
+                isFinal: false
+            )
+            XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
+        }
     }
 
     func testStreamLengthWritingFailure() throws {
-        let expectedBytes: [UInt8] = [
-            0x0a,
-            0x06,
-            0x04,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] = [
+                0x0a,
+                0x06,
+                0x04,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        XCTAssertEqual(frame.unclaimedLength, 7)
+            XCTAssertEqual(frame.unclaimedLength, 7)
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        defer {
-            stream.sendBuffer.empty()
-        }
-        let lengthToWrite = UInt64(4)
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(4)
 
-        XCTAssertThrowsError(
-            try FrameStreamSendMetadata.write(
-                into: &frame,
-                stats: &stats,
-                stream: stream,
-                offset: 0,
-                length: lengthToWrite,
-                isFinal: false
+            XCTAssertThrowsError(
+                try FrameStreamSendMetadata.write(
+                    into: &frame,
+                    stats: &stats,
+                    stream: &stream,
+                    offset: 0,
+                    length: lengthToWrite,
+                    isFinal: false
+                )
             )
-        )
 
-        // Ensure no bytes were claimed
-        XCTAssertEqual(frame.unclaimedLength, 7)
+            // Ensure no bytes were claimed
+            XCTAssertEqual(frame.unclaimedLength, 7)
+        }
     }
 
     func testStreamLengthShortBuffer() throws {
-        var frame = Frame(count: 2)
-        // TODO: it should fit Type+StreamID, no offset/length/data is needed!
-        defer {
-            frame.finalize(success: true)
-        }
+        try self.connection.context.onQueue {
+            var frame = Frame(count: 2)
+            // TODO: it should fit Type+StreamID, no offset/length/data is needed!
+            defer {
+                frame.finalize(success: true)
+            }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let lengthToWrite = UInt64(0)
-        XCTAssertThrowsError(
-            try FrameStreamSendMetadata.write(
-                into: &frame,
-                stats: &stats,
-                stream: stream,
-                offset: 0,
-                length: lengthToWrite,
-                isFinal: false
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let lengthToWrite = UInt64(0)
+            XCTAssertThrowsError(
+                try FrameStreamSendMetadata.write(
+                    into: &frame,
+                    stats: &stats,
+                    stream: &stream,
+                    offset: 0,
+                    length: lengthToWrite,
+                    isFinal: false
+                )
             )
-        )
+        }
     }
 
     // MARK: Stream, Length+Final (0x0b)
@@ -885,132 +958,147 @@ class QUICFrameTests: XCTestCase {
     }
 
     func testStreamLengthFinalWriting() throws {
+        try self.connection.context.onQueue {
 
-        let expectedBytes: [UInt8] = [
-            0x0b,
-            0x06,
-            0x04,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
+            let expectedBytes: [UInt8] = [
+                0x0b,
+                0x06,
+                0x04,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
-        defer {
-            stream.sendBuffer.empty()
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
+            stream.send.buffer.addSendData(sendData, isLast: true)
+            _ = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 0,
+                length: lengthToWrite,
+                isFinal: true
+            )
+            XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
         }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
-        stream.sendBuffer.addSendData(sendData, isLast: true)
-        _ = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 0,
-            length: lengthToWrite,
-            isFinal: true
-        )
-        XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
     }
 
     func testStreamLengthFinalEmptyWriting() throws {
-        let expectedBytes: [UInt8] = [
-            0x0b,
-            0x04,
-            0x00,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] = [
+                0x0b,
+                0x04,
+                0x00,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
-        _ = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 0,
-            length: 0,
-            isFinal: true
-        )
-        XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
-    }
-
-    func testStreamLengthFinalEmptyWritingExtraSpace() throws {
-        let expectedBytes: [UInt8] = [
-            0x0b,
-            0x04,
-            0x00,
-        ]
-        var frame = Frame(count: expectedBytes.count + 1)  // Add extra byte space
-        defer {
-            frame.finalize(success: true)
-        }
-
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
-        let length = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 0,
-            length: 0,
-            isFinal: true
-        )
-        XCTAssertEqual(length, 0)
-        var frameBytes: [UInt8] = frame.allBytesCopy!
-        frameBytes.removeLast()  // Remove extra byte space
-        XCTAssertEqual(expectedBytes, frameBytes)
-    }
-
-    func testStreamFinalShortBuffer() throws {
-        // frame must have room for Type and Stream ID, but offset and length
-        // won't be written unless necessary. So with only 1byte it throws.
-        var frame = Frame(count: 1)
-        defer {
-            frame.finalize(success: true)
-        }
-
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        XCTAssertThrowsError(
-            try FrameStreamSendMetadata.write(
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
+            _ = try FrameStreamSendMetadata.write(
                 into: &frame,
                 stats: &stats,
-                stream: stream,
+                stream: &stream,
                 offset: 0,
                 length: 0,
                 isFinal: true
             )
-        )
+            XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
+        }
+    }
+
+    func testStreamLengthFinalEmptyWritingExtraSpace() throws {
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] = [
+                0x0b,
+                0x04,
+                0x00,
+            ]
+            var frame = Frame(count: expectedBytes.count + 1)  // Add extra byte space
+            defer {
+                frame.finalize(success: true)
+            }
+
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
+            let length = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 0,
+                length: 0,
+                isFinal: true
+            )
+            XCTAssertEqual(length, 0)
+            var frameBytes: [UInt8] = frame.allBytesCopy!
+            frameBytes.removeLast()  // Remove extra byte space
+            XCTAssertEqual(expectedBytes, frameBytes)
+        }
+    }
+
+    func testStreamFinalShortBuffer() throws {
+        try self.connection.context.onQueue {
+            // frame must have room for Type and Stream ID, but offset and length
+            // won't be written unless necessary. So with only 1byte it throws.
+            var frame = Frame(count: 1)
+            defer {
+                frame.finalize(success: true)
+            }
+
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            XCTAssertThrowsError(
+                try FrameStreamSendMetadata.write(
+                    into: &frame,
+                    stats: &stats,
+                    stream: &stream,
+                    offset: 0,
+                    length: 0,
+                    isFinal: true
+                )
+            )
+        }
     }
 
     func testStreamFinalEmptyWriting() throws {
-        let expectedBytes: [UInt8] = [
-            0x09,
-            0x04,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] = [
+                0x09,
+                0x04,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
+            let length = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 0,
+                length: 0,
+                isFinal: true
+            )
+            XCTAssertEqual(length, 0)
+            let frameBytes: [UInt8] = frame.allBytesCopy!
+            XCTAssertEqual(expectedBytes, frameBytes)
         }
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
-        let length = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 0,
-            length: 0,
-            isFinal: true
-        )
-        XCTAssertEqual(length, 0)
-        let frameBytes: [UInt8] = frame.allBytesCopy!
-        XCTAssertEqual(expectedBytes, frameBytes)
     }
 
     // MARK: Stream, Offset (0x0c)
@@ -1174,374 +1262,404 @@ class QUICFrameTests: XCTestCase {
     }
 
     func testStreamOffsetLengthWriting() throws {
-        let expectedBytes: [UInt8] = [
-            0x0e,
-            0x06,
-            0x0a,
-            0x04,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] = [
+                0x0e,
+                0x06,
+                0x0a,
+                0x04,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
-        let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
-        defer {
-            stream.sendBuffer.empty()
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
+            let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
+            stream.send.buffer.addSendData(sendDataBeforeOffset10, isLast: false)
+            stream.send.buffer.addSendData(sendData, isLast: false)
+            _ = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 10,
+                length: lengthToWrite,
+                isFinal: false
+            )
+            XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
         }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
-        stream.sendBuffer.addSendData(sendDataBeforeOffset10, isLast: false)
-        stream.sendBuffer.addSendData(sendData, isLast: false)
-        _ = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 10,
-            length: lengthToWrite,
-            isFinal: false
-        )
-        XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
     }
 
     func testStreamNotEnoughSendBuffer() throws {
-        var frame = Frame(count: 8)
-        defer {
-            frame.finalize(success: true)
-        }
+        try self.connection.context.onQueue {
+            var frame = Frame(count: 8)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
-        defer {
-            stream.sendBuffer.empty()
-        }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
-        stream.sendBuffer.addSendData(sendData, isLast: false)
-        // We just have 4 bytes sendBuffer at offset 0, nothing at offset 10
-        XCTAssertThrowsError(
-            try FrameStreamSendMetadata.write(
-                into: &frame,
-                stats: &stats,
-                stream: stream,
-                offset: 10,
-                length: lengthToWrite,
-                isFinal: false
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
+            stream.send.buffer.addSendData(sendData, isLast: false)
+            // We just have 4 bytes sendBuffer at offset 0, nothing at offset 10
+            XCTAssertThrowsError(
+                try FrameStreamSendMetadata.write(
+                    into: &frame,
+                    stats: &stats,
+                    stream: &stream,
+                    offset: 10,
+                    length: lengthToWrite,
+                    isFinal: false
+                )
             )
-        )
+        }
     }
 
     func testStreamOffsetLengthEmptyWriting() throws {
-        let expectedBytes: [UInt8] = [
-            0x0e,
-            0x04,
-            0x01,
-            0x00,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] = [
+                0x0e,
+                0x04,
+                0x01,
+                0x00,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
+
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
+
+            // Add data to sendBuffer, it won't be sent because write is for 0 length
+            let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
+            defer {
+                stream.send.buffer.empty()
+            }
+            stream.send.buffer.addSendData(sendData, isLast: false)
+
+            _ = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 1,
+                length: 0,
+                isFinal: false
+            )
+            XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
         }
-
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
-
-        // Add data to sendBuffer, it won't be sent because write is for 0 length
-        let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
-        defer {
-            stream.sendBuffer.empty()
-        }
-        stream.sendBuffer.addSendData(sendData, isLast: false)
-
-        _ = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 1,
-            length: 0,
-            isFinal: false
-        )
-        XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
     }
 
     func testStreamOffsetNoLengthShortBuffer() throws {
-        var frame = Frame(count: 3)
-        defer {
-            frame.finalize(success: true)
+        try self.connection.context.onQueue {
+            var frame = Frame(count: 3)
+            defer {
+                frame.finalize(success: true)
+            }
+
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
+            let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
+
+            stream.send.buffer.addSendData(sendDataBeforeOffset10, isLast: false)
+            stream.send.buffer.addSendData(sendData, isLast: false)
+
+            XCTAssertThrowsError(
+                try FrameStreamSendMetadata.write(
+                    into: &frame,
+                    stats: &stats,
+                    stream: &stream,
+                    offset: 10,
+                    length: lengthToWrite,
+                    isFinal: false
+                )
+            )
         }
+    }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
-        let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
-        defer {
-            stream.sendBuffer.empty()
-        }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
+    func testStreamOffsetNoLengthMinimalBuffer() throws {
+        try self.connection.context.onQueue {
+            // If we don't need to write length, it can actually fit one byte
+            let expectedBytes: [UInt8] = [
+                0x0c,
+                0x04,
+                0x0a,
+                0xaa,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        stream.sendBuffer.addSendData(sendDataBeforeOffset10, isLast: false)
-        stream.sendBuffer.addSendData(sendData, isLast: false)
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
+            let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
 
-        XCTAssertThrowsError(
-            try FrameStreamSendMetadata.write(
+            stream.send.buffer.addSendData(sendDataBeforeOffset10, isLast: false)
+            stream.send.buffer.addSendData(sendData, isLast: false)
+
+            let length = try FrameStreamSendMetadata.write(
                 into: &frame,
                 stats: &stats,
-                stream: stream,
+                stream: &stream,
                 offset: 10,
                 length: lengthToWrite,
                 isFinal: false
             )
-        )
-    }
-
-    func testStreamOffsetNoLengthMinimalBuffer() throws {
-        // If we don't need to write length, it can actually fit one byte
-        let expectedBytes: [UInt8] = [
-            0x0c,
-            0x04,
-            0x0a,
-            0xaa,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
+            XCTAssertEqual(length, 1)
+            let frameBytes: [UInt8] = frame.allBytesCopy!
+            XCTAssertEqual(expectedBytes, frameBytes)
         }
-
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
-        let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
-        defer {
-            stream.sendBuffer.empty()
-        }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
-
-        stream.sendBuffer.addSendData(sendDataBeforeOffset10, isLast: false)
-        stream.sendBuffer.addSendData(sendData, isLast: false)
-
-        let length = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 10,
-            length: lengthToWrite,
-            isFinal: false
-        )
-        XCTAssertEqual(length, 1)
-        let frameBytes: [UInt8] = frame.allBytesCopy!
-        XCTAssertEqual(expectedBytes, frameBytes)
     }
 
     func testStreamNoLengthLargeData() throws {
-        let expectedBytes: [UInt8] =
-            [
-                0x0c,
-                0x06,
-                0x0a,
-                0xaa,
-            ] + Array(repeating: 0xbb, count: 65_536) + [0x44]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] =
+                [
+                    0x0c,
+                    0x06,
+                    0x0a,
+                    0xaa,
+                ] + Array(repeating: 0xbb, count: 65_536) + [0x44]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendData = Frame(
-            copyBuffer: [0xaa] + Array(repeating: 0xbb, count: 65_536) + [0x44]
-        )
-        let sendDataBeforeOffset10 = Frame(
-            copyBuffer: Array(repeating: UInt8(0), count: 10)
-        )
-        defer {
-            stream.sendBuffer.empty()
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendData = Frame(
+                copyBuffer: [0xaa] + Array(repeating: 0xbb, count: 65_536) + [0x44]
+            )
+            let sendDataBeforeOffset10 = Frame(
+                copyBuffer: Array(repeating: UInt8(0), count: 10)
+            )
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
+            stream.send.buffer.addSendData(sendDataBeforeOffset10, isLast: false)
+            stream.send.buffer.addSendData(sendData, isLast: false)
+            let length = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 10,
+                length: lengthToWrite,
+                isFinal: false
+            )
+            XCTAssertEqual(length, Int(lengthToWrite))
+            let frameBytes: [UInt8] = frame.allBytesCopy!
+            XCTAssertEqual(expectedBytes, frameBytes)
         }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
-        stream.sendBuffer.addSendData(sendDataBeforeOffset10, isLast: false)
-        stream.sendBuffer.addSendData(sendData, isLast: false)
-        let length = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 10,
-            length: lengthToWrite,
-            isFinal: false
-        )
-        XCTAssertEqual(length, Int(lengthToWrite))
-        let frameBytes: [UInt8] = frame.allBytesCopy!
-        XCTAssertEqual(expectedBytes, frameBytes)
     }
 
     func testStreamLengthLargeDataCannotFit() throws {
-        // A very large stream data, yielding a large VLE encoded Length field
-        let streamData: [UInt8] = [0xaa] + Array(repeating: 0xbb, count: 65_536) + [0x44]
-        let expectedBytes: [UInt8] =
-            [
-                0x0e,
-                0x06,
-                0x0a,
-                0x80, 0x01, 0x00, 0x01,  // 65537 in VLE!
-            ] + streamData
-        // Not enough space, but enough that Length field will be needed
-        var frame = Frame(count: expectedBytes.count - 1)
-        defer {
-            frame.finalize(success: true)
-        }
+        try self.connection.context.onQueue {
+            // A very large stream data, yielding a large VLE encoded Length field
+            let streamData: [UInt8] = [0xaa] + Array(repeating: 0xbb, count: 65_536) + [0x44]
+            let expectedBytes: [UInt8] =
+                [
+                    0x0e,
+                    0x06,
+                    0x0a,
+                    0x80, 0x01, 0x00, 0x01,  // 65537 in VLE!
+                ] + streamData
+            // Not enough space, but enough that Length field will be needed
+            var frame = Frame(count: expectedBytes.count - 1)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: streamData)
-        let sendDataBeforeOffset10 = Frame(
-            copyBuffer: Array(repeating: UInt8(0), count: 10)
-        )
-        defer {
-            stream.sendBuffer.empty()
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: streamData)
+            let sendDataBeforeOffset10 = Frame(
+                copyBuffer: Array(repeating: UInt8(0), count: 10)
+            )
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
+            stream.send.buffer.addSendData(sendDataBeforeOffset10, isLast: false)
+            stream.send.buffer.addSendData(sendData, isLast: false)
+            let length = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 10,
+                length: lengthToWrite,
+                isFinal: false
+            )
+            XCTAssertEqual(length, Int(lengthToWrite) - 1)  // Subtract the byte that cannot fit
+            var expectedBytesActuallyWritten = expectedBytes
+            expectedBytesActuallyWritten.removeLast()  // Remove the byte that cannot fit
+            let frameBytes: [UInt8] = frame.allBytesCopy!
+            XCTAssertEqual(expectedBytesActuallyWritten, frameBytes)
         }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
-        stream.sendBuffer.addSendData(sendDataBeforeOffset10, isLast: false)
-        stream.sendBuffer.addSendData(sendData, isLast: false)
-        let length = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 10,
-            length: lengthToWrite,
-            isFinal: false
-        )
-        XCTAssertEqual(length, Int(lengthToWrite) - 1)  // Subtract the byte that cannot fit
-        var expectedBytesActuallyWritten = expectedBytes
-        expectedBytesActuallyWritten.removeLast()  // Remove the byte that cannot fit
-        let frameBytes: [UInt8] = frame.allBytesCopy!
-        XCTAssertEqual(expectedBytesActuallyWritten, frameBytes)
     }
 
     func testStreamLengthLargeData() throws {
-        // A very large stream data, yielding a large VLE encoded Length field
-        let streamData: [UInt8] = [0xaa] + Array(repeating: 0xbb, count: 65_536) + [0x44]
-        let expectedBytes: [UInt8] =
-            [
-                0x0e,
-                0x06,
-                0x0a,
-                0x80, 0x01, 0x00, 0x02,  // 65538 in VLE!
-            ] + streamData
-        // Data fits exactly with Length field
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
+        try self.connection.context.onQueue {
+            // A very large stream data, yielding a large VLE encoded Length field
+            let streamData: [UInt8] = [0xaa] + Array(repeating: 0xbb, count: 65_536) + [0x44]
+            let expectedBytes: [UInt8] =
+                [
+                    0x0e,
+                    0x06,
+                    0x0a,
+                    0x80, 0x01, 0x00, 0x02,  // 65538 in VLE!
+                ] + streamData
+            // Data fits exactly with Length field
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: streamData)
-        let sendDataBeforeOffset10 = Frame(
-            copyBuffer: Array(repeating: UInt8(0), count: 10)
-        )
-        defer {
-            stream.sendBuffer.empty()
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: streamData)
+            let sendDataBeforeOffset10 = Frame(
+                copyBuffer: Array(repeating: UInt8(0), count: 10)
+            )
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
+            stream.send.buffer.addSendData(sendDataBeforeOffset10, isLast: false)
+            stream.send.buffer.addSendData(sendData, isLast: false)
+            let length = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 10,
+                length: lengthToWrite,
+                isFinal: false
+            )
+            XCTAssertEqual(length, Int(lengthToWrite))
+            let frameBytes: [UInt8] = frame.allBytesCopy!
+            XCTAssertEqual(expectedBytes, frameBytes)
         }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
-        stream.sendBuffer.addSendData(sendDataBeforeOffset10, isLast: false)
-        stream.sendBuffer.addSendData(sendData, isLast: false)
-        let length = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 10,
-            length: lengthToWrite,
-            isFinal: false
-        )
-        XCTAssertEqual(length, Int(lengthToWrite))
-        let frameBytes: [UInt8] = frame.allBytesCopy!
-        XCTAssertEqual(expectedBytes, frameBytes)
     }
 
     func testStreamLengthLargeDataExtraSpace() throws {
-        // A very large stream data, yielding a large VLE encoded Length field
-        let streamData: [UInt8] = [0xaa] + Array(repeating: 0xbb, count: 65_536) + [0x44]
-        let expectedBytes: [UInt8] =
-            [
-                0x0e,
-                0x06,
-                0x0a,
-                0x80, 0x01, 0x00, 0x02,  // 65538 in VLE!
-            ] + streamData
-        // Bit of extra space, but not so much that Length field isn't necessary
-        var frame = Frame(count: expectedBytes.count + 1)
-        defer {
-            frame.finalize(success: true)
-        }
+        try self.connection.context.onQueue {
+            // A very large stream data, yielding a large VLE encoded Length field
+            let streamData: [UInt8] = [0xaa] + Array(repeating: 0xbb, count: 65_536) + [0x44]
+            let expectedBytes: [UInt8] =
+                [
+                    0x0e,
+                    0x06,
+                    0x0a,
+                    0x80, 0x01, 0x00, 0x02,  // 65538 in VLE!
+                ] + streamData
+            // Bit of extra space, but not so much that Length field isn't necessary
+            var frame = Frame(count: expectedBytes.count + 1)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: streamData)
-        let sendDataBeforeOffset10 = Frame(
-            copyBuffer: Array(repeating: UInt8(0), count: 10)
-        )
-        defer {
-            stream.sendBuffer.empty()
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: streamData)
+            let sendDataBeforeOffset10 = Frame(
+                copyBuffer: Array(repeating: UInt8(0), count: 10)
+            )
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
+            stream.send.buffer.addSendData(sendDataBeforeOffset10, isLast: false)
+            stream.send.buffer.addSendData(sendData, isLast: false)
+            let length = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 10,
+                length: lengthToWrite,
+                isFinal: false
+            )
+            XCTAssertEqual(length, Int(lengthToWrite))
+            var frameBytes: [UInt8] = frame.allBytesCopy!
+            frameBytes.removeLast(1)  // Remove the extra space
+            XCTAssertEqual(expectedBytes, frameBytes)
         }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
-        stream.sendBuffer.addSendData(sendDataBeforeOffset10, isLast: false)
-        stream.sendBuffer.addSendData(sendData, isLast: false)
-        let length = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 10,
-            length: lengthToWrite,
-            isFinal: false
-        )
-        XCTAssertEqual(length, Int(lengthToWrite))
-        var frameBytes: [UInt8] = frame.allBytesCopy!
-        frameBytes.removeLast(1)  // Remove the extra space
-        XCTAssertEqual(expectedBytes, frameBytes)
     }
 
     func testStreamLengthVLEBreakingPoint() throws {
-        // Case of 1 byte VLE vs 2 byte VLE requested
-        // 64 byte stream data, but only 63 will fit!
-        let streamData: [UInt8] = [0xaa] + Array(repeating: 0xbb, count: 62) + [0x44]
-        var expectedBytes: [UInt8] =
-            [
-                0x0e,
-                0x06,
-                0x0a,
-                0x3f,  // 63 in VLE encoding (1 byte)
-            ] + streamData
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
+        try self.connection.context.onQueue {
+            // Case of 1 byte VLE vs 2 byte VLE requested
+            // 64 byte stream data, but only 63 will fit!
+            let streamData: [UInt8] = [0xaa] + Array(repeating: 0xbb, count: 62) + [0x44]
+            var expectedBytes: [UInt8] =
+                [
+                    0x0e,
+                    0x06,
+                    0x0a,
+                    0x3f,  // 63 in VLE encoding (1 byte)
+                ] + streamData
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: streamData)
-        let sendDataBeforeOffset10 = Frame(
-            copyBuffer: Array(repeating: UInt8(0), count: 10)
-        )
-        defer {
-            stream.sendBuffer.empty()
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: streamData)
+            let sendDataBeforeOffset10 = Frame(
+                copyBuffer: Array(repeating: UInt8(0), count: 10)
+            )
+            defer {
+                stream.send.buffer.empty()
+            }
+            let requestedLengthToWrite = UInt64(sendData.unclaimedLength)
+            stream.send.buffer.addSendData(sendDataBeforeOffset10, isLast: false)
+            stream.send.buffer.addSendData(sendData, isLast: false)
+            let length = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 10,
+                length: requestedLengthToWrite,
+                isFinal: false
+            )
+            XCTAssertEqual(length, Int(requestedLengthToWrite) - 1)  // Subtract byte that won't fit
+            var frameBytes: [UInt8] = frame.allBytesCopy!
+            frameBytes.removeLast(1)  // Remove the extra unused byte
+            expectedBytes.removeLast(1)  // Remove the byte that won't fit
+            XCTAssertEqual(expectedBytes, frameBytes)
         }
-        let requestedLengthToWrite = UInt64(sendData.unclaimedLength)
-        stream.sendBuffer.addSendData(sendDataBeforeOffset10, isLast: false)
-        stream.sendBuffer.addSendData(sendData, isLast: false)
-        let length = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 10,
-            length: requestedLengthToWrite,
-            isFinal: false
-        )
-        XCTAssertEqual(length, Int(requestedLengthToWrite) - 1)  // Subtract byte that won't fit
-        var frameBytes: [UInt8] = frame.allBytesCopy!
-        frameBytes.removeLast(1)  // Remove the extra unused byte
-        expectedBytes.removeLast(1)  // Remove the byte that won't fit
-        XCTAssertEqual(expectedBytes, frameBytes)
     }
 
     // MARK: Stream, Offset+Length+Final (0x0f)
@@ -1599,248 +1717,272 @@ class QUICFrameTests: XCTestCase {
     }
 
     func testStreamOffsetLengthFinalWriting() throws {
-        let expectedBytes: [UInt8] = [
-            0x0f,
-            0x06,
-            0x0a,
-            0x04,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] = [
+                0x0f,
+                0x06,
+                0x0a,
+                0x04,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
 
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
-        let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
-        defer {
-            stream.sendBuffer.empty()
-        }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
-        stream.sendBuffer.addSendData(sendDataBeforeOffset10, isLast: false)
-        stream.sendBuffer.addSendData(sendData, isLast: true)
-        _ = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 10,
-            length: lengthToWrite,
-            isFinal: true
-        )
-        XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
-    }
-
-    func testStreamOffsetLengthFinalEmptyWriting() throws {
-        let expectedBytes: [UInt8] = [
-            0x0f,
-            0x04,
-            0x01,
-            0x00,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
-
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
-        _ = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 1,
-            length: 0,
-            isFinal: true
-        )
-        XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
-    }
-
-    func testStreamOffsetFinalWriting() throws {
-        let expectedBytes: [UInt8] = [
-            0x0d,
-            0x06,
-            0x0a,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
-
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
-        let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
-        defer {
-            stream.sendBuffer.empty()
-        }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
-        stream.sendBuffer.addSendData(sendDataBeforeOffset10, isLast: false)
-        stream.sendBuffer.addSendData(sendData, isLast: true)
-        let length = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 10,
-            length: lengthToWrite,
-            isFinal: true
-        )
-        XCTAssertEqual(length, Int(lengthToWrite))
-        let frameBytes: [UInt8] = frame.allBytesCopy!
-        XCTAssertEqual(expectedBytes, frameBytes)
-    }
-
-    func testStreamOffsetFinalWriteShort() throws {
-        let expectedBytes: [UInt8] = [
-            0x0c,
-            0x06,
-            0x0a,
-            0xaa,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
-
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
-        let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
-        defer {
-            stream.sendBuffer.empty()
-        }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
-        stream.sendBuffer.addSendData(sendDataBeforeOffset10, isLast: false)
-        stream.sendBuffer.addSendData(sendData, isLast: true)
-        let length = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 10,
-            length: lengthToWrite,
-            isFinal: true
-        )
-        XCTAssertEqual(length, 1)
-        let frameBytes: [UInt8] = frame.allBytesCopy!
-        XCTAssertEqual(expectedBytes, frameBytes)
-    }
-
-    func testStreamOffsetFinalEmptyWriting() throws {
-        let expectedBytes: [UInt8] = [
-            0x0d,
-            0x06,
-            0x0a,
-        ]
-        var frame = Frame(count: expectedBytes.count)
-        defer {
-            frame.finalize(success: true)
-        }
-
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        // Putting data in stream's send buffer, even though it should not be used,
-        // just to check if that affects the test outcome
-        let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
-        let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
-        defer {
-            stream.sendBuffer.empty()
-        }
-        stream.sendBuffer.addSendData(sendDataBeforeOffset10, isLast: false)
-        stream.sendBuffer.addSendData(sendData, isLast: true)
-        let length = try FrameStreamSendMetadata.write(
-            into: &frame,
-            stats: &stats,
-            stream: stream,
-            offset: 10,
-            length: 0,
-            isFinal: true
-        )
-        XCTAssertEqual(length, 0)
-        let frameBytes: [UInt8] = frame.allBytesCopy!
-        XCTAssertEqual(expectedBytes, frameBytes)
-    }
-
-    func testStreamOffsetFinalShortBuffer() throws {
-        var frame = Frame(count: 3)
-        defer {
-            frame.finalize(success: true)
-        }
-
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
-        let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
-        defer {
-            stream.sendBuffer.empty()
-        }
-        let lengthToWrite = UInt64(sendData.unclaimedLength)
-        stream.sendBuffer.addSendData(sendDataBeforeOffset10, isLast: false)
-        stream.sendBuffer.addSendData(sendData, isLast: true)
-        XCTAssertThrowsError(
-            try FrameStreamSendMetadata.write(
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
+            let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
+            stream.send.buffer.addSendData(sendDataBeforeOffset10, isLast: false)
+            stream.send.buffer.addSendData(sendData, isLast: true)
+            _ = try FrameStreamSendMetadata.write(
                 into: &frame,
                 stats: &stats,
-                stream: stream,
+                stream: &stream,
                 offset: 10,
                 length: lengthToWrite,
                 isFinal: true
             )
-        )
+            XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
+        }
+    }
+
+    func testStreamOffsetLengthFinalEmptyWriting() throws {
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] = [
+                0x0f,
+                0x04,
+                0x01,
+                0x00,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
+
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(4), logPrefixer: .init("Test"))
+            _ = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 1,
+                length: 0,
+                isFinal: true
+            )
+            XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
+        }
+    }
+
+    func testStreamOffsetFinalWriting() throws {
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] = [
+                0x0d,
+                0x06,
+                0x0a,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
+
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
+            let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
+            stream.send.buffer.addSendData(sendDataBeforeOffset10, isLast: false)
+            stream.send.buffer.addSendData(sendData, isLast: true)
+            let length = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 10,
+                length: lengthToWrite,
+                isFinal: true
+            )
+            XCTAssertEqual(length, Int(lengthToWrite))
+            let frameBytes: [UInt8] = frame.allBytesCopy!
+            XCTAssertEqual(expectedBytes, frameBytes)
+        }
+    }
+
+    func testStreamOffsetFinalWriteShort() throws {
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] = [
+                0x0c,
+                0x06,
+                0x0a,
+                0xaa,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
+
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
+            let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
+            stream.send.buffer.addSendData(sendDataBeforeOffset10, isLast: false)
+            stream.send.buffer.addSendData(sendData, isLast: true)
+            let length = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 10,
+                length: lengthToWrite,
+                isFinal: true
+            )
+            XCTAssertEqual(length, 1)
+            let frameBytes: [UInt8] = frame.allBytesCopy!
+            XCTAssertEqual(expectedBytes, frameBytes)
+        }
+    }
+
+    func testStreamOffsetFinalEmptyWriting() throws {
+        try self.connection.context.onQueue {
+            let expectedBytes: [UInt8] = [
+                0x0d,
+                0x06,
+                0x0a,
+            ]
+            var frame = Frame(count: expectedBytes.count)
+            defer {
+                frame.finalize(success: true)
+            }
+
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            // Putting data in stream's send buffer, even though it should not be used,
+            // just to check if that affects the test outcome
+            let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
+            let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
+            defer {
+                stream.send.buffer.empty()
+            }
+            stream.send.buffer.addSendData(sendDataBeforeOffset10, isLast: false)
+            stream.send.buffer.addSendData(sendData, isLast: true)
+            let length = try FrameStreamSendMetadata.write(
+                into: &frame,
+                stats: &stats,
+                stream: &stream,
+                offset: 10,
+                length: 0,
+                isFinal: true
+            )
+            XCTAssertEqual(length, 0)
+            let frameBytes: [UInt8] = frame.allBytesCopy!
+            XCTAssertEqual(expectedBytes, frameBytes)
+        }
+    }
+
+    func testStreamOffsetFinalShortBuffer() throws {
+        try self.connection.context.onQueue {
+            var frame = Frame(count: 3)
+            defer {
+                frame.finalize(success: true)
+            }
+
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(6), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: [0xaa, 0xbb, 0xcc, 0x44])
+            let sendDataBeforeOffset10 = Frame(copyBuffer: Array(repeating: UInt8(0), count: 10))
+            defer {
+                stream.send.buffer.empty()
+            }
+            let lengthToWrite = UInt64(sendData.unclaimedLength)
+            stream.send.buffer.addSendData(sendDataBeforeOffset10, isLast: false)
+            stream.send.buffer.addSendData(sendData, isLast: true)
+            XCTAssertThrowsError(
+                try FrameStreamSendMetadata.write(
+                    into: &frame,
+                    stats: &stats,
+                    stream: &stream,
+                    offset: 10,
+                    length: lengthToWrite,
+                    isFinal: true
+                )
+            )
+        }
     }
 
     #if NETWORK_PERF_TESTS
     func testStreamHeaderSizePerformance() {
-        let stream = QUICStreamInstance(parent: connection, inbound: false)
-        stream.setup(streamID: QUICStreamID(1), logPrefixer: .init("Test"))
-        let sendData = Frame(copyBuffer: [UInt8](repeating: 0xab, count: 1400))
-        stream.sendBuffer.addSendData(sendData, isLast: false)
+        try self.connection.context.onQueue {
+            var stream = QUICStreamInstance(parent: connection, inbound: false)
+            defer { stream.destroyFromExternalTest() }
+            stream.setup(streamID: QUICStreamID(1), logPrefixer: .init("Test"))
+            let sendData = Frame(copyBuffer: [UInt8](repeating: 0xab, count: 1400))
+            stream.send.buffer.addSendData(sendData, isLast: false)
 
-        measure {
-            for _ in 0..<100_000_000 {
-                _ = FrameStreamSendMetadata.headerSizeForAvailableSize(
-                    streamID: QUICStreamID(1),
-                    offset: 10,
-                    availableSize: 1200
-                )
+            measure {
+                for _ in 0..<100_000_000 {
+                    _ = FrameStreamSendMetadata.headerSizeForAvailableSize(
+                        streamID: QUICStreamID(1),
+                        offset: 10,
+                        availableSize: 1200
+                    )
+                }
             }
+            let headerSize = FrameStreamSendMetadata.headerSizeForAvailableSize(
+                streamID: QUICStreamID(1),
+                offset: 10,
+                availableSize: 1200
+            )
+            XCTAssertEqual(headerSize, 5)
         }
-        let headerSize = FrameStreamSendMetadata.headerSizeForAvailableSize(
-            streamID: QUICStreamID(1),
-            offset: 10,
-            availableSize: 1200
-        )
-        XCTAssertEqual(headerSize, 5)
     }
 
     func testStreamHeaderWritePerformance() {
-        var frame = Frame(count: 1400)
-        defer {
-            frame.finalize(success: false)
-        }
-        var streams: [QUICStreamInstance] = []
-        for idx in 0..<1_000 {
-            let stream = QUICStreamInstance(parent: connection, inbound: false)
-            stream.setup(
-                streamID: QUICStreamID(UInt64(idx))!,
-                logPrefixer: .init("Test")
-            )
-            streams.append(stream)
-        }
+        try self.connection.context.onQueue {
+            var frame = Frame(count: 1400)
+            defer {
+                frame.finalize(success: false)
+            }
+            var streams: [QUICStreamInstance] = []
+            for idx in 0..<1_000 {
+                var stream = QUICStreamInstance(parent: connection, inbound: false)
+                defer { stream.destroyFromExternalTest() }
+                stream.setup(
+                    streamID: QUICStreamID(UInt64(idx))!,
+                    logPrefixer: .init("Test")
+                )
+                streams.append(stream)
+            }
 
-        measure {
-            for idx in 0..<10_000 {
-                for stream in streams {
-                    _ = try! FrameStreamSendMetadata.write(
-                        into: &frame,
-                        stats: &stats,
-                        stream: stream,
-                        offset: UInt64(idx),
-                        length: 0,
-                        isFinal: false
-                    )
-                    frame.startOffset = 0
+            measure {
+                for idx in 0..<10_000 {
+                    for stream in streams {
+                        _ = try! FrameStreamSendMetadata.write(
+                            into: &frame,
+                            stats: &stats,
+                            stream: &stream,
+                            offset: UInt64(idx),
+                            length: 0,
+                            isFinal: false
+                        )
+                        frame.startOffset = 0
+                    }
                 }
             }
         }
@@ -2588,187 +2730,225 @@ class QUICFrameTests: XCTestCase {
     // MARK: Datagram (0x30)
 
     func testDatagramInit() throws {
-        let bytes: [UInt8] = [
-            0x30,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: false,
-            useContextID: false,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.flowID, nil)
-        XCTAssertEqual(quicFrame.contextID, nil)
-        XCTAssertEqual(quicFrame.length, 4)
-        XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x30,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: false,
+                useContextID: false,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.flowID, nil)
+            XCTAssertEqual(quicFrame.contextID, nil)
+            XCTAssertEqual(quicFrame.length, 4)
+            XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
     }
 
     func testDatagramInitEmpty() throws {
-        let bytes: [UInt8] = [
-            0x30
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: false,
-            useContextID: false,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.flowID, nil)
-        XCTAssertEqual(quicFrame.contextID, nil)
-        XCTAssertEqual(quicFrame.length, 0)
-        XCTAssertEqual(quicFrame.data, [])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x30
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: false,
+                useContextID: false,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.flowID, nil)
+            XCTAssertEqual(quicFrame.contextID, nil)
+            XCTAssertEqual(quicFrame.length, 0)
+            XCTAssertEqual(quicFrame.data, [])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
     }
 
     func testDatagramFlowIDInit() throws {
-        let bytes: [UInt8] = [
-            0x30,
-            0x40, 0x4d,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: true,
-            useContextID: false,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.contextID, nil)
-        XCTAssertEqual(quicFrame.flowID, 77)
-        XCTAssertEqual(quicFrame.length, 4)
-        XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x30,
+                0x40, 0x4d,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: true,
+                useContextID: false,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.contextID, nil)
+            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.length, 4)
+            XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
     }
 
     func testDatagramFlowIDInitEmpty() throws {
-        let bytes: [UInt8] = [
-            0x30,
-            0x40, 0x4d,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: true,
-            useContextID: false,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.contextID, nil)
-        XCTAssertEqual(quicFrame.flowID, 77)
-        XCTAssertEqual(quicFrame.length, 0)
-        XCTAssertEqual(quicFrame.data, [])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x30,
+                0x40, 0x4d,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: true,
+                useContextID: false,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.contextID, nil)
+            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.length, 0)
+            XCTAssertEqual(quicFrame.data, [])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
     }
 
     func testDatagramContextIDInit() throws {
-        let bytes: [UInt8] = [
-            0x30,
-            0x0d,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: false,
-            useContextID: true,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.contextID, 13)
-        XCTAssertEqual(quicFrame.flowID, nil)
-        XCTAssertEqual(quicFrame.length, 4)
-        XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x30,
+                0x0d,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: false,
+                useContextID: true,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.contextID, 13)
+            XCTAssertEqual(quicFrame.flowID, nil)
+            XCTAssertEqual(quicFrame.length, 4)
+            XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
     }
 
     func testDatagramContextIDInitEmpty() throws {
-        let bytes: [UInt8] = [
-            0x30,
-            0x0d,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: false,
-            useContextID: true,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.contextID, 13)
-        XCTAssertEqual(quicFrame.flowID, nil)
-        XCTAssertEqual(quicFrame.length, 0)
-        XCTAssertEqual(quicFrame.data, [])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x30,
+                0x0d,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: false,
+                useContextID: true,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.contextID, 13)
+            XCTAssertEqual(quicFrame.flowID, nil)
+            XCTAssertEqual(quicFrame.length, 0)
+            XCTAssertEqual(quicFrame.data, [])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
     }
 
     func testDatagramFlowIDContextIDInit() throws {
-        let bytes: [UInt8] = [
-            0x30,
-            0x40, 0x4d,
-            0x0d,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: true,
-            useContextID: true,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.contextID, 13)
-        XCTAssertEqual(quicFrame.flowID, 77)
-        XCTAssertEqual(quicFrame.length, 4)
-        XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
-    }
-
-    func testDatagramFlowIDContextIDInitEmpty() throws {
-        let bytes: [UInt8] = [
-            0x30,
-            0x40, 0x4d,
-            0x0d,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: true,
-            useContextID: true,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.contextID, 13)
-        XCTAssertEqual(quicFrame.flowID, 77)
-        XCTAssertEqual(quicFrame.length, 0)
-        XCTAssertEqual(quicFrame.data, [])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
-    }
-
-    func testDatagramFlowIDContextIDInitTruncated() throws {
-        let bytes: [UInt8] = [
-            0x30,
-            0x40, 0x4d,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        do {
-            _ = try FrameDatagram(
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x30,
+                0x40, 0x4d,
+                0x0d,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
                 frame: &frame,
                 useFlowID: true,
                 useContextID: true,
-                connection: connection
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
             )
-            XCTFail("Should have thrown error for frame creation")
+            XCTAssertEqual(quicFrame.contextID, 13)
+            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.length, 4)
+            XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
+    }
+
+    func testDatagramFlowIDContextIDInitEmpty() throws {
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x30,
+                0x40, 0x4d,
+                0x0d,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: true,
+                useContextID: true,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.contextID, 13)
+            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.length, 0)
+            XCTAssertEqual(quicFrame.data, [])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
+    }
+
+    func testDatagramFlowIDContextIDInitTruncated() throws {
+        do {
+            try connection.context.onQueue {
+                let bytes: [UInt8] = [
+                    0x30,
+                    0x40, 0x4d,
+                ]
+                var frame = Frame(copyBuffer: bytes)
+                defer {
+                    frame.finalize(success: true)
+                }
+                _ = try FrameDatagram(
+                    frame: &frame,
+                    useFlowID: true,
+                    useContextID: true,
+                    connection: connection,
+                    stats: &connection.stats,
+                    in: &connection.context.eventContext
+                )
+                XCTFail("Should have thrown error for frame creation")
+            }
         } catch {
             // Expect error
         }
-        frame.finalize(success: true)
     }
 
     func testDatagramWriting() throws {
@@ -2993,196 +3173,234 @@ class QUICFrameTests: XCTestCase {
     // MARK: DatagramWithLength (0x30)
 
     func testDatagramLengthInit() throws {
-        let bytes: [UInt8] = [
-            0x31,
-            0x04,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: false,
-            useContextID: false,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.flowID, nil)
-        XCTAssertEqual(quicFrame.contextID, nil)
-        XCTAssertEqual(quicFrame.length, 4)
-        XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x31,
+                0x04,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: false,
+                useContextID: false,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.flowID, nil)
+            XCTAssertEqual(quicFrame.contextID, nil)
+            XCTAssertEqual(quicFrame.length, 4)
+            XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
     }
 
     func testDatagramLengthInitEmpty() throws {
-        let bytes: [UInt8] = [
-            0x31,
-            0x00,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: false,
-            useContextID: false,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.flowID, nil)
-        XCTAssertEqual(quicFrame.contextID, nil)
-        XCTAssertEqual(quicFrame.length, 0)
-        XCTAssertEqual(quicFrame.data, [])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x31,
+                0x00,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: false,
+                useContextID: false,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.flowID, nil)
+            XCTAssertEqual(quicFrame.contextID, nil)
+            XCTAssertEqual(quicFrame.length, 0)
+            XCTAssertEqual(quicFrame.data, [])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
     }
 
     func testDatagramLengthFlowIDInit() throws {
-        let bytes: [UInt8] = [
-            0x31,
-            0x06,
-            0x40, 0x4d,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: true,
-            useContextID: false,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.contextID, nil)
-        XCTAssertEqual(quicFrame.flowID, 77)
-        XCTAssertEqual(quicFrame.length, 4)
-        XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x31,
+                0x06,
+                0x40, 0x4d,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: true,
+                useContextID: false,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.contextID, nil)
+            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.length, 4)
+            XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
     }
 
     func testDatagramLengthFlowIDInitEmpty() throws {
-        let bytes: [UInt8] = [
-            0x31,
-            0x02,
-            0x40, 0x4d,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: true,
-            useContextID: false,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.contextID, nil)
-        XCTAssertEqual(quicFrame.flowID, 77)
-        XCTAssertEqual(quicFrame.length, 0)
-        XCTAssertEqual(quicFrame.data, [])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x31,
+                0x02,
+                0x40, 0x4d,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: true,
+                useContextID: false,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.contextID, nil)
+            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.length, 0)
+            XCTAssertEqual(quicFrame.data, [])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
     }
 
     func testDatagramLengthContextIDInit() throws {
-        let bytes: [UInt8] = [
-            0x31,
-            0x05,
-            0x0d,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: false,
-            useContextID: true,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.contextID, 13)
-        XCTAssertEqual(quicFrame.flowID, nil)
-        XCTAssertEqual(quicFrame.length, 4)
-        XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x31,
+                0x05,
+                0x0d,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: false,
+                useContextID: true,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.contextID, 13)
+            XCTAssertEqual(quicFrame.flowID, nil)
+            XCTAssertEqual(quicFrame.length, 4)
+            XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
     }
 
     func testDatagramLengthContextIDInitEmpty() throws {
-        let bytes: [UInt8] = [
-            0x31,
-            0x01,
-            0x0d,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: false,
-            useContextID: true,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.contextID, 13)
-        XCTAssertEqual(quicFrame.flowID, nil)
-        XCTAssertEqual(quicFrame.length, 0)
-        XCTAssertEqual(quicFrame.data, [])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x31,
+                0x01,
+                0x0d,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: false,
+                useContextID: true,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.contextID, 13)
+            XCTAssertEqual(quicFrame.flowID, nil)
+            XCTAssertEqual(quicFrame.length, 0)
+            XCTAssertEqual(quicFrame.data, [])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
     }
 
     func testDatagramLengthFlowIDContextIDInit() throws {
-        let bytes: [UInt8] = [
-            0x31,
-            0x07,
-            0x40, 0x4d,
-            0x0d,
-            0xaa, 0xbb, 0xcc, 0x44,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: true,
-            useContextID: true,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.contextID, 13)
-        XCTAssertEqual(quicFrame.flowID, 77)
-        XCTAssertEqual(quicFrame.length, 4)
-        XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
-    }
-
-    func testDatagramLengthFlowIDContextIDInitEmpty() throws {
-        let bytes: [UInt8] = [
-            0x31,
-            0x03,
-            0x40, 0x4d,
-            0x0d,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: true,
-            useContextID: true,
-            connection: connection
-        )
-        XCTAssertEqual(quicFrame.contextID, 13)
-        XCTAssertEqual(quicFrame.flowID, 77)
-        XCTAssertEqual(quicFrame.length, 0)
-        XCTAssertEqual(quicFrame.data, [])
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
-    }
-
-    func testDatagramLengthFlowIDContextIDInitTruncated() throws {
-        let bytes: [UInt8] = [
-            0x31,
-            0x03,
-            0x40, 0x4d,
-        ]
-        var frame = Frame(copyBuffer: bytes)
-        do {
-            _ = try FrameDatagram(
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x31,
+                0x07,
+                0x40, 0x4d,
+                0x0d,
+                0xaa, 0xbb, 0xcc, 0x44,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
                 frame: &frame,
                 useFlowID: true,
                 useContextID: true,
-                connection: connection
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
             )
-            XCTFail("Should have thrown error for frame creation")
+            XCTAssertEqual(quicFrame.contextID, 13)
+            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.length, 4)
+            XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
+    }
+
+    func testDatagramLengthFlowIDContextIDInitEmpty() throws {
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x31,
+                0x03,
+                0x40, 0x4d,
+                0x0d,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: true,
+                useContextID: true,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.contextID, 13)
+            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.length, 0)
+            XCTAssertEqual(quicFrame.data, [])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
+    }
+
+    func testDatagramLengthFlowIDContextIDInitTruncated() throws {
+        do {
+            try connection.context.onQueue {
+                let bytes: [UInt8] = [
+                    0x31,
+                    0x03,
+                    0x40, 0x4d,
+                ]
+                var frame = Frame(copyBuffer: bytes)
+                defer {
+                    frame.finalize(success: true)
+                }
+                _ = try FrameDatagram(
+                    frame: &frame,
+                    useFlowID: true,
+                    useContextID: true,
+                    connection: connection,
+                    stats: &connection.stats,
+                    in: &connection.context.eventContext
+                )
+                XCTFail("Should have thrown error for frame creation")
+            }
         } catch {
             // Expect error
         }
-        frame.finalize(success: true)
     }
 
     func testDatagramLengthWriting() throws {
@@ -3411,35 +3629,44 @@ class QUICFrameTests: XCTestCase {
     }
 
     func testDatagramNoLengthParsing() throws {
-        // Test parsing a datagram frame without length
-        let data: [UInt8] = [0xaa, 0xbb, 0xcc, 0x44, 0xde, 0xad, 0xbe, 0xef]
-        var bytes: [UInt8] = [
-            0x30,  // Datagram frame type (no length field)
-            0x40, 0x4d,
-            0x0d,
-        ]
-        // Add the data to the end
-        for byte in data {
-            bytes.append(byte)
-        }
-        var frame = Frame(copyBuffer: bytes)
-        var quicFrame = try FrameDatagram(
-            frame: &frame,
-            useFlowID: true,
-            useContextID: true,
-            connection: connection
-        )
+        try connection.context.onQueue {
+            // Test parsing a datagram frame without length
+            let data: [UInt8] = [0xaa, 0xbb, 0xcc, 0x44, 0xde, 0xad, 0xbe, 0xef]
+            var bytes: [UInt8] = [
+                0x30,  // Datagram frame type (no length field)
+                0x40, 0x4d,
+                0x0d,
+            ]
+            // Add the data to the end
+            for byte in data {
+                bytes.append(byte)
+            }
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useFlowID: true,
+                useContextID: true,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
 
-        XCTAssertEqual(quicFrame.flowID, 77)
-        XCTAssertEqual(quicFrame.contextID, 13)
-        XCTAssertEqual(quicFrame.length, 8)
-        XCTAssertEqual(quicFrame.data, data)
-        quicFrame.frame.finalize(success: true)
-        frame.finalize(success: true)
+            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.contextID, 13)
+            XCTAssertEqual(quicFrame.length, 8)
+            XCTAssertEqual(quicFrame.data, data)
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
     }
 
     func testDatagramBadLengthParsing() throws {
-        let connection = QUICConnection(context: NetworkContext.implicitContext)
+        let connection = NetworkContext.implicitContext.onQueue {
+            let connection = QUICConnection(context: NetworkContext.implicitContext)
+            connection.setLocalMaxDatagramFrameSizeFromExternalTest(65535)
+            return connection
+        }
+        defer { connection.context.onQueue { connection.destroyFromExternalTest() } }
 
         let bytes: [UInt8] = [
             0x31,  // type: DATAGRAM with length
@@ -3447,21 +3674,25 @@ class QUICFrameTests: XCTestCase {
             0x00,  // flowID VLE = 0  → headerOverhead = 1
             0x00, 0x00,  // remainingBytes = 2
         ]
-        var frame = Frame(copyBuffer: bytes)
-        defer {
-            frame.finalize(success: true)
-        }
         var threwError = false
         do {
-            // Ask to parse flow ID and context ID, even though the length doesn't allow for them
-            var quicFrame = try FrameDatagram(
-                frame: &frame,
-                useFlowID: true,
-                useContextID: false,
-                connection: connection
-            )
+            try connection.context.onQueue {
+                var frame = Frame(copyBuffer: bytes)
+                defer {
+                    frame.finalize(success: true)
+                }
+                // Ask to parse flow ID and context ID, even though the length doesn't allow for them
+                var quicFrame = try FrameDatagram(
+                    frame: &frame,
+                    useFlowID: true,
+                    useContextID: false,
+                    connection: connection,
+                    stats: &connection.stats,
+                    in: &connection.context.eventContext
+                )
 
-            quicFrame.frame.finalize(success: true)
+                quicFrame.frame.finalize(success: true)
+            }
         } catch {
             threwError = true
         }
@@ -3469,256 +3700,264 @@ class QUICFrameTests: XCTestCase {
         XCTAssertTrue(threwError, "Expected thrown error")
     }
 
+    // RFC 9221, Section 3: max_datagram_frame_size covers the frame type, length and payload, so a frame of
+    // exactly that size is accepted. The flow ID counts towards it too.
+    func testDatagramOfExactlyTheMaximumFrameSizeIsAccepted() throws {
+        let connection = NetworkContext.implicitContext.onQueue {
+            let connection = QUICConnection(context: NetworkContext.implicitContext)
+            connection.setLocalMaxDatagramFrameSizeFromExternalTest(100)
+            return connection
+        }
+        defer { connection.context.onQueue { connection.destroyFromExternalTest() } }
+
+        // Type (1) + length (2) + payload (97) = 100.
+        let withoutFlowID: [UInt8] = [0x31, 0x40, 0x61] + [UInt8](repeating: 0xAA, count: 97)
+        // Type (1) + length (2) + flow ID (2) + payload (95) = 100.
+        let withFlowID: [UInt8] = [0x31, 0x40, 0x61, 0x40, 0x4d] + [UInt8](repeating: 0xAA, count: 95)
+
+        for (bytes, useFlowID, payloadLength) in [(withoutFlowID, false, 97), (withFlowID, true, 95)] {
+            try connection.context.onQueue {
+                var frame = Frame(copyBuffer: bytes)
+                defer {
+                    frame.finalize(success: true)
+                }
+                var quicFrame = try FrameDatagram(
+                    frame: &frame,
+                    useFlowID: useFlowID,
+                    useContextID: false,
+                    connection: connection,
+                    stats: &connection.stats,
+                    in: &connection.context.eventContext
+                )
+                XCTAssertEqual(quicFrame.length, payloadLength)
+                quicFrame.frame.finalize(success: true)
+            }
+        }
+    }
     func testIsAckEliciting() throws {
         // padding, acks and close frames are not ack eliciting
         XCTAssertFalse(
-            QUICFrame.isAckEliciting(
-                frame: QUICFrame.padding(
-                    frame: FramePadding(
-                        packetNumberSpace: PacketNumberSpace.initial,
-                        padding: 0
-                    )
+            QUICFrame.padding(
+                frame: FramePadding(
+                    packetNumberSpace: PacketNumberSpace.initial,
+                    padding: 0
                 )
-            )
+            ).isAckEliciting
         )
 
         XCTAssertFalse(
-            QUICFrame
-                .isAckEliciting(
-                    frame:
-                        QUICFrame
-                        .ack(
-                            frame: FrameAck(
-                                packetNumberSpace: .initial,
-                                largest: 1024,
-                                delay: 0
-                            )
-                        )
+            QUICFrame.ack(
+                frame: FrameAck(
+                    packetNumberSpace: .initial,
+                    largest: 1024,
+                    delay: 0
                 )
+            ).isAckEliciting
         )
 
         XCTAssertFalse(
-            QUICFrame
-                .isAckEliciting(
-                    frame:
-                        QUICFrame
-                        .ack(
-                            frame: FrameAck(
-                                packetNumberSpace: .initial,
-                                largest: 1024,
-                                delay: 0
-                            )
-                        )
+            QUICFrame.ack(
+                frame: FrameAck(
+                    packetNumberSpace: .initial,
+                    largest: 1024,
+                    delay: 0
                 )
+            ).isAckEliciting
         )
 
         XCTAssertFalse(
-            QUICFrame
-                .isAckEliciting(
-                    frame: QUICFrame.ack(
-                        frame: FrameAck(packetNumberSpace: .initial, largest: 2048, delay: 1)
-                    )
-                )
+            QUICFrame.ack(
+                frame: FrameAck(packetNumberSpace: .initial, largest: 2048, delay: 1)
+            ).isAckEliciting
         )
 
         XCTAssertFalse(
-            QUICFrame
-                .isAckEliciting(
-                    frame:
-                        QUICFrame
-                        .applicationClose(
-                            frame: FrameApplicationClose(
-                                errorCode: 0
-                            )
-                        )
+            QUICFrame.applicationClose(
+                frame: FrameApplicationClose(
+                    errorCode: 0
                 )
+            ).isAckEliciting
         )
 
         XCTAssertFalse(
-            QUICFrame
-                .isAckEliciting(
-                    frame:
-                        QUICFrame
-                        .connectionClose(
-                            frame: FrameConnectionClose(
-                                errorCode: 0,
-                                frameType: .ack
-                            )
-                        )
+            QUICFrame.connectionClose(
+                frame: FrameConnectionClose(
+                    errorCode: 0,
+                    frameType: .ack
                 )
+            ).isAckEliciting
         )
 
         // All other frame types are are eliciting
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame:
-                        QUICFrame
-                        .ping(
-                            frame: FramePing(
-                                packetNumberSpace: .initial
-                            )
-                        )
+            QUICFrame.ping(
+                frame: FramePing(
+                    packetNumberSpace: .initial
                 )
+            ).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame: QUICFrame.resetStream(
-                        frame: FrameResetStream(id: 1, code: 2, finalSize: 3)
-                    )
-                )
+            QUICFrame.resetStream(
+                frame: FrameResetStream(id: 1, code: 2, finalSize: 3)
+            ).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame:
-                        QUICFrame
-                        .stopSending(frame: FrameStopSending(id: 1, code: 2))
-                )
+            QUICFrame.stopSending(frame: FrameStopSending(id: 1, code: 2)).isAckEliciting
         )
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame: .crypto(
-                        frame: FrameCrypto(
-                            packetNumberSpace: .initial,
-                            offset: 0,
-                            data: []
-                        )
-                    )
+            QUICFrame.crypto(
+                frame: FrameCrypto(
+                    packetNumberSpace: .initial,
+                    offset: 0,
+                    data: []
                 )
+            ).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame: .newToken(frame: FrameNewToken(token: [0]))
-                )
+            QUICFrame.newToken(frame: FrameNewToken(token: [0])).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame: .stream(frame: FrameStreamReceived(id: 0, offset: 0, data: []))
-                )
+            QUICFrame.stream(frame: FrameStreamReceived(id: 0, offset: 0, data: [])).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame: .maxData(frame: FrameMaxData(max: 1024))
-                )
+            QUICFrame.maxData(frame: FrameMaxData(max: 1024)).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame:
-                        .maxStreamData(
-                            frame: FrameMaxStreamData(id: 42, max: 4200)
-                        )
-                )
+            QUICFrame.maxStreamData(
+                frame: FrameMaxStreamData(id: 42, max: 4200)
+            ).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame:
-                        .maxStreamsBidirectional(
-                            frame: FrameMaxStreamsBidirectional(max: 2048)
-                        )
-                )
+            QUICFrame.maxStreamsBidirectional(
+                frame: FrameMaxStreamsBidirectional(max: 2048)
+            ).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame:
-                        .maxStreamsUnidirectional(
-                            frame: FrameMaxStreamsUnidirectional(max: 1024)
-                        )
-                )
+            QUICFrame.maxStreamsUnidirectional(
+                frame: FrameMaxStreamsUnidirectional(max: 1024)
+            ).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame: .dataBlocked(frame: FrameDataBlocked(limit: 10000))
-                )
+            QUICFrame.dataBlocked(frame: FrameDataBlocked(limit: 10000)).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame:
-                        .streamDataBlocked(
-                            frame: FrameStreamDataBlocked(id: 0, limit: 20000)
-                        )
-                )
+            QUICFrame.streamDataBlocked(
+                frame: FrameStreamDataBlocked(id: 0, limit: 20000)
+            ).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame:
-                        .streamsBlockedBidirectional(
-                            frame: FrameStreamsBlockedBidirectional(limit: 22222)
-                        )
-                )
+            QUICFrame.streamsBlockedBidirectional(
+                frame: FrameStreamsBlockedBidirectional(limit: 22222)
+            ).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame:
-                        .streamsBlockedUnidirectional(
-                            frame: FrameStreamsBlockedUnidirectional(
-                                limit: 40000
-                            )
-                        )
+            QUICFrame.streamsBlockedUnidirectional(
+                frame: FrameStreamsBlockedUnidirectional(
+                    limit: 40000
                 )
+            ).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame: .newToken(frame: FrameNewToken(token: [1]))
-                )
+            QUICFrame.newToken(frame: FrameNewToken(token: [1])).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame:
-                        .retireConnectionID(
-                            frame: FrameRetireConnectionID(sequence: 33333)
-                        )
-                )
+            QUICFrame.retireConnectionID(
+                frame: FrameRetireConnectionID(sequence: 33333)
+            ).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame: .pathChallenge(frame: FramePathChallenge(data: 1234))
-                )
+            QUICFrame.pathChallenge(frame: FramePathChallenge(data: 1234)).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame: .pathResponse(frame: FramePathResponse(data: 1234))
-                )
+            QUICFrame.pathResponse(frame: FramePathResponse(data: 1234)).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame
-                .isAckEliciting(
-                    frame: .handshakeDone(frame: FrameHandshakeDone())
-                )
+            QUICFrame.handshakeDone(frame: FrameHandshakeDone()).isAckEliciting
         )
+    }
+
+    func testFrameTypeTraitsMatchRFC9000Table3() throws {
+        // RFC 9000, Section 12.4, Table 3, transcribed as (types, name, Pkts, Spec). The table lists
+        // CONNECTION_CLOSE (0x1c-0x1d) as "ih01": only type 0x1c can appear in Initial or Handshake
+        // packets, so the row is split here. DATAGRAM is from RFC 9221, Section 4. Verified errata are
+        // applied: 7365 (RETIRE_CONNECTION_ID is not allowed in 0-RTT, "__01" -> "___1") and 8240
+        // (CONNECTION_CLOSE does not count toward bytes in flight, "N" -> "NC").
+        let table: [(types: ClosedRange<UInt64>, name: String, pkts: String, spec: String)] = [
+            (0x00...0x00, "PADDING", "IH01", "NP"),
+            (0x01...0x01, "PING", "IH01", ""),
+            (0x02...0x03, "ACK", "IH_1", "NC"),
+            (0x04...0x04, "RESET_STREAM", "__01", ""),
+            (0x05...0x05, "STOP_SENDING", "__01", ""),
+            (0x06...0x06, "CRYPTO", "IH_1", ""),
+            (0x07...0x07, "NEW_TOKEN", "___1", ""),
+            (0x08...0x0f, "STREAM", "__01", "F"),
+            (0x10...0x10, "MAX_DATA", "__01", ""),
+            (0x11...0x11, "MAX_STREAM_DATA", "__01", ""),
+            (0x12...0x13, "MAX_STREAMS", "__01", ""),
+            (0x14...0x14, "DATA_BLOCKED", "__01", ""),
+            (0x15...0x15, "STREAM_DATA_BLOCKED", "__01", ""),
+            (0x16...0x17, "STREAMS_BLOCKED", "__01", ""),
+            (0x18...0x18, "NEW_CONNECTION_ID", "__01", "P"),
+            (0x19...0x19, "RETIRE_CONNECTION_ID", "___1", ""),
+            (0x1a...0x1a, "PATH_CHALLENGE", "__01", "P"),
+            (0x1b...0x1b, "PATH_RESPONSE", "___1", "P"),
+            (0x1c...0x1c, "CONNECTION_CLOSE", "IH01", "NC"),
+            (0x1d...0x1d, "CONNECTION_CLOSE", "__01", "NC"),
+            (0x1e...0x1e, "HANDSHAKE_DONE", "___1", ""),
+            (0x30...0x31, "DATAGRAM", "__01", ""),
+        ]
+
+        for row in table {
+            let pkts = Array(row.pkts)
+            XCTAssertEqual(pkts.count, 4, row.name)
+            // Initial and Handshake share a single trait.
+            XCTAssertEqual(pkts[0] == "I", pkts[1] == "H", row.name)
+
+            var expected: QUICFrameTraits = []
+            if pkts[0] == "I" { expected.insert(.allowedInHandshake) }
+            if pkts[2] == "0" { expected.insert(.allowedIn0RTT) }
+            // N.B.: "1" is ignored because it's always true.
+            if !row.spec.contains("N") { expected.insert(.ackEliciting) }
+            if row.spec.contains("P") { expected.insert(.probing) }
+            // RFC 9002, Section 2: a packet is in flight when it is ack-eliciting or contains PADDING.
+            if expected.contains(.ackEliciting) || row.name == "PADDING" { expected.insert(.inFlight) }
+            if row.spec.contains("C") { XCTAssertFalse(expected.contains(.inFlight), row.name) }
+
+            for code in row.types {
+                let type = try XCTUnwrap(FrameType(rawValue: code), "\(row.name) 0x\(String(code, radix: 16))")
+                XCTAssertEqual(type.rawValue, code, row.name)
+                XCTAssertEqual(
+                    type.traits.rawValue,
+                    expected.rawValue,
+                    "\(row.name) 0x\(String(code, radix: 16))"
+                )
+            }
+        }
+
+        // Every frame type the implementation knows about must be covered by the table.
+        for type in FrameType.allCases {
+            XCTAssertTrue(
+                table.contains { $0.types.contains(type.rawValue) },
+                "\(type.description) 0x\(String(type.rawValue, radix: 16)) missing from table"
+            )
+        }
     }
 }
 

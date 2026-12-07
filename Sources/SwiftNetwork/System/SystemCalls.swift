@@ -12,9 +12,16 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if os(Linux)
+#if os(Linux) || os(Android)
+#if canImport(Glibc)
 import Glibc
 internal import SwiftNetworkLinuxShim
+#elseif canImport(Android)
+import Android
+#elseif canImport(Musl)
+import Musl
+internal import SwiftNetworkLinuxShim
+#endif
 #elseif !NETWORK_STANDALONE
 import Darwin
 #endif
@@ -38,15 +45,22 @@ let sysConnectx = connectx
 let sysWrite = write
 let sysRead = read
 let sysBind = bind
+#if canImport(Android)
+let sysRecvMsg: @convention(c) (CInt, UnsafeMutablePointer<msghdr>, CInt) -> ssize_t = recvmsg
+let sysSendMsg: @convention(c) (CInt, UnsafePointer<msghdr>, CInt) -> ssize_t = sendmsg
+#else
 let sysRecvMsg: @convention(c) (CInt, UnsafeMutablePointer<msghdr>?, CInt) -> ssize_t = recvmsg
 let sysSendMsg: @convention(c) (CInt, UnsafePointer<msghdr>?, CInt) -> ssize_t = sendmsg
 let sysIfNameToIndex: @convention(c) (UnsafePointer<CChar>?) -> CUnsignedInt = if_nametoindex
+#endif
 #endif
 
 #if os(Linux)
 // if_indextoname is not in the Glibc Swift interface so it's bridged from c
 let sysIfIndexToName: @convention(c) (CInt, UnsafeMutablePointer<CChar>?) -> UnsafeMutablePointer<CChar>? =
     SwiftNetworkLinuxShim_if_indextoname
+#elseif canImport(Android) && !NETWORK_STANDALONE
+// No need for this alias on Android
 #elseif !NETWORK_STANDALONE || NETWORK_DRIVERKIT
 let sysIfIndexToName: @convention(c) (UInt32, UnsafeMutablePointer<CChar>?) -> UnsafeMutablePointer<CChar>? =
     if_indextoname
@@ -79,7 +93,7 @@ extension System {
 
     #if !NETWORK_STANDALONE || NETWORK_DRIVERKIT
 
-    @inline(__always)
+    @inline(always)
     @discardableResult
     static func syscallForbiddingEINVAL<T: FixedWidthInteger>(
         where function: String = #function,
@@ -108,7 +122,7 @@ extension System {
         }
     }
 
-    @inline(__always)
+    @inline(always)
     @discardableResult
     static func syscall<T: FixedWidthInteger>(
         blocking: Bool,
@@ -136,7 +150,7 @@ extension System {
         }
     }
 
-    @inline(__always)
+    @inline(always)
     @discardableResult
     static func syscallOptional<T>(
         where function: String = #function,
@@ -210,15 +224,25 @@ extension System {
 
     #if canImport(Darwin)
     @inline(never)
-    static func connectx(descriptor: CInt, addr: UnsafePointer<sockaddr>, size: socklen_t) throws(NetworkError) -> Bool
-    {
+    static func connectx(
+        descriptor: CInt,
+        addr: UnsafePointer<sockaddr>,
+        size: socklen_t,
+        interfaceIndex: UInt32,
+        flags: UInt32 = 0,
+        sourceAddr: UnsafePointer<sockaddr>? = nil,
+        sourceSize: socklen_t = 0
+    ) throws(NetworkError) -> Bool {
         var endpoints = sa_endpoints_t()
+        endpoints.sae_srcif = interfaceIndex
+        endpoints.sae_srcaddr = sourceAddr
+        endpoints.sae_srcaddrlen = sourceSize
         endpoints.sae_dstaddr = addr
         endpoints.sae_dstaddrlen = size
         do {
             try withUnsafePointer(to: &endpoints) { endpointsPtr in
                 _ = try syscall(blocking: false) {
-                    sysConnectx(descriptor, endpointsPtr, sae_associd_t(SAE_ASSOCID_ANY), 0, nil, 0, nil, nil)
+                    sysConnectx(descriptor, endpointsPtr, sae_associd_t(SAE_ASSOCID_ANY), flags, nil, 0, nil, nil)
                 }
             }
             return true

@@ -20,6 +20,12 @@ internal import DequeModule
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -179,7 +185,7 @@ enum PathEvaluationError: Error {
 public struct PathProperties: CustomStringConvertible {
 
     var overrideInterface: Interface? = nil
-    var directInterface: Interface? = nil
+    public var directInterface: Interface? = nil
     var delegateInterface: Interface? = nil
     var fallbackInterface: Interface? = nil
     var parameters: MutableParametersStorage
@@ -199,7 +205,7 @@ public struct PathProperties: CustomStringConvertible {
 
     var customEthertype: UInt16 = 0
     var customIPProtocol: UInt8 = 0
-    var nat64Prefixes: [UInt8]? = nil
+    var nat64Prefixes: [NAT64Prefix]? = nil
     var recommendedMSS: UInt8 = 0
     var linkQualityInternal: Int8 = 0
     var clientNECPFD: Int = -1
@@ -242,6 +248,7 @@ public struct PathProperties: CustomStringConvertible {
         static public let useLinkHeuristics = Flags(rawValue: 1 << 31)
         static public let hasOverrideTrafficClass = Flags(rawValue: 1 << 32)
         static public let fallbackIsOpportunistic = Flags(rawValue: 1 << 33)
+        static public let hasMigrationInfoFlag = Flags(rawValue: 1 << 34)
     }
 
     /// The link quality measurement of the link-layer network attachment.
@@ -358,6 +365,12 @@ public struct PathProperties: CustomStringConvertible {
         get { flags.contains(.fallbackIsOpportunistic) }
         set { if newValue { flags.insert(.fallbackIsOpportunistic) } else { flags.remove(.fallbackIsOpportunistic) } }
     }
+    #if !(NETWORK_PRIVATE || NETWORK_DRIVERKIT)
+    var hasMigrationInfo: Bool {
+        get { flags.contains(.hasMigrationInfoFlag) }
+        set { if newValue { flags.insert(.hasMigrationInfoFlag) } else { flags.remove(.hasMigrationInfoFlag) } }
+    }
+    #endif
     var fallbackIsForced: Bool {
         get { flags.contains(.fallbackIsForced) }
         set { if newValue { flags.insert(.fallbackIsForced) } else { flags.remove(.fallbackIsForced) } }
@@ -470,6 +483,15 @@ public struct PathProperties: CustomStringConvertible {
         return nil
     }
 
+    /// The interface that policy scopes this path's flows to, or nil when it scopes them to none.
+    var scopedInterface: Interface? {
+        if overrideInterfaceScoped, let overrideInterface { return overrideInterface }
+        #if NETWORK_PRIVATE || NETWORK_DRIVERKIT
+        if scopedInterfaceIndex != 0, let directInterface { return directInterface }
+        #endif
+        return nil
+    }
+
     var isExpensive: Bool {
         if overrideIsExpensive { return true }
         if connectedInterface?.isExpensive == true { return true }
@@ -557,6 +579,22 @@ public struct PathProperties: CustomStringConvertible {
         directInterface != nil
     }
     #endif
+
+    // Largest packet the direct interface can accept for TCP segmentation
+    // offload, or 0 when the interface cannot segment (i.e. TSO unavailable).
+    var tsoMaxSegmentSizeIPv4: Int {
+        if networkIsSatisfied, let directInterface {
+            return directInterface.ipv4TSOMaxSegmentSize
+        }
+        return 0
+    }
+
+    var tsoMaxSegmentSizeIPv6: Int {
+        if networkIsSatisfied, let directInterface {
+            return directInterface.ipv6TSOMaxSegmentSize
+        }
+        return 0
+    }
 
     var hardwareChecksumFlags: UInt32 {
         if networkIsSatisfied, let directInterface {

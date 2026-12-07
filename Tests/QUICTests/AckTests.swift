@@ -22,14 +22,29 @@ import XCTest
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
 #endif
 
+#if canImport(SwiftNetworkTestSupport)
+@_spi(Essentials) import SwiftNetworkTestSupport
+#endif
+
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
+#endif
+
 @available(Network 0.1.0, *)
 func setAckFrame(_: PacketNumberSpace, _: consuming QUICFrame, _: Bool) {
 }
 
+/// Test-only conveniences that supply a fixed time.
+///
+/// The production signatures deliberately require a time, so that datapath code cannot
+/// silently reach for the real clock. Most ACK tests are about packet-number bookkeeping
+/// and not about time at all, so restating `now:` several hundred times would be noise.
+/// The default here is a *fixed* instant, so those tests stay deterministic. A test
+/// whose premise is timing calls the full form and passes its own instant.
 @available(Network 0.1.0, *)
 extension Ack {
     // only required by the test currently
-    func size(
+    mutating func size(
         for packetNumberSpace: PacketNumberSpace,
         ecnCounter: ECNCounter? = nil
     ) -> Int {
@@ -37,6 +52,38 @@ extension Ack {
             for: packetNumberSpace,
             setAckFrame: setAckFrame,
             ecnCounter: ecnCounter
+        )
+    }
+
+    /// Collects the blocks produced by `withBlocks` into a heap array. Tests only;
+    /// production code must stay on the `SmallArray` path of `withBlocks`.
+    static func blocks(
+        frame: borrowing FrameAck,
+        oldestPacketNumber: PacketNumber = .initial
+    ) -> [AckBlock] {
+        var blocks: [AckBlock] = []
+        withBlocks(frame: frame, oldestPacketNumber: oldestPacketNumber) { blocks.append($0) }
+        return blocks
+    }
+
+    mutating func append(packetNumberSpace: PacketNumberSpace, packetNumber: PacketNumber) {
+        self.append(
+            packetNumberSpace: packetNumberSpace,
+            packetNumber: packetNumber,
+            now: .testBase
+        )
+    }
+
+    mutating func buildForTesting(
+        for packetNumberSpace: PacketNumberSpace,
+        setAckFrame: (PacketNumberSpace, consuming QUICFrame, Bool) -> Void,
+        ecnCounter: ECNCounter? = nil
+    ) -> Int {
+        self.buildForTesting(
+            for: packetNumberSpace,
+            setAckFrame: setAckFrame,
+            ecnCounter: ecnCounter,
+            now: .testBase
         )
     }
 }
@@ -405,7 +452,9 @@ final class AckTests: XCTestCase {
             delay: 0,
             ranges: [FrameAckRange(gap: 0, range: 0)]
         )
-        for block in Ack.blockSequence(frame: frame) {
+        let blocks = Ack.blocks(frame: frame)
+        XCTAssertEqual(blocks.count, 1)
+        for block in blocks {
             XCTAssertEqual(block.start, 100)
             XCTAssertEqual(block.end, 100)
         }
@@ -419,7 +468,9 @@ final class AckTests: XCTestCase {
             ranges: [FrameAckRange(gap: 0, range: 10)]
         )
 
-        for block in Ack.blockSequence(frame: frame) {
+        let blocks = Ack.blocks(frame: frame)
+        XCTAssertEqual(blocks.count, 1)
+        for block in blocks {
             XCTAssertEqual(block.start, 0)
             XCTAssertEqual(block.end, 10)
         }
@@ -434,7 +485,7 @@ final class AckTests: XCTestCase {
         )
         var blockNumber = 0
 
-        for block in Ack.blockSequence(frame: frame) {
+        for block in Ack.blocks(frame: frame) {
             if blockNumber == 0 {
                 XCTAssertEqual(block.start, 5)
                 XCTAssertEqual(block.end, 7)
@@ -504,6 +555,44 @@ final class AckTests: XCTestCase {
         XCTAssertEqual(ack.blocksForPacketNumberSpace(packetNumberSpace: .initial), 2)
         ack.flush(for: .initial)
         XCTAssertEqual(ack.blocksForPacketNumberSpace(packetNumberSpace: .initial), 0)
+    }
+
+    func testAckDelayMeasuredForEachFrame() {
+        // A fixed delay size skips building the frame, and the frame carries the delay.
+        ack.delaySize = 0
+        var delay: UInt64?
+        let captureDelay: (PacketNumberSpace, consuming QUICFrame, Bool) -> Void = { _, frame, _ in
+            guard case .ack(let ackFrame) = frame else {
+                XCTFail("Expected an ACK frame")
+                return
+            }
+            delay = ackFrame.delay
+        }
+        let base = NetworkClock.Instant.testBase
+        let exponent = ack.localDelayExponent
+
+        ack.append(packetNumberSpace: .applicationData, packetNumber: 0, now: base)
+        _ = ack.buildForTesting(
+            for: .applicationData,
+            setAckFrame: captureDelay,
+            now: base.advanced(by: .milliseconds(10))
+        )
+        XCTAssertEqual(delay, UInt64(10_000) >> exponent)
+
+        // The next frame must measure its delay from the receipt of the new largest
+        // packet number, not reuse the delay of the previous frame.
+        delay = nil
+        ack.append(
+            packetNumberSpace: .applicationData,
+            packetNumber: 1,
+            now: base.advanced(by: .milliseconds(20))
+        )
+        _ = ack.buildForTesting(
+            for: .applicationData,
+            setAckFrame: captureDelay,
+            now: base.advanced(by: .milliseconds(21))
+        )
+        XCTAssertEqual(delay, UInt64(1_000) >> exponent)
     }
 
     func testAckBitstringBasic() {
@@ -691,142 +780,142 @@ final class AckTests: XCTestCase {
 
     // Initial values for ACK gen count
     func testAckGenCountInitial() {
-        XCTAssertEqual(ack.getGenerationCount(for: .initial, now: 0), 0)
-        XCTAssertEqual(ack.getGenerationCount(for: .handshake, now: 0), 0)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 0)
+        XCTAssertEqual(ack.getGenerationCount(for: .initial, now: .zero), 0)
+        XCTAssertEqual(ack.getGenerationCount(for: .handshake, now: .zero), 0)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 0)
     }
 
     // ACK gen count is always 0 during the handshake
     func testAckGenCountHandshake() {
         ack.append(packetNumberSpace: .initial, packetNumber: 1)
-        XCTAssertEqual(ack.getGenerationCount(for: .initial, now: 0), 0)
+        XCTAssertEqual(ack.getGenerationCount(for: .initial, now: .zero), 0)
         ack.append(packetNumberSpace: .initial, packetNumber: 2)
-        XCTAssertEqual(ack.getGenerationCount(for: .initial, now: 0), 0)
-        XCTAssertEqual(ack.getGenerationCount(for: .handshake, now: 0), 0)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 0)
+        XCTAssertEqual(ack.getGenerationCount(for: .initial, now: .zero), 0)
+        XCTAssertEqual(ack.getGenerationCount(for: .handshake, now: .zero), 0)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 0)
     }
 
     func testAckGenCountTrivial() {
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 0)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 0)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 0)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 1)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 2)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 3)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 4)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 5)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
     }
 
     // Tests the generation count with a single gap
     func testAckGenCountGap() {
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 0)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 0)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 0)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 1)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 2)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 4)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 2)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 2)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 5)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 2)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 2)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 6)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 2)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 2)
     }
 
     // Tests the generation count after adding another ACK block
     func testAckGenCountMultiGap() {
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 0)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 0)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 0)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 1)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 2)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 4)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 2)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 2)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 5)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 2)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 2)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 7)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 3)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 3)
     }
 
     // Tests the generation count after removing an ACK block
     func testAckGenCountGapRemoved() {
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 0)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 0)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 0)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 1)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 2)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 4)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 2)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 2)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 5)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 2)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 2)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 7)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 3)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 3)
         ack.acknowledged(packetNumberSpace: .applicationData, between: 0, and: 2)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 4)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 4)
     }
 
     // Tests the generation count after removing all ACK blocks
     func testAckGenCountEmptyBlock() {
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 0)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 0)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 0)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 1)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 2)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 4)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 2)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 2)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 5)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 2)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 2)
         ack.acknowledged(packetNumberSpace: .applicationData, between: 0, and: 2)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 3)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 3)
         ack.acknowledged(packetNumberSpace: .applicationData, between: 4, and: 5)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 4)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 4)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 7)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 5)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 5)
     }
     // Tests that we increment the generation count every 5ms
     func testAckGenCount5ms() {
         XCTAssertEqual(
-            ack.getGenerationCount(for: .applicationData, now: Int(5 * System.Time.USEC_PER_MSEC)),
+            ack.getGenerationCount(for: .applicationData, now: NetworkClock.Instant(milliseconds: 5)),
             0
         )
         ack.append(packetNumberSpace: .applicationData, packetNumber: 0)
         XCTAssertEqual(
-            ack.getGenerationCount(for: .applicationData, now: Int(5 * System.Time.USEC_PER_MSEC)),
+            ack.getGenerationCount(for: .applicationData, now: NetworkClock.Instant(milliseconds: 5)),
             1
         )
         ack.append(packetNumberSpace: .applicationData, packetNumber: 1)
         XCTAssertEqual(
-            ack.getGenerationCount(for: .applicationData, now: Int(5 * System.Time.USEC_PER_MSEC)),
+            ack.getGenerationCount(for: .applicationData, now: NetworkClock.Instant(milliseconds: 5)),
             1
         )
         ack.append(packetNumberSpace: .applicationData, packetNumber: 2)
         XCTAssertEqual(
-            ack.getGenerationCount(for: .applicationData, now: Int(5 * System.Time.USEC_PER_MSEC)),
+            ack.getGenerationCount(for: .applicationData, now: NetworkClock.Instant(milliseconds: 5)),
             1
         )
         ack.append(packetNumberSpace: .applicationData, packetNumber: 3)
         XCTAssertEqual(
-            ack.getGenerationCount(for: .applicationData, now: Int(10 * System.Time.USEC_PER_MSEC)),
+            ack.getGenerationCount(for: .applicationData, now: NetworkClock.Instant(milliseconds: 10)),
             2
         )
         XCTAssertEqual(
-            ack.getGenerationCount(for: .applicationData, now: Int(13 * System.Time.USEC_PER_MSEC)),
+            ack.getGenerationCount(for: .applicationData, now: NetworkClock.Instant(milliseconds: 13)),
             2
         )
         XCTAssertEqual(
-            ack.getGenerationCount(for: .applicationData, now: Int(20 * System.Time.USEC_PER_MSEC)),
+            ack.getGenerationCount(for: .applicationData, now: NetworkClock.Instant(milliseconds: 20)),
             3
         )
     }
@@ -840,10 +929,10 @@ final class AckTests: XCTestCase {
         ack.append(packetNumberSpace: .applicationData, packetNumber: 5)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 6)
         ack.append(packetNumberSpace: .applicationData, packetNumber: 7)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 1)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 1)
         let ecnCounter = ECNCounter(ect0: 0, ect1: 0, ce: 1)
         let _ = ack.size(for: .applicationData, ecnCounter: ecnCounter)
-        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: 0), 2)
+        XCTAssertEqual(ack.getGenerationCount(for: .applicationData, now: .zero), 2)
     }
 
     #if NETWORK_PERF_TESTS
@@ -888,7 +977,8 @@ final class AckTests: XCTestCase {
             for: .applicationData,
             isAckSet: false,
             setAckFrame: testSetAckFrame,
-            ecnCounter: nil
+            ecnCounter: nil,
+            now: .testBase
         )
         wait(for: [pingExpectation], timeout: 2.0)
         XCTAssertTrue(
@@ -924,7 +1014,8 @@ final class AckTests: XCTestCase {
             for: .applicationData,
             isAckSet: false,
             setAckFrame: testSetAckFrame,
-            ecnCounter: nil
+            ecnCounter: nil,
+            now: .testBase
         )
         wait(for: [pingExpectation], timeout: 2.0)
         // Verify that a PING frame was NOT requested
@@ -976,7 +1067,7 @@ final class AckTests: XCTestCase {
             ]
         )
 
-        let seq = Ack.blockSequence(frame: frame)
+        let seq = Ack.blocks(frame: frame)
 
         var emittedBlocks = 0
         for block in seq {
@@ -992,6 +1083,24 @@ final class AckTests: XCTestCase {
         XCTAssertEqual(emittedBlocks, 2)
     }
 
+    func testAckBlocksOldestPacketNumberFilter() {
+        let frame = FrameAck(
+            packetNumberSpace: .initial,
+            largest: 10,
+            delay: 0,
+            ranges: [
+                FrameAckRange(gap: 0, range: 4),
+                FrameAckRange(gap: 1, range: 2),
+            ]
+        )
+
+        // The second block ends at 3, so an oldest packet number of 4 drops it.
+        let blocks = Ack.blocks(frame: frame, oldestPacketNumber: 4)
+        XCTAssertEqual(blocks.count, 1)
+        XCTAssertEqual(blocks.first?.start, 6)
+        XCTAssertEqual(blocks.first?.end, 10)
+    }
+
     func testAckBlockIteratorInvalidUnderflow() {
         // Generate a FrameAck with invalid gaps that could create underflow
         let frame = FrameAck(
@@ -1004,7 +1113,7 @@ final class AckTests: XCTestCase {
             ]
         )
 
-        let seq = Ack.blockSequence(frame: frame)
+        let seq = Ack.blocks(frame: frame)
 
         var emittedBlocks = 0
         for _ in seq {

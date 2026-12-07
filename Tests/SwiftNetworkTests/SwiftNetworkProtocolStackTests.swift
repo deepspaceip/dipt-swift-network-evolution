@@ -22,8 +22,8 @@ import XCTest
 final class SwiftNetworkProtocolStackTests: NetTestCase {
     func testIPOptions() {
         let ipOptions = IPProtocol.definition.protocolOptions()
-        ipOptions.perProtocolOptions?.version = .v6
-        ipOptions.perProtocolOptions?.hopLimit = 10
+        ipOptions.modifyPerProtocolOptions { $0.version = .v6 }
+        ipOptions.modifyPerProtocolOptions { $0.hopLimit = 10 }
 
         XCTAssertTrue(ipOptions.matches(definition: IPProtocol.definition), "Invalid protocol definition")
 
@@ -50,8 +50,8 @@ final class SwiftNetworkProtocolStackTests: NetTestCase {
             "Invalid protocol definition on internet protocol"
         )
 
-        ipOptions.perProtocolOptions?.version = .v6
-        ipOptions.perProtocolOptions?.hopLimit = 10
+        ipOptions.modifyPerProtocolOptions { $0.version = .v6 }
+        ipOptions.modifyPerProtocolOptions { $0.hopLimit = 10 }
         XCTAssertEqual(ipOptions.perProtocolOptions?.hopLimit, 10, "Failed to set hop limit")
         XCTAssertEqual(ipOptions.perProtocolOptions?.version, .v6, "Failed to set version")
 
@@ -77,7 +77,7 @@ final class SwiftNetworkProtocolStackTests: NetTestCase {
         let stack = ProtocolStack()
 
         let udpOptions = UDPProtocol.definition.protocolOptions()
-        udpOptions.perProtocolOptions?.insert(.noMetadata)
+        udpOptions.modifyPerProtocolOptions { $0.formUnion(.noMetadata) }
         stack.transport = .udp(udpOptions)
 
         let _ = ProtocolStack(deepCopy: stack)
@@ -93,5 +93,55 @@ final class SwiftNetworkProtocolStackTests: NetTestCase {
             udpOptionsFromStack.perProtocolOptions!.contains(.noMetadata),
             "Failed to get noMetadata in protocol stack copy"
         )
+    }
+    // A copy of QUIC options must keep every connection setting; otherwise a copied listener or accepted connection
+    // silently runs with defaults.
+    func testQUICOptionsCopyKeepsConnectionSettings() {
+        let quicOptions = QUICProtocol.options()
+        quicOptions.modifyConnectionOptions { $0.maximumConcurrentBidirectionalStreams = 5 }
+        quicOptions.modifyConnectionOptions { $0.maximumConcurrentUnidirectionalStreams = 7 }
+        quicOptions.modifyConnectionOptions { $0.maxPathsPerInterface = 3 }
+        quicOptions.modifyConnectionOptions { $0.maxPTODuration = .seconds(30) }
+        quicOptions.modifyConnectionOptions { $0.pathRecoveryTimeout = .milliseconds(5000) }
+
+        let copy = quicOptions.deepCopy()
+        XCTAssertEqual(copy.connectionOptions.maximumConcurrentBidirectionalStreams, 5)
+        XCTAssertEqual(copy.connectionOptions.maximumConcurrentUnidirectionalStreams, 7)
+        XCTAssertEqual(copy.connectionOptions.maxPathsPerInterface, 3)
+        XCTAssertEqual(copy.connectionOptions.maxPTODuration, .seconds(30))
+        XCTAssertEqual(copy.connectionOptions.pathRecoveryTimeout, .milliseconds(5000))
+    }
+
+    // Changes made through the shared connection options must reach the stream options they came from, since callers
+    // configure QUIC that way. A deep copy must not share them.
+    func testSharedQUICConnectionOptionsChangeOnlyTheirStreamOptions() {
+        let quicOptions = QUICProtocol.options()
+        let sharedConnectionOptions = quicOptions.perProtocolOptions!.copySharedConnectionOptions()
+        sharedConnectionOptions.modifyPerProtocolOptions { $0.idleTimeout = .seconds(5) }
+        XCTAssertEqual(quicOptions.connectionOptions.idleTimeout, .seconds(5))
+
+        let copy = quicOptions.deepCopy()
+        let copiedConnectionOptions = copy.perProtocolOptions!.copySharedConnectionOptions()
+        copiedConnectionOptions.modifyPerProtocolOptions { $0.idleTimeout = .seconds(9) }
+        XCTAssertEqual(copy.connectionOptions.idleTimeout, .seconds(9))
+        XCTAssertEqual(quicOptions.connectionOptions.idleTimeout, .seconds(5))
+    }
+
+    // QUIC options built from the same stream options must keep their own stream settings but share the connection
+    // configuration; otherwise a stream setting leaks into another stream, or a connection setting reaches only one
+    // of its streams.
+    func testQUICOptionsCopySharesOnlyTheConnectionConfiguration() {
+        let quicOptions = QUICProtocol.options()
+        let sharingOptions = ProtocolOptions<QUICProtocol>(
+            protocolIdentifier: quicOptions.identifier,
+            perProtocolOptions: quicOptions.perProtocolOptions
+        )
+
+        sharingOptions.modifyPerProtocolOptions { $0.associatedStreamID = 8 }
+        XCTAssertEqual(sharingOptions.perProtocolOptions?.associatedStreamID, 8)
+        XCTAssertNil(quicOptions.perProtocolOptions?.associatedStreamID)
+
+        sharingOptions.modifyConnectionOptions { $0.idleTimeout = .seconds(5) }
+        XCTAssertEqual(quicOptions.connectionOptions.idleTimeout, .seconds(5))
     }
 }

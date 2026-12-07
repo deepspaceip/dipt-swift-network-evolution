@@ -20,13 +20,19 @@ internal import DequeModule
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
 
 @available(Network 0.1.0, *)
 struct PathParameters: Hashable, CustomStringConvertible {
-    struct ProcessPathValue: Hashable {
+    struct ProcessPathValue: Hashable, Sendable {
         // Parameters that influence path selection for process delegation, by value, that
         // can be compared and copied.
         // These items are used for compatibility evaluation for most modes.
@@ -67,7 +73,7 @@ struct PathParameters: Hashable, CustomStringConvertible {
         #endif
     }
 
-    struct PathValue: Hashable {
+    struct PathValue: Hashable, Sendable {
         // Parameters that influence path selection, by value, that can be compared and copied
         // These items are used for compatibility evaluation
         var trafficClass: UInt32 = 0
@@ -90,6 +96,7 @@ struct PathParameters: Hashable, CustomStringConvertible {
             static let privacyProxyFailClosed = Flags(rawValue: 1 << 3)
             static let nextHop = Flags(rawValue: 1 << 4)
             static let privacyProxyStrictFailClosed = Flags(rawValue: 1 << 5)
+            static let prohibitLocalNetwork = Flags(rawValue: 1 << 6)
         }
         var flags: Flags = Flags(rawValue: 0)
 
@@ -102,6 +109,13 @@ struct PathParameters: Hashable, CustomStringConvertible {
             get { flags.contains(.prohibitConstrainedPaths) }
             set {
                 if newValue { flags.insert(.prohibitConstrainedPaths) } else { flags.remove(.prohibitConstrainedPaths) }
+            }
+        }
+
+        var prohibitLocalNetwork: Bool {
+            get { flags.contains(.prohibitLocalNetwork) }
+            set {
+                if newValue { flags.insert(.prohibitLocalNetwork) } else { flags.remove(.prohibitLocalNetwork) }
             }
         }
 
@@ -132,7 +146,7 @@ struct PathParameters: Hashable, CustomStringConvertible {
         }
     }
 
-    struct JoinablePathValue: Hashable {
+    struct JoinablePathValue: Hashable, Sendable {
         // Parameters that influence path selection but do not influence compatibility when joining,
         // by value, that can be compared and copied
         // These items are not used for compatibility evaluation for joining protocol stacks.
@@ -226,22 +240,91 @@ struct PathParameters: Hashable, CustomStringConvertible {
             func hash(into hasher: inout Hasher) {
                 hasher.combine(storage)
             }
-        }
-        var backing: InterfacePreferenceValuesBacking?
 
-        mutating func setupBacking() {
-            if self.backing == nil {
-                self.backing = InterfacePreferenceValuesBacking()
+            init() {}
+
+            init(storage: Storage) {
+                self.storage = storage
             }
+
+            func copy() -> InterfacePreferenceValuesBacking {
+                .init(storage: storage)
+            }
+
+            /// The default backing, shared by every value not yet written to.
+            ///
+            /// Most values never set a preference at all, so they should not pay for a heap
+            /// allocation. Sharing one instance means a value only allocates once it is written to,
+            /// and optimized builds make the shared instance immortal, so copying a default value touches
+            /// no refcount.
+            ///
+            /// It must stay a `static let` of one instance. Holding that reference forever is what
+            /// makes `isKnownUniquelyReferenced` false for it, so a first write copies rather than
+            /// mutating the default every other value reads; it is also why `nonisolated(unsafe)` is
+            /// sound, since nothing ever mutates it. A computed property would allocate one per value,
+            /// defeating the point.
+            nonisolated(unsafe) static let empty = InterfacePreferenceValuesBacking()
+        }
+        private var backing: InterfacePreferenceValuesBacking = .empty
+
+        /// Guarantees a backing that this value uniquely owns, copying it first if it is shared.
+        ///
+        /// Every mutating path must go through here. Mutating `backing` directly would let a write
+        /// land on storage another copy can see, which is what the copy-on-write is preventing.
+        private mutating func ensureUniquelyReferencedBacking() {
+            if !isKnownUniquelyReferenced(&self.backing) {
+                self.backing = self.backing.copy()
+            }
+        }
+
+        /// The stored preferences.
+        ///
+        /// Prefer the per-field accessors on `PathParameters`.
+        var _storage: InterfacePreferenceValuesBacking.Storage {
+            get { self.backing.storage }
+            // Per-field writes come through here rather than `set`, mutating the storage where it
+            // lives instead of copying the whole struct out and back. That copy costs time in
+            // proportion to the number of fields, whether or not they hold anything.
+            _modify {
+                self.ensureUniquelyReferencedBacking()
+                yield &self.backing.storage
+            }
+            set {
+                self.ensureUniquelyReferencedBacking()
+                self.backing.storage = newValue
+            }
+        }
+
+        var requiredInterface: Interface? {
+            get { self._storage.requiredInterface }
+            set { self._storage.requiredInterface = newValue }
+        }
+        var prohibitedInterfaceTypes: Deque<InterfaceType>? {
+            get { self._storage.prohibitedInterfaceTypes }
+            set { self._storage.prohibitedInterfaceTypes = newValue }
+        }
+        var prohibitedInterfaceSubtypes: Deque<InterfaceSubtype>? {
+            get { self._storage.prohibitedInterfaceSubtypes }
+            set { self._storage.prohibitedInterfaceSubtypes = newValue }
+        }
+        var preferredInterfaceSubtypes: Deque<InterfaceSubtype>? {
+            get { self._storage.preferredInterfaceSubtypes }
+            set { self._storage.preferredInterfaceSubtypes = newValue }
+        }
+        var prohibitedInterfaces: Deque<Interface>? {
+            get { self._storage.prohibitedInterfaces }
+            set { self._storage.prohibitedInterfaces = newValue }
         }
 
         init() {}
 
         init(deepCopy other: InterfacePreferenceValues) {
-            if let existing = other.backing?.storage {
-                let newBacking = InterfacePreferenceValuesBacking()
-                newBacking.storage = existing
-                self.backing = newBacking
+            // Copying the storage struct is a full copy here: every field is a value type, so
+            // there is nothing behind it left shared. A value still on `empty` has nothing to
+            // copy, and skipping the assignment leaves this one on `empty` too rather than
+            // allocating a backing that holds nothing.
+            if other.backing !== InterfacePreferenceValuesBacking.empty {
+                self._storage = other.backing.storage
             }
         }
     }
@@ -249,39 +332,24 @@ struct PathParameters: Hashable, CustomStringConvertible {
     var interfacePreferenceValues = InterfacePreferenceValues()
 
     var requiredInterface: Interface? {
-        get { interfacePreferenceValues.backing?.storage.requiredInterface }
-        set {
-            interfacePreferenceValues.setupBacking()
-            interfacePreferenceValues.backing!.storage.requiredInterface = newValue
-        }
+        get { self.interfacePreferenceValues.requiredInterface }
+        set { self.interfacePreferenceValues.requiredInterface = newValue }
     }
     var prohibitedInterfaceTypes: Deque<InterfaceType>? {
-        get { interfacePreferenceValues.backing?.storage.prohibitedInterfaceTypes }
-        set {
-            interfacePreferenceValues.setupBacking()
-            interfacePreferenceValues.backing!.storage.prohibitedInterfaceTypes = newValue
-        }
+        get { self.interfacePreferenceValues.prohibitedInterfaceTypes }
+        set { self.interfacePreferenceValues.prohibitedInterfaceTypes = newValue }
     }
     var prohibitedInterfaceSubtypes: Deque<InterfaceSubtype>? {
-        get { interfacePreferenceValues.backing?.storage.prohibitedInterfaceSubtypes }
-        set {
-            interfacePreferenceValues.setupBacking()
-            interfacePreferenceValues.backing!.storage.prohibitedInterfaceSubtypes = newValue
-        }
+        get { self.interfacePreferenceValues.prohibitedInterfaceSubtypes }
+        set { self.interfacePreferenceValues.prohibitedInterfaceSubtypes = newValue }
     }
     var preferredInterfaceSubtypes: Deque<InterfaceSubtype>? {
-        get { interfacePreferenceValues.backing?.storage.preferredInterfaceSubtypes }
-        set {
-            interfacePreferenceValues.setupBacking()
-            interfacePreferenceValues.backing!.storage.preferredInterfaceSubtypes = newValue
-        }
+        get { self.interfacePreferenceValues.preferredInterfaceSubtypes }
+        set { self.interfacePreferenceValues.preferredInterfaceSubtypes = newValue }
     }
     var prohibitedInterfaces: Deque<Interface>? {
-        get { interfacePreferenceValues.backing?.storage.prohibitedInterfaces }
-        set {
-            interfacePreferenceValues.setupBacking()
-            interfacePreferenceValues.backing!.storage.prohibitedInterfaces = newValue
-        }
+        get { self.interfacePreferenceValues.prohibitedInterfaces }
+        set { self.interfacePreferenceValues.prohibitedInterfaces = newValue }
     }
     #if NETWORK_PRIVATE || NETWORK_DRIVERKIT
     var pathParametersPrivate = PathParametersPrivate()
@@ -322,22 +390,70 @@ struct PathParameters: Hashable, CustomStringConvertible {
             func hash(into hasher: inout Hasher) {
                 hasher.combine(storage)
             }
-        }
-        var backing: ProtocolValuesBacking?
 
-        mutating func setupBacking() {
-            if self.backing == nil {
-                self.backing = ProtocolValuesBacking()
+            init() {}
+
+            init(storage: Storage) {
+                self.storage = storage
+            }
+
+            // Copy-on-write only has to unshare the storage struct; `init(deepCopy:)` is what unshares
+            // the protocol options it points at.
+            func copy() -> ProtocolValuesBacking {
+                .init(storage: storage)
+            }
+
+            /// The default backing, shared by every value not yet written to.
+            ///
+            /// Most values never set a preference at all, so they should not pay for a heap
+            /// allocation. Sharing one instance means a value only allocates once it is written to,
+            /// and optimized builds make the shared instance immortal, so copying a default value touches
+            /// no refcount.
+            ///
+            /// It must stay a `static let` of one instance. Holding that reference forever is what
+            /// makes `isKnownUniquelyReferenced` false for it, so a first write copies rather than
+            /// mutating the default every other value reads; it is also why `nonisolated(unsafe)` is
+            /// sound, since nothing ever mutates it. A computed property would allocate one per value,
+            /// defeating the point.
+            nonisolated(unsafe) static let empty = ProtocolValuesBacking()
+        }
+        private var backing: ProtocolValuesBacking = .empty
+
+        /// Guarantees a backing that this value uniquely owns, copying it first if it is shared.
+        ///
+        /// Every mutating path must go through here. Mutating `backing` directly would let a write
+        /// land on storage another copy can see, which is what the copy-on-write is preventing.
+        private mutating func ensureUniquelyReferencedBacking() {
+            if !isKnownUniquelyReferenced(&self.backing) {
+                self.backing = self.backing.copy()
+            }
+        }
+
+        /// The stored protocol values.
+        ///
+        /// Prefer the per-field accessors on `PathParameters`.
+        var _storage: ProtocolValuesBacking.Storage {
+            get { self.backing.storage }
+            // Per-field writes come through here rather than `set`, mutating the storage where it
+            // lives instead of copying the whole struct out and back. That copy costs time in
+            // proportion to the number of fields, whether or not they hold anything.
+            _modify {
+                self.ensureUniquelyReferencedBacking()
+                yield &self.backing.storage
+            }
+            set {
+                self.ensureUniquelyReferencedBacking()
+                self.backing.storage = newValue
             }
         }
 
         init() {}
 
         init(deepCopy other: ProtocolValues) {
-            if let existing = other.backing?.storage {
-                let newBacking = ProtocolValuesBacking()
-                newBacking.storage = ProtocolValuesBacking.Storage(deepCopy: existing)
-                self.backing = newBacking
+            // A value still on `empty` has nothing to copy; see the note on
+            // `InterfacePreferenceValues.init(deepCopy:)`.
+            if other.backing !== ProtocolValuesBacking.empty {
+                self._storage = ProtocolValuesBacking.Storage(deepCopy: other.backing.storage)
             }
         }
     }
@@ -345,17 +461,15 @@ struct PathParameters: Hashable, CustomStringConvertible {
     var protocolValues = ProtocolValues()
 
     var transportOptions: ProtocolStack.TransportProtocol? {
-        get { protocolValues.backing?.storage.transportOptions }
+        get { self.protocolValues._storage.transportOptions }
         set {
-            protocolValues.setupBacking()
-            protocolValues.backing!.storage.transportOptions = newValue
+            self.protocolValues._storage.transportOptions = newValue
         }
     }
     var internetOptions: ProtocolStack.InternetProtocol? {
-        get { protocolValues.backing?.storage.internetOptions }
+        get { self.protocolValues._storage.internetOptions }
         set {
-            protocolValues.setupBacking()
-            protocolValues.backing!.storage.internetOptions = newValue
+            self.protocolValues._storage.internetOptions = newValue
         }
     }
 
@@ -363,6 +477,10 @@ struct PathParameters: Hashable, CustomStringConvertible {
 
     init() {}
 }
+
+// @unchecked Sendable because access is controlled by getters and copy-on-write setters giving this value semantics.
+@available(Network 0.1.0, *)
+extension PathParameters.InterfacePreferenceValues: @unchecked Sendable {}
 
 // MARK: - Copying and comparing
 @available(Network 0.1.0, *)
@@ -496,6 +614,7 @@ extension PathParameters {
         }
         if pathValue.prohibitExpensivePaths { description += ", prohibit expensive" }
         if pathValue.prohibitConstrainedPaths { description += ", prohibit constrained" }
+        if pathValue.prohibitLocalNetwork { description += ", prohibit local network" }
         if joinablePathValue.noProxy { description += ", no proxy" }
         if joinablePathValue.noWakeFromSleep { description += ", no wake from sleep" }
         if pathValue.allowSocketAccess { description += ", allow socket access" }

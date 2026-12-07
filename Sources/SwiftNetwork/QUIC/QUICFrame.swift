@@ -17,6 +17,12 @@
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -54,88 +60,38 @@ enum QUICFrame: ~Copyable {
     /* RFC 9221 */
     case datagram(frame: FrameDatagram)
 
-    @inline(__always)
-    static func isAckEliciting(frame: borrowing QUICFrame) -> Bool {
-        switch frame {
-        case .padding:
-            return false
-        case .ack:
-            return false
-        case .connectionClose:
-            return false
-        case .applicationClose:
-            return false
-        default:
-            return true
-        }
-    }
+    @inline(always)
+    var isAckEliciting: Bool { frameType.traits.isAckEliciting }
 
-    // Packets are considered in flight when they are ack-eliciting or contain a PADDING frame.
-    // So isInFlightEligible is basically the same as isAckEliciting(), but also returns true for PADDING frames.
-    static func isInFlightEligible(frame: borrowing QUICFrame) -> Bool {
-        switch frame {
-        case .ack:
-            return false
-        case .connectionClose:
-            return false
-        case .applicationClose:
-            return false
-        default:
-            return true
-        }
-    }
+    @inline(always)
+    var isInFlightEligible: Bool { frameType.traits.isInFlightEligible }
 
-    @inline(__always)
-    static func isProbing(frame: borrowing QUICFrame) -> Bool {
-        switch frame {
-        case .padding:
-            return true
-        case .pathChallenge:
-            return true
-        case .pathResponse:
-            return true
-        case .newConnectionID:
-            return true
-        default:
-            return false
-        }
-    }
+    @inline(always)
+    var isProbing: Bool { frameType.traits.isProbing }
 
-    @inline(__always)
-    static func isAllowedDuringHandshake(frame: borrowing QUICFrame) -> Bool {
-        // N.B.: APPLICATION_CLOSE is NOT allowed during the handshake.
-        switch frame {
-        case .ack:
-            return true
-        case .crypto:
-            return true
-        case .ping:
-            return true
-        case .padding:
-            return true
-        case .connectionClose:
-            return true
-        default:
-            return false
-        }
-    }
+    @inline(always)
+    var isAllowedInHandshake: Bool { frameType.traits.isAllowedInHandshake }
 
-    @inline(__always)
-    static func isValidInInitial(frame: borrowing QUICFrame) -> Bool {
-        // Returns true if the frame is valid in an INITIAL packet.
-        switch frame {
-        case .ack:
-            return true
-        case .crypto:
-            return true
-        case .ping:
-            return true
-        case .padding:
-            return true
-        case .connectionClose:
-            return true
+    @inline(always)
+    var isAllowedIn0RTT: Bool { frameType.traits.isAllowedIn0RTT }
+
+    // Some inbound QUIC frame kinds (CRYPTO, STREAM, DATAGRAM) hold an
+    // embedded `Frame` that borrows into the packet's buffer, and MUST be
+    // finalized exactly once before being released - see `Frame.deinit`.
+    // Callers that reject a `QUICFrame` before handing it to `processFrame`
+    // (e.g. because it's invalid in an INITIAL packet, or not allowed during
+    // the handshake) must use this instead of just letting the value go out
+    // of scope, otherwise the unfinalized `Frame` trips a fatal precondition.
+    static func discard(_ frame: consuming QUICFrame, success: Bool = false) {
+        switch consume frame {
+        case .crypto(var frame):
+            frame.frame.finalize(success: success)
+        case .stream(var frame):
+            frame.frame.finalize(success: success)
+        case .datagram(var frame):
+            frame.frame.finalize(success: success)
         default:
-            return false
+            break
         }
     }
 
@@ -144,7 +100,9 @@ enum QUICFrame: ~Copyable {
         frame: inout Frame,
         packet: inout Packet,
         connection: QUICConnection,
-        isLastPacketInFrame: Bool = true
+        stats: inout Statistics,
+        isLastPacketInFrame: Bool = true,
+        in eventContext: inout NetworkContext.EventContext
     ) throws(QUICError) -> QUICFrame {
         switch type {
         case .padding:
@@ -174,13 +132,13 @@ enum QUICFrame: ~Copyable {
         case .resetStream:
             return try FrameResetStream.parse(
                 frame: &frame,
-                stats: &connection.stats,
+                stats: &stats,
                 shorthandFrames: &packet.shorthandFrames
             )
         case .stopSending:
             return try FrameStopSending.parse(
                 frame: &frame,
-                stats: &connection.stats,
+                stats: &stats,
                 shorthandFrames: &packet.shorthandFrames
             )
         case .crypto:
@@ -188,19 +146,19 @@ enum QUICFrame: ~Copyable {
                 frame: &frame,
                 packetNumberSpace: packet.numberSpace,
                 isLastPacketInFrame: isLastPacketInFrame,
-                stats: &connection.stats,
+                stats: &stats,
                 shorthandFrames: &packet.shorthandFrames
             )
         case .newToken:
             return try FrameNewToken.parse(
                 frame: &frame,
-                stats: &connection.stats,
+                stats: &stats,
                 shorthandFrames: &packet.shorthandFrames
             )
         case .stream:
             return try FrameStreamReceived.parse(
                 frame: &frame,
-                stats: &connection.stats,
+                stats: &stats,
                 shorthandFrames: &packet.shorthandFrames
             )
         case .maxData:
@@ -226,25 +184,25 @@ enum QUICFrame: ~Copyable {
         case .dataBlocked:
             return try FrameDataBlocked.parse(
                 frame: &frame,
-                stats: &connection.stats,
+                stats: &stats,
                 shorthandFrames: &packet.shorthandFrames
             )
         case .streamDataBlocked:
             return try FrameStreamDataBlocked.parse(
                 frame: &frame,
-                stats: &connection.stats,
+                stats: &stats,
                 shorthandFrames: &packet.shorthandFrames
             )
         case .streamsBlockedBidirectional:
             return try FrameStreamsBlockedBidirectional.parse(
                 frame: &frame,
-                stats: &connection.stats,
+                stats: &stats,
                 shorthandFrames: &packet.shorthandFrames
             )
         case .streamsBlockedUnidirectional:
             return try FrameStreamsBlockedUnidirectional.parse(
                 frame: &frame,
-                stats: &connection.stats,
+                stats: &stats,
                 shorthandFrames: &packet.shorthandFrames
             )
         case .newConnectionID:
@@ -272,13 +230,13 @@ enum QUICFrame: ~Copyable {
         case .connectionClose:
             return try FrameConnectionClose.parse(
                 frame: &frame,
-                stats: &connection.stats,
+                stats: &stats,
                 shorthandFrames: &packet.shorthandFrames
             )
         case .applicationClose:
             return try FrameApplicationClose.parse(
                 frame: &frame,
-                stats: &connection.stats,
+                stats: &stats,
                 shorthandFrames: &packet.shorthandFrames
             )
         case .handshakeDone:
@@ -292,7 +250,9 @@ enum QUICFrame: ~Copyable {
                 useFlowID: connection.datagramEnableFlowID,
                 useContextID: connection.datagramUseContextID,
                 connection: connection,
-                shorthandFrames: &packet.shorthandFrames
+                stats: &stats,
+                shorthandFrames: &packet.shorthandFrames,
+                in: &eventContext
             )
         }
     }
@@ -516,8 +476,8 @@ enum FrameType: RawRepresentable, CaseIterable, Equatable {
 }
 
 @available(Network 0.1.0, *)
-extension FrameType {
-    func description() -> String {
+extension FrameType: CustomStringConvertible {
+    var description: String {
         switch self {
         case .padding:
             return "PADDING"
@@ -567,6 +527,77 @@ extension FrameType {
             return "HANDSHAKE_DONE"
         case .datagram(let hasLength):
             return hasLength ? "DATAGRAM_LEN" : "DATAGRAM"
+        }
+    }
+}
+
+@available(Network 0.1.0, *)
+struct QUICFrameTraits: OptionSet {
+    let rawValue: UInt8
+    static let ackEliciting = QUICFrameTraits(rawValue: 1 << 0)
+    static let inFlight = QUICFrameTraits(rawValue: 1 << 1)
+    static let probing = QUICFrameTraits(rawValue: 1 << 2)
+    static let allowedInHandshake = QUICFrameTraits(rawValue: 1 << 3)  // Initial + Handshake
+    static let allowedIn0RTT = QUICFrameTraits(rawValue: 1 << 4)
+
+    @inline(always)
+    var isAckEliciting: Bool { self.contains(.ackEliciting) }
+
+    @inline(always)
+    var isInFlightEligible: Bool { self.contains(.inFlight) }
+
+    @inline(always)
+    var isProbing: Bool { self.contains(.probing) }
+
+    @inline(always)
+    var isAllowedInHandshake: Bool { self.contains(.allowedInHandshake) }
+
+    @inline(always)
+    var isAllowedIn0RTT: Bool { self.contains(.allowedIn0RTT) }
+}
+
+@available(Network 0.1.0, *)
+extension FrameType {
+    @inline(always)
+    var traits: QUICFrameTraits {
+        // From RFC 9000, 12.4, Table 3.
+        switch self {
+        case .padding:
+            [.inFlight, .probing, .allowedInHandshake, .allowedIn0RTT]
+        case .ping:
+            [.ackEliciting, .inFlight, .allowedInHandshake, .allowedIn0RTT]
+        case .ack, .ackECN:
+            [.allowedInHandshake]
+        case .resetStream, .stopSending:
+            [.ackEliciting, .inFlight, .allowedIn0RTT]
+        case .crypto:
+            [.ackEliciting, .inFlight, .allowedInHandshake]
+        case .newToken:
+            [.ackEliciting, .inFlight]
+        case .stream:
+            [.ackEliciting, .inFlight, .allowedIn0RTT]
+        case .maxData, .maxStreamData, .maxStreamsBidirectional, .maxStreamsUnidirectional:
+            [.ackEliciting, .inFlight, .allowedIn0RTT]
+        case .dataBlocked, .streamDataBlocked, .streamsBlockedBidirectional, .streamsBlockedUnidirectional:
+            [.ackEliciting, .inFlight, .allowedIn0RTT]
+        case .newConnectionID:
+            [.ackEliciting, .inFlight, .probing, .allowedIn0RTT]
+        case .retireConnectionID:
+            // Table 3 lists "__01", but Section 12.5 excludes it from 0-RTT (RFC 9000 erratum 7365).
+            [.ackEliciting, .inFlight]
+        case .pathChallenge:
+            [.ackEliciting, .inFlight, .probing, .allowedIn0RTT]
+        case .pathResponse:
+            [.ackEliciting, .inFlight, .probing]
+        case .connectionClose:
+            [.allowedInHandshake, .allowedIn0RTT]
+        case .applicationClose:
+            [.allowedIn0RTT]
+        case .handshakeDone:
+            [.ackEliciting, .inFlight]
+        case .datagram:
+            // RFC 9221, 4
+            [.ackEliciting, .inFlight, .allowedIn0RTT]
         }
     }
 }
@@ -733,21 +764,53 @@ struct FramePadding: ~Copyable, QUICFrameProtocol {
     private mutating func countZeros(frame: inout Frame) throws(QUICError) {
         var extraPadding = 0
 
-        if let bytes = frame.span {
-            let count = bytes.count
-            for byte in 0..<count {
-                if bytes[byte] == 0x00 {
-                    extraPadding += 1
-                } else {
-                    break
-                }
-            }
+        if let bytes = frame.bytes {
+            extraPadding = Self.countLeadingZeroBytes(bytes)
         }
 
         guard frame.claim(fromStart: extraPadding) else {
             throw QUICError.frameParse(FrameParseError.parsingError)
         }
         self.extraPadding = extraPadding
+    }
+
+    private static func countLeadingZeroBytes(_ bytes: RawSpan) -> Int {
+        let count = bytes.byteCount
+        let wordSize = MemoryLayout<UInt64>.size
+        let vectorSize = 32
+        var offset = 0
+
+        // 1. Speed through the zeros via vectorization.
+        while offset &+ vectorSize <= count {
+            var orResult: UInt8 = 0
+            // This loop is auto-vectorized.
+            for idx in 0..<vectorSize {
+                orResult |= bytes.unsafeLoad(fromUncheckedByteOffset: offset &+ idx, as: UInt8.self)
+            }
+            if orResult == 0 {
+                offset &+= vectorSize
+            } else {
+                break
+            }
+        }
+
+        // 2. Read the rest of the bytes in chunks of words.
+        while offset &+ wordSize <= count {
+            let word = bytes.unsafeLoadUnaligned(fromByteOffset: offset, as: UInt64.self)
+
+            if word == 0 {
+                offset &+= wordSize
+            } else {
+                return offset &+ (UInt64(littleEndian: word).trailingZeroBitCount / 8)
+            }
+        }
+
+        // 3. Scan the remaining bytes one by one.
+        while offset < count, bytes[offset] == 0x00 {
+            offset &+= 1
+        }
+
+        return offset
     }
 
     static func write(frame: inout Frame, length: Int) throws(QUICError) {
@@ -826,44 +889,36 @@ struct FrameAckRange {
 }
 
 @available(Network 0.1.0, *)
-struct FrameAck: QUICFrameProtocol {
-    var type = FrameType.ack
+struct FrameAck: ~Copyable, QUICFrameProtocol {
 
-    var packetNumberSpace: PacketNumberSpace
-
+    var ranges: SmallArray<FrameAckRange>
     var largest = PacketNumber.none
+    var pendingGap: PacketNumber = .none
+    private var _ecnCounter: ECNCounter = ECNCounter(ect0: 0, ect1: 0, ce: 0)
+    var packetNumberSpace: PacketNumberSpace
 
     // Cap ack delay value, which is in microseconds.
     // The cap avoids handling values of microseconds that
     // would cause overflows when turned into nanoseconds, etc.
     // Capping at UInt32.max microseconds makes this limited
     // to around 1.2 hours.
-    private var _delay: UInt64 = 0
-    static let maximumAllowedAckDelay = UInt64(UInt32.max)
+    private var _delay: UInt32 = 0
     var delay: UInt64 {
-        get { _delay }
+        get { UInt64(_delay) }
         set {
-            guard newValue <= FrameAck.maximumAllowedAckDelay else {
-                _delay = FrameAck.maximumAllowedAckDelay
+            guard newValue <= UInt64(Constants.maximumAllowedAckDelay) else {
+                _delay = Constants.maximumAllowedAckDelay
                 return
             }
-            _delay = newValue
+            _delay = UInt32(clamping: newValue)
         }
     }
-    var ranges: [FrameAckRange]
-    var pendingGap: PacketNumber?
-    private var _ecnCounter: ECNCounter?
+    // Derive the type from ECN counters being empty
+    @inline(always)
+    var type: FrameType { _ecnCounter.isEmpty ? .ack : .ackECN }
     var ecnCounter: ECNCounter? {
-        get { _ecnCounter }
-        set {
-            if let newValue, !newValue.isEmpty {
-                type = .ackECN
-                _ecnCounter = newValue
-            } else {
-                type = .ack
-                _ecnCounter = nil
-            }
-        }
+        get { _ecnCounter.isEmpty ? nil : _ecnCounter }
+        set { _ecnCounter = newValue ?? ECNCounter(ect0: 0, ect1: 0, ce: 0) }
     }
 
     static func parse(
@@ -881,7 +936,6 @@ struct FrameAck: QUICFrameProtocol {
     init(packetNumberSpace: PacketNumberSpace, largest: PacketNumber, delay: UInt64) {
         self.packetNumberSpace = packetNumberSpace
         self.ranges = .init()
-        self.ranges.reserveCapacity(4)
         self.largest = largest
         self.delay = delay
     }
@@ -893,15 +947,11 @@ struct FrameAck: QUICFrameProtocol {
         ranges: [FrameAckRange]
     ) {
         self.init(packetNumberSpace: packetNumberSpace, largest: largest, delay: delay)
-        self.ranges = ranges
+        self.ranges = SmallArray(ranges)
     }
 
     private mutating func validateAckType(_ rawType: UInt64) throws(QUICError) {
-        if rawType == FrameType.ack.rawValue {
-            type = FrameType.ack
-        } else if rawType == FrameType.ackECN.rawValue {
-            type = FrameType.ackECN
-        } else {
+        guard rawType == FrameType.ack.rawValue || rawType == FrameType.ackECN.rawValue else {
             throw QUICError.frameParse(FrameParseError.invalidType(rawType))
         }
     }
@@ -927,23 +977,31 @@ struct FrameAck: QUICFrameProtocol {
             )
         }
 
-        ranges = [FrameAckRange](
-            repeating: FrameAckRange(gap: 0, range: 0),
-            count: Int(rangeCount + 1)
-        )
+        ranges = .init()
 
         let rangeResult = Deserializer.deserialize(&frame, claim: true) { read throws(DeserializationError) in
-            try read.vle(&ranges[0].range.value)
-            if ranges.count > 1 {
-                for i in 1..<ranges.count {
-                    try read.vle(&ranges[i].gap.value)
-                    try read.vle(&ranges[i].range.value)
-                }
+            var firstRange = FrameAckRange(gap: 0, range: 0)
+            try read.vle(&firstRange.range.value)
+            ranges.append(firstRange)
+
+            for _ in 0..<rangeCount {
+                var range = FrameAckRange(gap: 0, range: 0)
+                try read.vle(&range.gap.value)
+                try read.vle(&range.range.value)
+                ranges.append(range)
             }
         }
         try validateDeserializationResult(rangeResult)
 
-        if type == .ackECN {
+        guard ranges.count == Int(rangeCount) + 1 else {
+            throw QUICError.frameParse(
+                FrameParseError.invalidValue(
+                    "ACK range count mismatch: \(ranges.count) vs \(rangeCount + 1)"
+                )
+            )
+        }
+
+        if rawType == FrameType.ackECNCode {
             // Parse ECN-specific fields
             var ecnCounter = ECNCounter(ect0: 0, ect1: 0, ce: 0)
             let ecnResult = Deserializer.deserialize(&frame, claim: true) { read throws(DeserializationError) in
@@ -1006,17 +1064,13 @@ struct FrameAck: QUICFrameProtocol {
     }
 
     mutating func addRange(gap: PacketNumber = .initial, range: PacketNumber) {
-        if let pendingGap = pendingGap {
+        if pendingGap != .none {
             ranges.append(FrameAckRange(gap: pendingGap, range: range))
-            self.pendingGap = nil
+            pendingGap = .none
         } else {
             ranges.append(FrameAckRange(gap: .initial, range: range))
         }
-        if gap != 0 {
-            pendingGap = gap
-        } else {
-            pendingGap = nil
-        }
+        pendingGap = gap != 0 ? gap : .none
     }
 
     mutating func setDelay(_ delay: UInt64) {
@@ -1086,7 +1140,11 @@ struct FrameResetStream: ~Copyable, QUICFrameProtocol {
         stats.increment(.txStreamResetFrames)
     }
 
-    func process(connection: QUICConnection) -> Bool {
+    @inline(never)
+    func process(
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         guard let streamID = QUICStreamID(self.id) else {
             let idValue = self.id
             Logger.proto.error("Stream frame with invalid stream ID \(idValue)")
@@ -1099,31 +1157,32 @@ struct FrameResetStream: ~Copyable, QUICFrameProtocol {
             Logger.proto.error(
                 "RESET_STREAM received for send-only stream \(streamID.value)"
             )
-            connection.close(with: .streamStateError, "RESET_STREAM for send-only stream")
+            connection.close(with: .streamStateError, "RESET_STREAM for send-only stream", in: &eventContext)
             return false
         }
 
-        let stream: QUICStreamInstance
+        let resetFlowID: MultiplexedFlowIdentifier
         if let flowID = connection.knownFlows[streamID] {
             // The stream id is known. The flow object may still be missing
             // if the stream was torn down without clearing `knownFlows`; in
             // that case there is no one to deliver the reset to, so drop it.
-            guard let existing = connection.flow(for: flowID) else {
+            guard connection.hasFlow(flowID) else {
                 Logger.proto.error(
-                    "stream \(streamID.value) has known flow but no QUICStreamInstance; dropping RESET_STREAM"
+                    "Stream \(streamID.value) has known flow but no QUICStreamInstance; dropping RESET_STREAM"
                 )
                 return true
             }
-            stream = existing
+            resetFlowID = flowID
 
         } else {
             // RESET_STREAM may be the first frame the peer sends on a stream
             // createInboundStreams will register it.
-            let inboundStreamResult = connection.createInboundStreams(streamID: streamID)
+            let inboundStreamResult = connection.createInboundStreams(streamID: streamID, in: &eventContext)
             if inboundStreamResult.checkZombie {
                 connection.zombieStreamListFinalSizeReceived(
                     streamID: streamID,
-                    finalSize: self.finalSize
+                    finalSize: self.finalSize,
+                    in: &eventContext
                 )
                 return true
             }
@@ -1134,19 +1193,36 @@ struct FrameResetStream: ~Copyable, QUICFrameProtocol {
                 return true
             }
             guard let flowID = connection.knownFlows[streamID],
-                let created = connection.flow(for: flowID)
+                connection.hasFlow(flowID)
             else {
                 Logger.proto.error(
                     "Stream \(streamID.value) is not a QUICStreamInstance after createInboundStreams"
                 )
                 return true
             }
-            stream = created
+            resetFlowID = flowID
         }
+        return connection.performOnStream(resetFlowID, in: &eventContext) {
+            (stream: inout QUICStreamInstance, ctx: inout NetworkContext.EventContext) -> Bool in
+            self.process(stream: &stream, streamID: streamID, connection: connection, in: &ctx)
+        } ?? true
+    }
+
+    // The RESET_STREAM work that belongs to the stream, which is borrowed from the connection
+    private func process(
+        stream: inout QUICStreamInstance,
+        streamID: QUICStreamID,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         // Set the application error code
-        stream.streamMetadata.applicationError = self.code
         stream.inboundApplicationError = self.code
-        connection.deliverInboundAbortedEvent(stream: stream, error: NetworkError(quicApplicationError: self.code))
+        stream.updateStreamMetadataApplicationError(self.code)
+        connection.deliverInboundAbortedEvent(
+            stream: &stream,
+            error: NetworkError(quicApplicationError: self.code),
+            in: &eventContext
+        )
         connection.log.info(
             "[S\(streamID.value)] received RESET_STREAM; offsets conn (inorder \(stream.receiveState), last \(connection.flowControlState.totalInOrderInboundBytesRead)), stream (inorder \(stream.flowControlState.totalInOrderInboundBytesRead), last \(stream.lastReceivedOffset)), final \(self.finalSize)"
         )
@@ -1174,7 +1250,8 @@ struct FrameResetStream: ~Copyable, QUICFrameProtocol {
         if let lastOffsetDelta = stream.updateLastOffset(
             connection: connection,
             newLastOffset: lastOffset,
-            newFinalSize: self.finalSize
+            newFinalSize: self.finalSize,
+            in: &eventContext
         ) {
             // Even though the stream is getting reset, it may
             // affect the connection max data
@@ -1200,10 +1277,10 @@ struct FrameResetStream: ~Copyable, QUICFrameProtocol {
             // A receiver of RESET_STREAM can discard any data
             // that it already received on that stream.
             if streamID.isReceiveOnly(server: connection.isServer) || stream.receivedStopSending
-                || stream.sendState == .dataSent || stream.sendState == .dataReceived
+                || stream.sendState == .dataSent || stream.sendState.isTerminal
             {
                 let error = NetworkError.posix(ECONNRESET)
-                stream.close(errorCode: error)
+                stream.close(errorCode: error, in: &eventContext)
             }
         }
         return true
@@ -1267,7 +1344,11 @@ struct FrameStopSending: ~Copyable, QUICFrameProtocol {
         stats.increment(.txStreamStopSendingFrames)
     }
 
-    func process(connection: QUICConnection) -> Bool {
+    @inline(never)
+    func process(
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         guard let streamID = QUICStreamID(self.id) else {
             let idValue = self.id
             Logger.proto.error("Stream frame with invalid stream ID \(idValue)")
@@ -1279,14 +1360,14 @@ struct FrameStopSending: ~Copyable, QUICFrameProtocol {
             Logger.proto.error(
                 "Received STOP_SENDING for receive only stream"
             )
-            connection.close(with: .streamStateError, "STREAM frame on send-only stream")
+            connection.close(with: .streamStateError, "STREAM frame on send-only stream", in: &eventContext)
             return false
         }
 
         guard let flowID = connection.knownFlows[streamID] else {
             return true
         }
-        guard let stream = connection.flow(for: flowID) else {
+        guard connection.hasFlow(flowID) else {
             if connection.streamClosedAlready(streamID: streamID) {
                 return true
             }
@@ -1300,16 +1381,29 @@ struct FrameStopSending: ~Copyable, QUICFrameProtocol {
                 Logger.proto.error(
                     "STOP_SENDING frame received on send stream that does not exist"
                 )
-                connection.close(with: .streamStateError, "STOP_SENDING: non-existent stream")
+                connection.close(with: .streamStateError, "STOP_SENDING: non-existent stream", in: &eventContext)
                 return false
             }
-            let inboundStreamResult = connection.createInboundStreams(streamID: streamID)
+            let inboundStreamResult = connection.createInboundStreams(streamID: streamID, in: &eventContext)
             // If we are ignoring the stream
             if !inboundStreamResult.created {
                 return true
             }
             return false
         }
+        return connection.performOnStream(flowID, in: &eventContext) {
+            (stream: inout QUICStreamInstance, ctx: inout NetworkContext.EventContext) -> Bool in
+            self.process(stream: &stream, streamID: streamID, connection: connection, in: &ctx)
+        } ?? true
+    }
+
+    // The STOP_SENDING work that belongs to the stream, which is borrowed from the connection
+    private func process(
+        stream: inout QUICStreamInstance,
+        streamID: QUICStreamID,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         Logger.proto.info("[S\(streamID.value)] received STOP_SENDING")
         stream.receivedStopSending = true
         stream.updateOutboundFlowControlCredit(connection: connection)
@@ -1318,14 +1412,17 @@ struct FrameStopSending: ~Copyable, QUICFrameProtocol {
         if stream.receiveState == .resetReceived {
             streamError = NetworkError.posix(ECONNRESET)
         }
-        stream.streamMetadata.applicationError = self.code
         stream.outboundApplicationError = self.code
-        stream.deliverOutboundAbortedEvent(error: NetworkError(quicApplicationError: self.code))
+        stream.updateStreamMetadataApplicationError(self.code)
+        stream.deliverOutboundAbortedEvent(
+            error: NetworkError(quicApplicationError: self.code),
+            in: &eventContext
+        )
         // If STOP_SENDING was received the outbound write should be closed
         // An endpoint that receives a STOP_SENDING frame MUST send a
         // RESET_STREAM frame if the stream is in the "Ready" or "Send" state.
         if stream.sendState == .ready || stream.sendState == .send {
-            let _ = connection.disconnect(flow: stream.identifier, direction: .outbound)
+            connection.disconnect(stream: &stream, direction: .outbound, in: &eventContext)
         }
         //
         // Immediately close the stream if we have received
@@ -1335,7 +1432,7 @@ struct FrameStopSending: ~Copyable, QUICFrameProtocol {
         if streamID.isSendOnly(server: connection.isServer) || stream.receiveState == .resetReceived
             || stream.receiveState == .dataRead
         {
-            stream.close(errorCode: streamError)
+            stream.close(errorCode: streamError, in: &eventContext)
         }
         return true
     }
@@ -1680,7 +1777,7 @@ extension FrameStreamFlag {
 
 // Only used for sending (or re-sending) STREAM frames
 @available(Network 0.1.0, *)
-struct FrameStreamSendMetadata: QUICFrameProtocol {
+struct FrameStreamSendMetadata: ~Copyable, QUICFrameProtocol {
     let type: FrameType
 
     // Write STREAM frame into outbound `frame` from the stream's sendBuffer
@@ -1697,7 +1794,7 @@ struct FrameStreamSendMetadata: QUICFrameProtocol {
     static func write(
         into frame: inout Frame,
         stats: inout Statistics,
-        stream: QUICStreamInstance,
+        stream: inout QUICStreamInstance,
         offset: UInt64,
         length: UInt64,
         isFinal: Bool
@@ -1706,13 +1803,9 @@ struct FrameStreamSendMetadata: QUICFrameProtocol {
         let streamID = stream.streamID!.value
         let roomBeforeAddingHeader = frame.unclaimedLength
 
-        let mockHeaderLength = Serializer.length { write in
-            write.vle(0)
-            write.vle(streamID)
-            if offset > 0 {
-                write.vle(offset)
-            }
-        }
+        // Calculate the mockHeaderLength by defining:
+        // (0 - variableLengthSize = 1) + streamID.variableLengthSize + (offset if present)
+        let mockHeaderLength = 1 + streamID.variableLengthSize + (offset > 0 ? offset.variableLengthSize : 0)
 
         guard roomBeforeAddingHeader >= mockHeaderLength else {
             // Not even room for the header
@@ -1807,11 +1900,11 @@ struct FrameStreamSendMetadata: QUICFrameProtocol {
         try validateSerializationResult(result)
 
         if lengthToWrite > 0 {
-            let dataSizeWritten = stream.sendBuffer.copyOutSendData(
+            let dataSizeWritten = stream.send.buffer.copyOutSendData(
                 offset: offset,
                 length: lengthToWrite,
                 into: &frame,
-                log: stream.log
+                log: stream.base.log
             )
             // It is caller's responsibility to check that the sendBuffer has
             // the requested offset+length. This throw therefore is indistinguishable
@@ -2469,7 +2562,7 @@ struct FrameNewConnectionID: QUICFrameProtocol {
         else {
             throw QUICError.frameParse(
                 FrameParseError.invalidValue(
-                    "cid length \(cidLength) not within 1...\(QUICConnectionID.maximumSize)"
+                    "CID length \(cidLength) not within 1...\(QUICConnectionID.maximumSize)"
                 )
             )
         }
@@ -2548,6 +2641,9 @@ struct FrameRetireConnectionID: QUICFrameProtocol {
 @available(Network 0.1.0, *)
 struct FramePathChallenge: QUICFrameProtocol {
     let type = FrameType.pathChallenge
+
+    // The type, a 1-byte variable length integer, followed by the 8 bytes of data.
+    static let encodedLength = 1 + MemoryLayout<UInt64>.size
 
     private(set) var data: UInt64 = 0
     private(set) var destinationConnectionID: QUICConnectionID?
@@ -2780,7 +2876,7 @@ struct FrameConnectionClose: ~Copyable, QUICFrameProtocol {
 
         guard let frameType = FrameType(rawValue: rawFrameType) else {
             throw QUICError.frameParse(
-                FrameParseError.invalidValue("invalid frame type: \(rawFrameType)")
+                FrameParseError.invalidValue("Invalid frame type: \(rawFrameType)")
             )
         }
         self.frameType = frameType
@@ -2928,13 +3024,17 @@ struct FrameHandshakeDone: ~Copyable, QUICFrameProtocol {
         try validateSerializationResult(result)
     }
 
-    func process(connection: QUICConnection) -> Bool {
+    @inline(never)
+    func process(
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         if connection.isServer {
-            connection.close(with: .protocolViolation, "Received HANDSHAKE_DONE from a client")
+            connection.close(with: .protocolViolation, "Received HANDSHAKE_DONE from a client", in: &eventContext)
             return false
         }
 
-        connection.confirmHandshake()
+        connection.confirmHandshake(in: &eventContext)
         return true
     }
 }
@@ -2975,13 +3075,17 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
         useFlowID: Bool,
         useContextID: Bool,
         connection: QUICConnection,
-        shorthandFrames: inout [QUICShorthandFrame]?
+        stats: inout Statistics,
+        shorthandFrames: inout [QUICShorthandFrame]?,
+        in eventContext: inout NetworkContext.EventContext
     ) throws(QUICError) -> QUICFrame {
         let frame = try FrameDatagram(
             frame: &frame,
             useFlowID: useFlowID,
             useContextID: useContextID,
-            connection: connection
+            connection: connection,
+            stats: &stats,
+            in: &eventContext
         )
         if shorthandFrames != nil {
             shorthandFrames!.append(frame.toShorthandLogEntry(outgoing: false))
@@ -3012,17 +3116,27 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
         frame: inout Frame,
         useFlowID: Bool,
         useContextID: Bool,
-        connection: QUICConnection
+        connection: QUICConnection,
+        stats: inout Statistics,
+        in eventContext: inout NetworkContext.EventContext
     ) throws(QUICError) {
         var rawType: UInt64 = 0
         var contextID: UInt64 = 0
         var flowID: UInt64 = 0
+        let unclaimedLengthAtFrameStart = frame.unclaimedLength
         var result = Deserializer.deserialize(&frame, claim: true) { read throws(DeserializationError) in
             try read.vle(&rawType)
         }
 
         try validateDeserializationResult(result)
         try validateDatagramType(rawType)
+
+        // RFC 9221, Section 3: an absent or zero max_datagram_frame_size means we don't accept DATAGRAM frames.
+        let localMaxDatagramFrameSize = connection.localTransportParameters.intValue(.maxDatagramFrameSize)
+        guard localMaxDatagramFrameSize > 0 else {
+            connection.close(with: .protocolViolation, "DATAGRAM frame not negotiated", in: &eventContext)
+            throw QUICError.frameParse(FrameParseError.parsingError)
+        }
 
         var rawLength: UInt64 = 0
         if hasLength {
@@ -3084,15 +3198,10 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
         try validateDeserializationResult(result)
         try validateType(rawType)
 
-        // In testing scenarios localTransportParameters maxDatagramFrameSize can be 0
-        let tpLocalMaxDatagramFrameSize = connection.localTransportParameters.intValue(
-            .maxDatagramFrameSize
-        )
-        let localMaxDatagramFrameSize =
-            tpLocalMaxDatagramFrameSize == 0
-            ? Constants.maxDatagramFrameSize : tpLocalMaxDatagramFrameSize
-        guard datagramLength <= localMaxDatagramFrameSize else {
-            connection.close(with: .protocolViolation, "DATAGRAM frame size too big")
+        // RFC 9221, Section 3: the limit covers the whole frame, including the frame type and length.
+        let frameSize = unclaimedLengthAtFrameStart - frame.unclaimedLength + datagramLength
+        guard frameSize <= localMaxDatagramFrameSize else {
+            connection.close(with: .protocolViolation, "DATAGRAM frame size too big", in: &eventContext)
             throw QUICError.frameParse(FrameParseError.parsingError)
         }
 
@@ -3118,9 +3227,9 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
         self.frame.takeOwnershipOfBytes()
 
         if hasLength {
-            connection.stats.increment(.rxDatagramFrameWithLength)
+            stats.increment(.rxDatagramFrameWithLength)
         } else {
-            connection.stats.increment(.rxDatagramFrameWithOutLength)
+            stats.increment(.rxDatagramFrameWithOutLength)
         }
     }
 

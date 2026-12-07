@@ -22,6 +22,12 @@ internal import DequeModule
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -37,7 +43,7 @@ struct AckSpace: ~Copyable, PrefixedLoggable {
     var largestTimestamp: NetworkClock.Instant = .zero
     var delay = UInt64(0)
     var lastCECount = 0
-    var lastGenerationCountUpdate = 0  // Last time we updated the gen count.
+    var lastGenerationCountUpdate: NetworkClock.Instant = .zero
     var largestAckElicitingPNReceived: PacketNumber = .none
     var largestPNReceived: PacketNumber = .none
     var generationCount = 0
@@ -50,26 +56,13 @@ struct AckSpace: ~Copyable, PrefixedLoggable {
         self.log = logPrefixer
     }
 
-    mutating func coalesce() {
-        var index = 1
-        while index < blocks.count {
-            let current = blocks[index]
-            if blocks[index - 1].end == current.start - 1 {
-                blocks[index - 1].end = current.end
-                blocks.remove(at: index)
-            } else {
-                index += 1
-            }
-        }
-    }
-
     mutating func append(
         _ packetNumber: PacketNumber,
         packetNumberSpace: PacketNumberSpace,
         now: NetworkClock.Instant
     ) {
         log.datapath(
-            "appending pn \(packetNumber) for space \(packetNumberSpace)"
+            "Appending pn \(packetNumber) for space \(packetNumberSpace)"
         )
 
         var oldLargest: PacketNumber
@@ -92,18 +85,22 @@ struct AckSpace: ~Copyable, PrefixedLoggable {
         // Case 1: extends an existing block
         // N.B.: we walk the array backwards because it's likely that we'll
         // find a matching block at the end of the array.
-        var coalesceLater = true
         var handled = false
         for index in blocks.indices.reversed() {
             if packetNumber >= blocks[index].start && packetNumber <= blocks[index].end {
-                // Duplicate packet number, ignore and don't call coalesce().
+                // Duplicate packet number, ignore.
                 handled = true
-                coalesceLater = false
                 break
             }
             if blocks[index].start != 0 && packetNumber == blocks[index].start - Int64(1) {
                 blocks[index].start -= 1
                 handled = true
+                // Merge both blocks
+                if index > 0 && blocks[index - 1].end == blocks[index].start - 1 {
+                    // Absorb blocks[index] into blocks[index - 1] and drop the now-redundant block.
+                    blocks[index - 1].end = blocks[index].end
+                    blocks.remove(at: index)
+                }
                 break
             }
 
@@ -112,6 +109,11 @@ struct AckSpace: ~Copyable, PrefixedLoggable {
             {
                 blocks[index].end += 1
                 handled = true
+                // Merge both blocks
+                if index + 1 < blocks.count && blocks[index + 1].start == blocks[index].end + 1 {
+                    blocks[index].end = blocks[index + 1].end
+                    blocks.remove(at: index + 1)
+                }
                 break
             }
             if packetNumber > blocks[index].end {
@@ -132,10 +134,6 @@ struct AckSpace: ~Copyable, PrefixedLoggable {
                 }
             }
             blocks.insert(block, at: candidateBlockIndex)
-            coalesceLater = false
-        }
-        if coalesceLater {
-            coalesce()
         }
         if packetNumber > oldLargest {
             largestTimestamp = now
@@ -148,7 +146,7 @@ struct AckSpace: ~Copyable, PrefixedLoggable {
         let index = blocks.firstIndex(where: { $0.start == startPN && $0.end == endPN })
         if let index {
             log.datapath(
-                "removing ACK block \(startPN.value)-\(endPN.value) at index \(index), current block count: \(blocks.count)"
+                "Removing ACK block \(startPN.value)-\(endPN.value) at index \(index), current block count: \(blocks.count)"
             )
             blocks.remove(at: index)
             // The next ACK must not be compressed.
@@ -178,7 +176,7 @@ struct AckSpace: ~Copyable, PrefixedLoggable {
             // compress it.
             generationCount += 1
         } else if _slowPath(packetNumber < oldLargest) {
-            log.fault("packetNumber \(packetNumber) < oldest \(oldLargest)")
+            log.fault("PacketNumber \(packetNumber) < oldest \(oldLargest)")
         }
     }
 
@@ -220,7 +218,7 @@ struct AckSpace: ~Copyable, PrefixedLoggable {
     ) -> Int {
         guard blocks.first != nil && needsTransmission == true, let lastBlock = blocks.last else {
             log.datapath(
-                "no ACKs to send for \(packetNumberSpace) (needsTransmission \(needsTransmission))"
+                "No ACKs to send for \(packetNumberSpace) (needsTransmission \(needsTransmission))"
             )
             return 0
         }
@@ -229,17 +227,18 @@ struct AckSpace: ~Copyable, PrefixedLoggable {
             return 0
         }
         let largest = lastBlock.end
-        log.datapath("processing ACKs for \(packetNumberSpace)")
-        // Calculate ack_delay if assemble() is called
-        // without calling size().
+        log.datapath("Processing ACKs for \(packetNumberSpace)")
+        // The ACK delay is measured from the receipt of the largest packet
+        // number to the time this frame is built (RFC 9000 Section 13.2.5).
         switch packetNumberSpace {
         case .initial, .handshake:
             delay = 0
         case .applicationData:
-            if delay == 0 {
-                delay = UInt64(largestTimestamp.duration(to: now).microseconds) >> delayExponent
-            }
-
+            // ACK Delay is an unsigned varint (RFC 9000 Section 19.3), and `UInt64` traps on a
+            // negative `Int64`. Clamp rather than widen: a delay measured as negative has no
+            // representation on the wire other than zero.
+            let elapsed = max(.zero, largestTimestamp.duration(to: now))
+            delay = UInt64(elapsed.microseconds) >> delayExponent
         }
         var ackFrame: FrameAck? = nil
         var len = FrameType.ack.rawValue.variableLengthSize
@@ -256,7 +255,7 @@ struct AckSpace: ~Copyable, PrefixedLoggable {
             if let ecnCounter {
                 ack.ecnCounter = ecnCounter
             }
-            ackFrame = ack
+            ackFrame = consume ack
         }
         var blockCount = 0
         for index in blocks.indices.reversed() {
@@ -355,7 +354,7 @@ struct AckBlockIterator: IteratorProtocol {
     let ranges: ArraySlice<FrameAckRange>
 
     @inlinable
-    @inline(__always)
+    @inline(always)
     init(_ sequence: AckBlockSequence) {
         self.ranges = sequence.ranges[...]
         self.largest = sequence.largest
@@ -363,38 +362,22 @@ struct AckBlockIterator: IteratorProtocol {
     }
 
     @inlinable
-    @inline(__always)
+    @inline(always)
     mutating func next() -> AckBlock? {
         while true {
             guard index < ranges.count else {
                 return nil
             }
             let range = ranges[index].range
-            guard range <= largest else {
-                // Guard against underflow
+            let nextGap: PacketNumber? = index + 1 != ranges.count ? ranges[index + 1].gap : nil
+            guard let block = Ack.decodeStep(largest: &largest, range: range, nextGap: nextGap) else {
                 return nil
             }
-            let smallest = largest - range
-            let savedLargest = largest
-            // Only recompute `largest' if we are iterating again.
-            // Otherwise, we might end up with an integer underflow.
-            if index + 1 != ranges.count {
-                guard smallest >= 2 else {
-                    // Guard against underflow
-                    return nil
-                }
-                let gap = ranges[index + 1].gap
-                guard gap <= smallest - 2 else {
-                    // Guard against underflow
-                    return nil
-                }
-                largest = smallest - gap - 2
-            }
             index += 1
-            if savedLargest < oldestPacketNumber {
+            if block.end < oldestPacketNumber {
                 continue
             } else {
-                return (start: smallest, end: savedLargest)
+                return block
             }
         }
     }
@@ -407,7 +390,7 @@ struct AckBlockSequence: Sequence {
     let ranges: [FrameAckRange]
 
     @inlinable
-    @inline(__always)
+    @inline(always)
     init(largest: PacketNumber, ranges: [FrameAckRange], oldestPacketNumber: PacketNumber) {
         self.largest = largest
         self.ranges = ranges
@@ -415,14 +398,14 @@ struct AckBlockSequence: Sequence {
     }
 
     @inlinable
-    @inline(__always)
+    @inline(always)
     func makeIterator() -> AckBlockIterator {
         AckBlockIterator(self)
     }
 }
 
 @available(Network 0.1.0, *)
-final class Ack: PrefixedLoggable, TimerUser {
+struct Ack: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
     var log: LogPrefixer
 
     // When an outgoing ACK reports more than this many blocks (i.e. this many gaps
@@ -454,7 +437,7 @@ final class Ack: PrefixedLoggable, TimerUser {
     static let defaultMaxDelay: NetworkDuration = .milliseconds(25)
 
     static let maxDelayExponent = 20  // Values above 20 are invalid
-    static let maxDelayMilliseconds = (1 << 14) * System.Time.USEC_PER_MSEC  // Values above 2^14ms are invalid
+    static let maxDelay: NetworkDuration = .milliseconds(1 << 14)  // Values above 2^14ms are invalid
 
     private var initialAckSpace: AckSpace
     private var handshakeAckSpace: AckSpace
@@ -507,8 +490,8 @@ final class Ack: PrefixedLoggable, TimerUser {
         self.applicationAckSpace = AckSpace(logPrefixer: logPrefixer)
     }
 
-    func reset() {
-        connection?.timer.stop()
+    mutating func reset(in eventContext: inout NetworkContext.EventContext) {
+        connection?.timer.stop(in: &eventContext)
         connection = nil
     }
 
@@ -518,25 +501,32 @@ final class Ack: PrefixedLoggable, TimerUser {
         }
     }
 
-    func timerFired(timeNow: NetworkClock.Instant) {
-        log.datapath("delayed ACK timer fired")
+    mutating func timerFired(at timeNow: NetworkClock.Instant, in eventContext: inout NetworkContext.EventContext) {
+        log.datapath("Delayed ACK timer fired")
         if let connection = connection {
             if sendPending(
                 isAckSet: connection.isAckSet,
                 setAckFrame: connection.scheduleAckFrame,
-                ecn: connection.ecn
+                ecn: connection.ecn,
+                now: timeNow,
+                in: &eventContext
             ) {
-                connection.sendFrames(delayedACK: true)
+                connection.sendFrames(delayedACK: true, in: &eventContext)
+
+                // An ACK-only packet is not ack-eliciting, so once it is sent
+                // there is nothing left in pending items or in recovery to
+                // observe. This is the only place that can return the
+                // connection to idle after a delayed ACK.
+                connection.checkConnectionIdle(unackedPacketCount: unackedPacketCount, in: &eventContext)
             }
         }
-
     }
 
     @discardableResult
-    func withAckSpace(
-        packetNumberSpace: PacketNumberSpace,
-        closure: (_: inout AckSpace) -> Bool
-    ) -> Bool {
+    mutating func withAckSpace<Result: ~Copyable>(
+        for packetNumberSpace: PacketNumberSpace,
+        closure: (_: inout AckSpace) -> Result
+    ) -> Result {
         switch packetNumberSpace {
         case .applicationData:
             return closure(&applicationAckSpace)
@@ -547,23 +537,22 @@ final class Ack: PrefixedLoggable, TimerUser {
         }
     }
 
-    func append(
+    mutating func append(
         packetNumberSpace: PacketNumberSpace,
         packetNumber: PacketNumber,
-        now: NetworkClock.Instant = .now
+        now: NetworkClock.Instant
     ) {
-        withAckSpace(packetNumberSpace: packetNumberSpace) { ackSpace in
+        withAckSpace(for: packetNumberSpace) { ackSpace in
             ackSpace.append(packetNumber, packetNumberSpace: packetNumberSpace, now: now)
-            return true
         }
     }
 
-    func packetsMissingBetween(
+    mutating func packetsMissingBetween(
         packetNumberSpace: PacketNumberSpace,
         packetNumberLow: PacketNumber,
         packetNumberHigh: PacketNumber
     ) -> Bool {
-        withAckSpace(packetNumberSpace: packetNumberSpace) { ackSpace in
+        withAckSpace(for: packetNumberSpace) { ackSpace in
             ackSpace.packetsMissingBetween(
                 packetNumberLow: packetNumberLow,
                 packetNumberHigh: packetNumberHigh
@@ -571,6 +560,7 @@ final class Ack: PrefixedLoggable, TimerUser {
         }
     }
 
+    @inline(always)
     func ackRequiresAssembly(
         packetNumberSpace: PacketNumberSpace
     ) -> Bool {
@@ -584,43 +574,44 @@ final class Ack: PrefixedLoggable, TimerUser {
         }
     }
 
-    func assemble(
+    mutating func assemble(
         for packetNumberSpace: PacketNumberSpace,
         isAckSet: Bool,
         setAckFrame: (PacketNumberSpace, consuming QUICFrame, Bool) -> Void,
         ecnCounter: ECNCounter?,
-        now: NetworkClock.Instant = .now
+        now: NetworkClock.Instant
     ) -> Bool {
         var shouldSend = false
         if isAckSet {
             log.datapath("ACK frame already in the builder")
             shouldSend = true
         } else {
-            withAckSpace(packetNumberSpace: packetNumberSpace) {
+            let delayExponent = localDelayExponent
+            withAckSpace(for: packetNumberSpace) {
                 ackSpace in
                 // We may be bundling an ACK, so set this to false to avoid sending
                 // another ACK when the delayed ACK timer fires.
                 let ackSize = ackSpace.build(
                     packetNumberSpace: packetNumberSpace,
-                    delayExponent: localDelayExponent,
+                    delayExponent: delayExponent,
                     setAckFrame: setAckFrame,
                     ecnCounter: ecnCounter,
                     now: now
                 )
                 shouldSend = ackSize > 0
                 ackSpace.needsTransmission = false
-                return true
             }
         }
         return shouldSend
     }
 
-    func assemble(
-        for path: QUICPath,
+    mutating func assemble(
+        for path: inout QUICPath,
         delayExponent: Int,
         isAckSet: (PacketNumberSpace) -> Bool,
         setAckFrame: (PacketNumberSpace, consuming QUICFrame, Bool) -> Void,
-        ecn: borrowing ECN
+        ecn: borrowing ECN,
+        now: NetworkClock.Instant
     ) -> Bool {
         var shouldSend = false
         for packetNumberSpace in PacketNumberSpace.allCases {
@@ -629,7 +620,7 @@ final class Ack: PrefixedLoggable, TimerUser {
                 log.datapath("ACK frame already in the builder")
                 shouldSend = true
             } else {
-                withAckSpace(packetNumberSpace: packetNumberSpace) {
+                withAckSpace(for: packetNumberSpace) {
                     ackSpace in
                     if ackSpace.needsTransmission {
                         var ecnCounter: ECNCounter? = nil
@@ -647,19 +638,18 @@ final class Ack: PrefixedLoggable, TimerUser {
                             delayExponent: delayExponent,
                             setAckFrame: setAckFrame,
                             ecnCounter: ecnCounter,
-                            now: path.parentProtocol.now
+                            now: now
                         )
                         shouldSend = shouldSend || ackSize > 0
                         ackSpace.needsTransmission = false
                     }
-                    return true
                 }
             }
         }
         return shouldSend
     }
 
-    func sent(_ sentTime: NetworkClock.Instant) {
+    mutating func sent(_ sentTime: NetworkClock.Instant) {
         unackedPacketCount = 0
         lastSentTime = sentTime
         if immediateAcks > 0 {
@@ -667,72 +657,136 @@ final class Ack: PrefixedLoggable, TimerUser {
         }
     }
 
-    private func schedulePending(
-        on path: QUICPath,
+    private mutating func schedulePending(
+        on path: inout QUICPath,
         isAckSet: (PacketNumberSpace) -> Bool,
         setAckFrame: (PacketNumberSpace, consuming QUICFrame, Bool) -> Void,
-        ecn: borrowing ECN
+        ecn: borrowing ECN,
+        now: NetworkClock.Instant
     ) -> Bool {
+        // N.B.: sent() is called by the connection once the ACK is actually
+        // written into a packet.
         let shouldSend = assemble(
-            for: path,
+            for: &path,
             delayExponent: localDelayExponent,
             isAckSet: isAckSet,
             setAckFrame: setAckFrame,
-            ecn: ecn
+            ecn: ecn,
+            now: now
         )
-        if shouldSend {
-            sent(path.parentProtocol.now)
-        }
         log.datapath("\(shouldSend)")
         return shouldSend
     }
 
-    func sendPending(
+    mutating func sendPending(
         isAckSet: (PacketNumberSpace) -> Bool,
         setAckFrame: (PacketNumberSpace, consuming QUICFrame, Bool) -> Void,
-        ecn: borrowing ECN
+        ecn: borrowing ECN,
+        now: NetworkClock.Instant,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
         guard let connection else {
             return false
         }
-        let shouldSend = connection.withCurrentPath { path in
-            schedulePending(
-                on: path,
-                isAckSet: isAckSet,
-                setAckFrame: setAckFrame,
-                ecn: ecn
-            )
-        }
+        let shouldSend =
+            connection.withCurrentPath { (path: inout QUICPath) in
+                schedulePending(
+                    on: &path,
+                    isAckSet: isAckSet,
+                    setAckFrame: setAckFrame,
+                    ecn: ecn,
+                    now: now
+                )
+            } ?? false
         if timerScheduled, let timerID = timerID {
             connection.timer.reschedule(
                 identifier: timerID,
                 fromNow: .zero,
-                timerNow: connection.now
+                timerNow: now,
+                in: &eventContext
             )
             timerScheduled = false
         }
         return shouldSend
     }
 
-    static func blockSequence(
-        frame: FrameAck,
-        oldestPacketNumber: PacketNumber = .initial
-    ) -> AckBlockSequence {
-        AckBlockSequence(
+    @inline(always)
+    fileprivate static func decodeStep(
+        largest: inout PacketNumber,
+        range: PacketNumber,
+        nextGap: PacketNumber?
+    ) -> AckBlock? {
+        guard range <= largest else {
+            // Guard against underflow
+            return nil
+        }
+        let smallest = largest - range
+        let savedLargest = largest
+        // Only recompute `largest` if we are iterating again.
+        // Otherwise, we might end up with an integer underflow.
+        if let nextGap {
+            guard smallest >= 2 else {
+                // Guard against underflow
+                return nil
+            }
+            guard nextGap <= smallest - 2 else {
+                // Guard against underflow
+                return nil
+            }
+            largest = smallest - nextGap - 2
+        }
+        return (start: smallest, end: savedLargest)
+    }
+
+    /// Decodes the ACK ranges of `ranges`, calling `body` with each resulting
+    /// block, without copying `ranges` out to a heap-allocated array.
+    private static func withBlocks(
+        largest startingLargest: PacketNumber,
+        ranges: borrowing SmallArray<FrameAckRange>,
+        oldestPacketNumber: PacketNumber,
+        _ body: (AckBlock) -> Void
+    ) {
+        var largest = startingLargest
+        var index = 0
+        let count = ranges.count
+        while index < count {
+            let range = ranges[index].range
+            let nextGap: PacketNumber? = index + 1 != count ? ranges[index + 1].gap : nil
+            guard let block = decodeStep(largest: &largest, range: range, nextGap: nextGap) else {
+                return
+            }
+            index += 1
+            if block.end >= oldestPacketNumber {
+                body(block)
+            }
+        }
+    }
+
+    /// Decodes the ACK ranges of a `FrameAck`, calling `body` with each block.
+    static func withBlocks(
+        frame: borrowing FrameAck,
+        oldestPacketNumber: PacketNumber = .initial,
+        _ body: (AckBlock) -> Void
+    ) {
+        withBlocks(
             largest: frame.largest,
             ranges: frame.ranges,
-            oldestPacketNumber: oldestPacketNumber
+            oldestPacketNumber: oldestPacketNumber,
+            body
         )
     }
 
-    static func blockSequence(
-        frame: TransmittedItems.TransmittedAckFrame,
-        oldestPacketNumber: PacketNumber = .initial
-    ) -> AckBlockSequence {
-        AckBlockSequence(
+    /// Decodes the ACK ranges of a `TransmittedAckFrame`, calling `body` with each block.
+    static func withBlocks(
+        frame: borrowing TransmittedItems.TransmittedAckFrame,
+        oldestPacketNumber: PacketNumber = .initial,
+        _ body: (AckBlock) -> Void
+    ) {
+        withBlocks(
             largest: frame.largest,
             ranges: frame.ranges,
-            oldestPacketNumber: oldestPacketNumber
+            oldestPacketNumber: oldestPacketNumber,
+            body
         )
     }
 
@@ -747,30 +801,32 @@ final class Ack: PrefixedLoggable, TimerUser {
         )
     }
 
-    func scheduleDelayedAck() {
+    mutating func scheduleDelayedAck(in eventContext: inout NetworkContext.EventContext) {
         // ACK timer is already scheduled
         if timerScheduled {
             return
         }
         timerScheduled = true
-        log.datapath("scheduling delayed ACK in \(maxDelay)")
+        log.datapath("Scheduling delayed ACK in \(maxDelay)")
         if let timerID = timerID {
             if let connection {
                 connection.timer.reschedule(
                     identifier: timerID,
                     fromNow: maxDelay,
-                    timerNow: connection.now
+                    timerNow: connection.now,
+                    in: &eventContext
                 )
             }
         }
     }
 
-    private func processPending(
-        on path: QUICPath,
+    private mutating func processPending(
+        on path: inout QUICPath,
         connectionWindow: Int,
         isAckSet: (PacketNumberSpace) -> Bool,
         setAckFrame: (PacketNumberSpace, consuming QUICFrame, Bool) -> Void,
-        ecn: borrowing ECN
+        ecn: borrowing ECN,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
         // If the peer asked us to, delay the ACK.
         // Otherwise, delay the ACK if we are not forcing ACKs immediately
@@ -792,81 +848,88 @@ final class Ack: PrefixedLoggable, TimerUser {
                     && unackedPacketCount < packetThreshold
                     && now < lastSentTime.advanced(by: delayedTime))
         {
-            scheduleDelayedAck()
+            scheduleDelayedAck(in: &eventContext)
             return false
         } else {
-            log.datapath("sending ACKs immediately")
+            log.datapath("Sending ACKs immediately")
             return schedulePending(
-                on: path,
+                on: &path,
                 isAckSet: isAckSet,
                 setAckFrame: setAckFrame,
-                ecn: ecn
+                ecn: ecn,
+                now: now
             )
         }
     }
 
-    func processPending(
+    mutating func processPending(
         connectionWindow: Int,
         isAckSet: (PacketNumberSpace) -> Bool,
         setAckFrame: (PacketNumberSpace, consuming QUICFrame, Bool) -> Void,
-        ecn: borrowing ECN
+        ecn: borrowing ECN,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
         if unackedPacketCount < 1 {
             // If there are no unacked packets, do nothing
             return false
         }
         guard let connection else { return false }
-        return connection.withCurrentPath { path in
+        let result: Bool? = connection.withCurrentPath { (path: inout QUICPath) in
             processPending(
-                on: path,
+                on: &path,
                 connectionWindow: connectionWindow,
                 isAckSet: isAckSet,
                 setAckFrame: setAckFrame,
-                ecn: ecn
+                ecn: ecn,
+                in: &eventContext
             )
         }
+        // There is no current path, or it is borrowed. The ACKs are still owed, so make sure a timer will send them.
+        guard let result else {
+            log.datapath("No current path available; scheduling delayed ACK")
+            scheduleDelayedAck(in: &eventContext)
+            return false
+        }
+        return result
     }
 
-    func acknowledged(
+    mutating func acknowledged(
         packetNumberSpace: PacketNumberSpace,
         between startPN: PacketNumber,
         and endPN: PacketNumber
     ) {
-        withAckSpace(packetNumberSpace: packetNumberSpace) { ackSpace in
+        withAckSpace(for: packetNumberSpace) { ackSpace in
             ackSpace.acknowledged(between: startPN, and: endPN)
-            return true
         }
     }
 
-    func ackAgressively() {
+    mutating func ackAgressively() {
         immediateAcks = Ack.immediateAcks
     }
 
-    func ackImmediately() {
+    mutating func ackImmediately() {
         if immediateAcks == 0 {
             immediateAcks = 1
         }
     }
 
-    func shouldTransmit(packetNumberSpace: PacketNumberSpace) {
-        withAckSpace(packetNumberSpace: packetNumberSpace) { ackSpace in
+    mutating func shouldTransmit(packetNumberSpace: PacketNumberSpace) {
+        withAckSpace(for: packetNumberSpace) { ackSpace in
             ackSpace.needsTransmission = true
-            return true
         }
     }
 
-    func flush(for packetNumberSpace: PacketNumberSpace) {
-        withAckSpace(packetNumberSpace: packetNumberSpace) { ackSpace in
-            log.debug("Flushing all PN for \(packetNumberSpace)")
+    mutating func flush(for packetNumberSpace: PacketNumberSpace) {
+        log.debug("Flushing all PN for \(packetNumberSpace)")
+        withAckSpace(for: packetNumberSpace) { ackSpace in
             ackSpace.blocks = []
             ackSpace.needsTransmission = false
-            return true
         }
     }
 
-    func getGenerationCount(
+    mutating func getGenerationCount(
         for packetNumberSpace: PacketNumberSpace,
-        now: Int
+        now: NetworkClock.Instant
     ) -> Int {
         guard QUICPreferences.shared.ackCompressionEnabled && !disableAckCompression else {
             return 0
@@ -876,21 +939,20 @@ final class Ack: PrefixedLoggable, TimerUser {
             return 0
         }
         var generationCount = 0
-        withAckSpace(packetNumberSpace: packetNumberSpace) { ackSpace in
+        withAckSpace(for: packetNumberSpace) { ackSpace in
             // The generation counter needs to be updated at
             // least every 5 ms.
-            let updateInterval = Int(5 * System.Time.USEC_PER_MSEC)
-            if ackSpace.lastGenerationCountUpdate != 0
+            let updateInterval: NetworkDuration = .milliseconds(5)
+            if ackSpace.lastGenerationCountUpdate != .zero
                 && now >= ackSpace.lastGenerationCountUpdate + updateInterval
             {
                 ackSpace.generationCount += 1
                 generationCount = ackSpace.generationCount
                 ackSpace.lastGenerationCountUpdate = now
-            } else if ackSpace.lastGenerationCountUpdate == 0 {
+            } else if ackSpace.lastGenerationCountUpdate == .zero {
                 ackSpace.lastGenerationCountUpdate = now
             }
             generationCount = ackSpace.generationCount
-            return true
         }
         return generationCount
     }
@@ -908,64 +970,51 @@ final class Ack: PrefixedLoggable, TimerUser {
         return true
     }
 
-    func updateLargestAckElicitingPacketNumber(
+    mutating func updateLargestAckElicitingPacketNumber(
         packetNumber: PacketNumber,
         packetNumberSpace: PacketNumberSpace,
     ) {
-        withAckSpace(packetNumberSpace: packetNumberSpace) {
-            ackSpace in
+        withAckSpace(for: packetNumberSpace) { ackSpace in
             ackSpace.updateLargestAckElicitingPacketNumber(packetNumber)
-            return true
         }
     }
 
-    func updateLargestPacketNumber(
+    mutating func updateLargestPacketNumber(
         packetNumber: PacketNumber,
         packetNumberSpace: PacketNumberSpace
     ) {
-        withAckSpace(packetNumberSpace: packetNumberSpace) {
-            ackSpace in
+        withAckSpace(for: packetNumberSpace) { ackSpace in
             ackSpace.updateLargestPacketNumber(packetNumber)
-            return true
         }
     }
 
-    func getLargestReceivedPacketNumber(
+    mutating func getLargestReceivedPacketNumber(
         packetNumberSpace: PacketNumberSpace
     ) -> PacketNumber? {
-        var largestReceivedPacketNumber: PacketNumber? = nil
-        withAckSpace(packetNumberSpace: packetNumberSpace) { ackSpace in
-            largestReceivedPacketNumber = ackSpace.largestPNReceived
-            return true
+        withAckSpace(for: packetNumberSpace) { ackSpace in
+            ackSpace.largestPNReceived
         }
-        return largestReceivedPacketNumber
     }
 
-    func getLargestAckElicitingPacketNumber(
+    mutating func getLargestAckElicitingPacketNumber(
         packetNumberSpace: PacketNumberSpace
     ) -> PacketNumber {
-        var largestAckElicitingPacketNumber: PacketNumber = .none
-        withAckSpace(packetNumberSpace: packetNumberSpace) { ackSpace in
-            largestAckElicitingPacketNumber = ackSpace.largestAckElicitingPNReceived
-            return true
+        withAckSpace(for: packetNumberSpace) { ackSpace in
+            ackSpace.largestAckElicitingPNReceived
         }
-        return largestAckElicitingPacketNumber
     }
 
-    func blocksForPacketNumberSpace(
+    mutating func blocksForPacketNumberSpace(
         packetNumberSpace: PacketNumberSpace
     ) -> Int {
-        var blocks = 0
-        withAckSpace(packetNumberSpace: packetNumberSpace) { ackSpace in
-            blocks = ackSpace.blocks.count
-            return true
+        withAckSpace(for: packetNumberSpace) { ackSpace in
+            ackSpace.blocks.count
         }
-        return blocks
     }
 }
 
 extension UInt64 {
-    @inline(__always)
+    @inline(always)
     // Just like ffs().
     var indexOfFirstSetBit: UInt64 {
         self != 0 ? (UInt64(self.trailingZeroBitCount) &+ 1) : 0
@@ -983,13 +1032,13 @@ struct AckBitstring: ~Copyable {
 
     init() {}
 
-    init(frame: FrameAck, oldestPN: PacketNumber) {
+    init(frame: borrowing FrameAck, oldestPN: PacketNumber) {
         reinit(frame: frame, oldestPN: oldestPN)
     }
 
     // Same as init, but does not zero out bitstring[]
-    mutating func reinit(frame: FrameAck, oldestPN: PacketNumber) {
-        for block in Ack.blockSequence(frame: frame, oldestPacketNumber: oldestPN) {
+    mutating func reinit(frame: borrowing FrameAck, oldestPN: PacketNumber) {
+        Ack.withBlocks(frame: frame, oldestPacketNumber: oldestPN) { block in
             let start = max(block.start, oldestPN)
             nset(start: start, stop: block.end)
         }
@@ -1007,14 +1056,20 @@ struct AckBitstring: ~Copyable {
         // The connection will stall if these two conditions occur.
         let initialWord = initialWord
         if _slowPath(startWord < initialWord) {
-            Logger.proto.fault(
-                "Initial word \(initialWord) is lower than start \(startWord) (pn \(start))"
+            outlinedProtoLogFault(
+                "Initial word is lower than start; initial, start, packet number",
+                initialWord,
+                startWord,
+                start.value
             )
             return false
         }
         if _slowPath(stopWord < initialWord) {
-            Logger.proto.fault(
-                "Initial word \(initialWord) is lower than stop \(stopWord) (pn \(stop))"
+            outlinedProtoLogFault(
+                "Initial word is lower than stop; initial, stop, packet number",
+                initialWord,
+                stopWord,
+                stop.value
             )
             return false
         }
@@ -1033,14 +1088,20 @@ struct AckBitstring: ~Copyable {
         let bitstringCount = UInt64(bitstring.count)
         let initialWord = initialWord
         if _slowPath(startWord > initialWord + bitstringCount) {
-            Logger.proto.fault(
-                "Size \(bitstringCount + initialWord) is lower than start \(startWord) (pn \(start))"
+            outlinedProtoLogFault(
+                "Bitstring size is lower than start; size, start, packet number",
+                bitstringCount + initialWord,
+                startWord,
+                start.value
             )
             return false
         }
         if _slowPath(stopWord > initialWord + bitstringCount) {
-            Logger.proto.fault(
-                "Size \(bitstringCount + initialWord) is lower than start \(stopWord) (pn \(stop))"
+            outlinedProtoLogFault(
+                "Bitstring size is lower than stop; size, stop, packet number",
+                bitstringCount + initialWord,
+                stopWord,
+                stop.value
             )
             return false
         }
@@ -1058,7 +1119,7 @@ struct AckBitstring: ~Copyable {
 
         if stopWord >= size {
             guard _slowPath(stopWord < UInt32.max / 2) else {
-                Logger.proto.info("Refusing to grow bitstring further")
+                outlinedProtoLogInfo("Refusing to grow bitstring further")
                 return
             }
             let targetSize = Int(stopWord) + 1
@@ -1101,10 +1162,23 @@ struct AckBitstring: ~Copyable {
         firstPN: PacketNumber,
         lastPN: PacketNumber
     ) -> AckBitstringSequence {
+        var scratch = [UInt64]()
+        return xor(other: &other, firstPN: firstPN, lastPN: lastPN, scratch: &scratch)
+    }
+
+    // Same as above, but reuses `scratch`'s storage for the XORed words.
+    // As long as the caller holds the only reference to `scratch` (i.e. the
+    // previously returned sequence is gone), no allocation takes place.
+    mutating func xor(
+        other: inout AckBitstring,
+        firstPN: PacketNumber,
+        lastPN: PacketNumber,
+        scratch: inout [UInt64]
+    ) -> AckBitstringSequence {
         guard initialWord == other.initialWord else {
             let initialWord = self.initialWord
             let otherInitialWord = other.initialWord
-            Logger.proto.fault("Bitstring initial mismatch \(initialWord) != \(otherInitialWord)")
+            outlinedProtoLogFault("Bitstring initial mismatch; self, other", initialWord, otherInitialWord)
             return AckBitstringSequence.empty
         }
         if size > other.size {
@@ -1126,7 +1200,8 @@ struct AckBitstring: ~Copyable {
             startingWord: startingWord,
             endingWord: endingWord,
             bitstring: self.bitstring,
-            otherBitstring: other.bitstring
+            otherBitstring: other.bitstring,
+            scratch: &scratch
         )
 
         if startingWord > 0 && startingWord - 1 > size / 2 {
@@ -1146,12 +1221,16 @@ struct AckBitstringIterator: IteratorProtocol {
     let size: Int
     let startingWord: UInt64
     let initialWord: UInt64
-    var bitstringXored: ArraySlice<UInt64>
+    let bitstringXored: [UInt64]
+    // Bits of bitstringXored[currentWord] not yet returned. Kept locally so
+    // that bitstringXored is never mutated (which would trigger a CoW copy).
+    var pendingBits: UInt64
 
     @inlinable
-    @inline(__always)
+    @inline(always)
     init(_ sequence: AckBitstringSequence) {
-        self.bitstringXored = sequence.bitstringXored[...]
+        self.bitstringXored = sequence.bitstringXored
+        self.pendingBits = 0
         self.currentWord = 0
         self.size = sequence.size
         self.startingWord = sequence.startingWord
@@ -1159,13 +1238,15 @@ struct AckBitstringIterator: IteratorProtocol {
     }
 
     @inlinable
-    @inline(__always)
+    @inline(always)
     mutating func next() -> PacketNumber? {
         var index: UInt64 = 0
         while currentWord < size {
-            let result = bitstringXored[Int(currentWord)]
+            if pendingBits == 0 {
+                pendingBits = bitstringXored[Int(currentWord)]
+            }
             // N.B.: safe because packet numbers are only 62-bit.
-            index = result.indexOfFirstSetBit
+            index = pendingBits.indexOfFirstSetBit
             if index <= 0 {
                 currentWord += 1
             } else {
@@ -1175,9 +1256,13 @@ struct AckBitstringIterator: IteratorProtocol {
         if currentWord >= size {
             return nil
         }
-        bitstringXored[Int(currentWord)] &= ~(1 << (index - 1))
+        pendingBits &= ~(1 << (index - 1))
         var packetNumber = index - 1 + ((startingWord + currentWord) * 64)
         packetNumber += initialWord * 64
+
+        if pendingBits == 0 {
+            currentWord += 1
+        }
 
         return PacketNumber(packetNumber)
     }
@@ -1188,39 +1273,48 @@ struct AckBitstringSequence: Sequence {
     let initialWord: UInt64
     let startingWord: UInt64
     let size: Int
-    var bitstringXored = [UInt64]()
+    let bitstringXored: [UInt64]
 
-    static let empty = AckBitstringSequence(
-        initialWord: 0,
-        startingWord: 0,
-        endingWord: 0,
-        bitstring: NetworkUniqueArray<UInt64>(repeating: 0, count: 1),
-        otherBitstring: NetworkUniqueArray<UInt64>(repeating: 0, count: 1)
-    )
+    static let empty = AckBitstringSequence()
+
+    private init() {
+        self.initialWord = 0
+        self.startingWord = 0
+        self.size = 0
+        self.bitstringXored = []
+    }
 
     @inlinable
-    @inline(__always)
+    @inline(always)
     init(
         initialWord: UInt64,
         startingWord: UInt64,
         endingWord: UInt64,
         bitstring: borrowing NetworkUniqueArray<UInt64>,
-        otherBitstring: borrowing NetworkUniqueArray<UInt64>
+        otherBitstring: borrowing NetworkUniqueArray<UInt64>,
+        scratch: inout [UInt64]
     ) {
         self.initialWord = initialWord
         self.startingWord = startingWord
         self.size = Int(endingWord - startingWord + 1)
-        self.bitstringXored.reserveCapacity(size)
+        // Grow only if needed; words past `size` are stale and never read.
+        if scratch.count < size {
+            scratch.append(contentsOf: repeatElement(0, count: size - scratch.count))
+        }
         // We are converting to base 0 indexing and copying only the necessary words.
         var index = Int(startingWord)
+        var i = 0
         while index <= endingWord {
-            self.bitstringXored.append(bitstring[index] ^ otherBitstring[index])
+            scratch[i] = bitstring[index] ^ otherBitstring[index]
             index &+= 1
+            i &+= 1
         }
+        // Point to the current state held in `scratch`
+        self.bitstringXored = scratch
     }
 
     @inlinable
-    @inline(__always)
+    @inline(always)
     func makeIterator() -> AckBitstringIterator {
         AckBitstringIterator(self)
     }
@@ -1232,22 +1326,24 @@ struct AckBitstringSequence: Sequence {
 extension Ack {
     // Builds the ACK frame and inserts it in the packetBuilder, otherwise just calculates the size.
     // This function is only used in testing
-    func buildForTesting(
+    mutating func buildForTesting(
         for packetNumberSpace: PacketNumberSpace,
         setAckFrame: (PacketNumberSpace, consuming QUICFrame, Bool) -> Void,
-        ecnCounter: ECNCounter? = nil
+        ecnCounter: ECNCounter? = nil,
+        now: NetworkClock.Instant
     ) -> Int {
         var size = 0
-        withAckSpace(packetNumberSpace: packetNumberSpace) { ackSpace in
+        let delayExponent = localDelayExponent
+        let delaySize = self.delaySize
+        withAckSpace(for: packetNumberSpace) { ackSpace in
             size = ackSpace.build(
                 packetNumberSpace: packetNumberSpace,
-                delayExponent: localDelayExponent,
+                delayExponent: delayExponent,
                 delaySize: delaySize,
                 setAckFrame: setAckFrame,
                 ecnCounter: ecnCounter,
-                now: .now
+                now: now
             )
-            return true
         }
         return size
     }

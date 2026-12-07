@@ -26,6 +26,26 @@ final class SwiftNetworkFrameArrayTests: NetTestCase {
         XCTAssertEqual(array.count, 0)
     }
 
+    /// Finalizing an empty array is a no-op, and finalizing one with frames releases them all and
+    /// leaves it empty and usable.
+    func testFinalizeAllFramesAsFailed() {
+        var empty = FrameArray()
+        empty.finalizeAllFramesAsFailed()
+        XCTAssertTrue(empty.isEmpty)
+
+        var array = FrameArray(frame: Frame(count: 10))
+        array.add(frame: Frame(count: 20))
+        XCTAssertEqual(array.count, 2)
+        array.finalizeAllFramesAsFailed()
+        XCTAssertTrue(array.isEmpty)
+        XCTAssertEqual(array.count, 0)
+
+        array.add(frame: Frame(count: 5))
+        XCTAssertEqual(array.count, 1)
+        array.finalizeAllFramesAsFailed()
+        XCTAssertTrue(array.isEmpty)
+    }
+
     func testSingleFrameArray() {
         var array = FrameArray(frame: Frame(count: 10))
         XCTAssertFalse(array.isEmpty)
@@ -653,6 +673,15 @@ final class SwiftNetworkFrameArrayTests: NetTestCase {
         XCTAssertEqual(array.unclaimedLength, 1)
         XCTAssertEqual(collectBytes(array), [99])
         drained.finalizeAllFramesAsFailed()
+        array.finalizeAllFramesAsFailed()
+    }
+
+    func testPrepend() {
+        var array = FrameArray(frame: Frame(copyBuffer: [1, 2, 3]))
+        array.prepend(frame: Frame(copyBuffer: [4, 5, 6]))
+        XCTAssertEqual(array.count, 2)
+        XCTAssertEqual(array.unclaimedLength, 6)
+        XCTAssertEqual(collectBytes(array), [4, 5, 6, 1, 2, 3])
         array.finalizeAllFramesAsFailed()
     }
 }

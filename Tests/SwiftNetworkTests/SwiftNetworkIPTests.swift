@@ -22,6 +22,10 @@ import XCTest
 @_spi(Essentials) @_spi(ProtocolProvider) import Network
 #endif
 
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
+#endif
+
 @available(Network 0.1.0, *)
 final class SwiftNetworkIPTests: NetTestCase {
 
@@ -107,6 +111,354 @@ final class SwiftNetworkIPTests: NetTestCase {
     static let outputMessage: [UInt8] = [0xfc, 0xf7, 0x04, 0xd2, 0x00, 0x0d, 0xe8, 0x04, 0x68, 0x65, 0x6c, 0x6c, 0x6f]
     static let inputMessage: [UInt8] = [0x04, 0xd2, 0xfc, 0xf7, 0x00, 0x0d, 0xe8, 0x04, 0x68, 0x65, 0x6c, 0x6c, 0x6f]
 
+    // 169.254.225.163 -> 169.254.156.146 (for simulation only), fragment 1 of 2: first 8 bytes of inputMessage, MF=1 (More fragments)
+    // The first 8 bytes of inputMessage are the UDP header
+    // reassemblyID = 0xABCD
+    static let twoFragmentInputPacket1: [UInt8] = [
+        0x45, 0x00, 0x00, 0x1C, 0xAB, 0xCD, 0x20, 0x00, 0x40, 0x11, 0x00, 0x00,
+        0xA9, 0xFE, 0xE1, 0xA3, 0xA9, 0xFE, 0x9C, 0x92,
+        0x04, 0xD2, 0xFC, 0xF7, 0x00, 0x0D, 0xE8, 0x04,
+    ]
+    // 169.254.225.163 -> 169.254.156.146 (for simulation only), fragment 2 of 2: last 5 bytes of inputMessage, MF=0 (Last fragment)
+    // The next 5 bytes of inputMessage are the UDP payload (hello)
+    // reassemblyID = 0xABCD
+    static let twoFragmentInputPacket2: [UInt8] = [
+        0x45, 0x00, 0x00, 0x19, 0xAB, 0xCD, 0x00, 0x01, 0x40, 0x11, 0x00, 0x00,
+        0xA9, 0xFE, 0xE1, 0xA3, 0xA9, 0xFE, 0x9C, 0x92,
+        0x68, 0x65, 0x6C, 0x6C, 0x6F,
+    ]
+
+    // 169.254.225.163 -> 169.254.156.146 (for simulation only), fragment 1 of 2: bytes 0–7, MF=1 (More fragments)
+    // Fragment 2 uses offset=2 (byte offset 16), skipping offset=1 (byte offset 8).
+    // This creates a gap so appendReassembledPackets detects expectedOffset mismatch and drops the sequence.
+    // reassemblyID = 0xDEAD
+    static let gappedFragmentInputPacket1: [UInt8] = [
+        0x45, 0x00, 0x00, 0x1C, 0xDE, 0xAD, 0x20, 0x00, 0x40, 0x11, 0x00, 0x00,
+        0xA9, 0xFE, 0xE1, 0xA3, 0xA9, 0xFE, 0x9C, 0x92,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    ]
+    // Fragment at offset=2 (byte offset=16), MF=0 (Last fragment). Skips offset=1 (byte offset=8) entirely.
+    // reassemblyID = 0xDEAD
+    static let gappedFragmentInputPacket2: [UInt8] = [
+        0x45, 0x00, 0x00, 0x1C, 0xDE, 0xAD, 0x00, 0x02, 0x40, 0x11, 0x00, 0x00,
+        0xA9, 0xFE, 0xE1, 0xA3, 0xA9, 0xFE, 0x9C, 0x92,
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+    ]
+
+    // Two fragments, both with MF=1 set (More fragments)
+    // reassemblyID = 0xF00D
+    static let noTerminalFragmentPacket1: [UInt8] = [
+        0x45, 0x00, 0x00, 0x1C, 0xF0, 0x0D, 0x20, 0x00, 0x40, 0x11, 0x00, 0x00,
+        0xA9, 0xFE, 0xE1, 0xA3, 0xA9, 0xFE, 0x9C, 0x92,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    ]
+    // Fragment at offset=1 (byte 8), also MF=1 (More fragments)
+    // reassemblyID = 0xF00D
+    static let noTerminalFragmentPacket2: [UInt8] = [
+        0x45, 0x00, 0x00, 0x1C, 0xF0, 0x0D, 0x20, 0x01, 0x40, 0x11, 0x00, 0x00,
+        0xA9, 0xFE, 0xE1, 0xA3, 0xA9, 0xFE, 0x9C, 0x92,
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+    ]
+
+    // Two fragments whose combined payload totals 65516 bytes, making rawLength (20 + 65516 = 65536) exceed UInt16.max.
+    // reassemblyID = 0xCAFE
+    static let overflowFragmentPacket1: [UInt8] = {
+        var packet = [UInt8](repeating: 0, count: 32772)
+        packet[0] = 0x45
+        packet[1] = 0x00
+        packet[2] = 0x80
+        packet[3] = 0x04
+        packet[4] = 0xCA
+        packet[5] = 0xFE
+        packet[6] = 0x20
+        packet[7] = 0x00
+        packet[8] = 0x40
+        packet[9] = 0x11
+        packet[10] = 0x00
+        packet[11] = 0x00
+        packet[12] = 0xA9
+        packet[13] = 0xFE
+        packet[14] = 0xE1
+        packet[15] = 0xA3
+        packet[16] = 0xA9
+        packet[17] = 0xFE
+        packet[18] = 0x9C
+        packet[19] = 0x92
+        return packet
+    }()
+
+    // reassemblyID = 0xCAFE
+    static let overflowFragmentPacket2: [UInt8] = {
+        var packet = [UInt8](repeating: 0, count: 32784)
+        packet[0] = 0x45
+        packet[1] = 0x00
+        packet[2] = 0x80
+        packet[3] = 0x10
+        packet[4] = 0xCA
+        packet[5] = 0xFE
+        packet[6] = 0x0F
+        packet[7] = 0xFE
+        packet[8] = 0x40
+        packet[9] = 0x11
+        packet[10] = 0x00
+        packet[11] = 0x00
+        packet[12] = 0xA9
+        packet[13] = 0xFE
+        packet[14] = 0xE1
+        packet[15] = 0xA3
+        packet[16] = 0xA9
+        packet[17] = 0xFE
+        packet[18] = 0x9C
+        packet[19] = 0x92
+        return packet
+    }()
+
+    // 169.254.225.163 -> 169.254.156.146 (for simulation only), fragment 1 of 3: bytes 0–7, MF=1, offset=0 (More fragments)
+    // reassemblyID = 0xBEEF
+    static let threeFragmentInputPacket1: [UInt8] = [
+        0x45, 0x00, 0x00, 0x1C, 0xBE, 0xEF, 0x20, 0x00, 0x40, 0x11, 0x00, 0x00,
+        0xA9, 0xFE, 0xE1, 0xA3, 0xA9, 0xFE, 0x9C, 0x92,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    ]
+    // fragment 2 of 3: bytes 8–15, MF=1, offset=1 (offsets are in byte increments) (More fragments)
+    // reassemblyID = 0xBEEF
+    static let threeFragmentInputPacket2: [UInt8] = [
+        0x45, 0x00, 0x00, 0x1C, 0xBE, 0xEF, 0x20, 0x01, 0x40, 0x11, 0x00, 0x00,
+        0xA9, 0xFE, 0xE1, 0xA3, 0xA9, 0xFE, 0x9C, 0x92,
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+    ]
+    // fragment 3 of 3: bytes 16–23, MF=0, offset=2 (offsets are in byte increments) (Last fragment)
+    // reassemblyID = 0xBEEF
+    static let threeFragmentInputPacket3: [UInt8] = [
+        0x45, 0x00, 0x00, 0x1C, 0xBE, 0xEF, 0x00, 0x02, 0x40, 0x11, 0x00, 0x00,
+        0xA9, 0xFE, 0xE1, 0xA3, 0xA9, 0xFE, 0x9C, 0x92,
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+    ]
+    // Expected reassembled payload for all of the three fragments above
+    // This payload does not represent anything, just that the 3 packets above can be reassembled correctly.
+    static let threeFragmentPayload: [UInt8] = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+    ]
+
+    // fe80::1cd6:90f7:2466:d31b -> fe80::1444:4d27:b896:d383, fragment 1 of 2: first 8 bytes of inputMessage, MF=1 (More fragments)
+    // reassemblyID = 0xABCD1234
+    static let twoIPv6FragmentInputPacket1: [UInt8] = [
+        // IPv6 base header (40 bytes)
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x10, 0x2C, 0x40,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x1C, 0xD6, 0x90, 0xF7, 0x24, 0x66, 0xD3, 0x1B,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x14, 0x44, 0x4D, 0x27, 0xB8, 0x96, 0xD3, 0x83,
+        0x11, 0x00, 0x00, 0x01, 0xAB, 0xCD, 0x12, 0x34,
+        // Payload: first 8 bytes of inputMessage
+        0x04, 0xD2, 0xFC, 0xF7, 0x00, 0x0D, 0xE8, 0x04,
+    ]
+
+    // fe80::1cd6:90f7:2466:d31b -> fe80::1444:4d27:b896:d383, fragment 2 of 2: last 5 bytes of inputMessage, MF=0 (Last fragment)
+    // reassemblyID = 0xABCD1234
+    static let twoIPv6FragmentInputPacket2: [UInt8] = [
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x0D, 0x2C, 0x40,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x1C, 0xD6, 0x90, 0xF7, 0x24, 0x66, 0xD3, 0x1B,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x14, 0x44, 0x4D, 0x27, 0xB8, 0x96, 0xD3, 0x83,
+        0x11, 0x00, 0x00, 0x08, 0xAB, 0xCD, 0x12, 0x34,
+        // Payload: last 5 bytes of inputMessage
+        0x68, 0x65, 0x6C, 0x6C, 0x6F,
+    ]
+
+    // fe80::1cd6:90f7:2466:d31b -> fe80::1444:4d27:b896:d383, fragment 1 of 3: bytes 0-7, MF=1, offset=0 (More fragments)
+    // reassemblyID = 0xDEADBEEF
+    static let threeIPv6FragmentInputPacket1: [UInt8] = [
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x10, 0x2C, 0x40,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x1C, 0xD6, 0x90, 0xF7, 0x24, 0x66, 0xD3, 0x1B,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x14, 0x44, 0x4D, 0x27, 0xB8, 0x96, 0xD3, 0x83,
+        0x11, 0x00, 0x00, 0x01, 0xDE, 0xAD, 0xBE, 0xEF,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    ]
+
+    // fragment 2 of 3: bytes 8-15, MF=1, offset=8 (More fragments)
+    // reassemblyID = 0xDEADBEEF
+    static let threeIPv6FragmentInputPacket2: [UInt8] = [
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x10, 0x2C, 0x40,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x1C, 0xD6, 0x90, 0xF7, 0x24, 0x66, 0xD3, 0x1B,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x14, 0x44, 0x4D, 0x27, 0xB8, 0x96, 0xD3, 0x83,
+        0x11, 0x00, 0x00, 0x09, 0xDE, 0xAD, 0xBE, 0xEF,
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+    ]
+
+    // fragment 3 of 3: bytes 16-23, MF=0, offset=16 (Last fragment)
+    // reassemblyID = 0xDEADBEEF
+    static let threeIPv6FragmentInputPacket3: [UInt8] = [
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x10, 0x2C, 0x40,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x1C, 0xD6, 0x90, 0xF7, 0x24, 0x66, 0xD3, 0x1B,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x14, 0x44, 0x4D, 0x27, 0xB8, 0x96, 0xD3, 0x83,
+        0x11, 0x00, 0x00, 0x10, 0xDE, 0xAD, 0xBE, 0xEF,
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+    ]
+
+    // Fragment 1 of 2: offset=0, MF=1, 16 payload bytes. Fragment 2 starts at offset=8, overlapping the last 8
+    // bytes of fragment 1. RFC 5722 forbids overlapping fragments; the sequence must be rejected.
+    // reassemblyID = 0xAABBCCDD
+    static let overlappingIPv6FragmentPacket1: [UInt8] = [
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x18, 0x2C, 0x40,  // payloadLength=24 (8 frag hdr + 16 data)
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x1C, 0xD6, 0x90, 0xF7, 0x24, 0x66, 0xD3, 0x1B,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x14, 0x44, 0x4D, 0x27, 0xB8, 0x96, 0xD3, 0x83,
+        0x11, 0x00, 0x00, 0x01, 0xAA, 0xBB, 0xCC, 0xDD,  // offset=0, MF=1
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+    ]
+    // Fragment 2: offset=8 bytes (overlaps last 8 bytes of fragment 1), MF=0.
+    // reassemblyID = 0xAABBCCDD
+    static let overlappingIPv6FragmentPacket2: [UInt8] = [
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x10, 0x2C, 0x40,  // payloadLength=16 (8 frag hdr + 8 data)
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x1C, 0xD6, 0x90, 0xF7, 0x24, 0x66, 0xD3, 0x1B,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x14, 0x44, 0x4D, 0x27, 0xB8, 0x96, 0xD3, 0x83,
+        0x11, 0x00, 0x00, 0x08, 0xAA, 0xBB, 0xCC, 0xDD,  // offset=8, MF=0 — overlaps fragment 1
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+    ]
+
+    // Fragment 1 of 2: offset=0, MF=1, 8 payload bytes.
+    // Fragment 2 jumps to offset=16, skipping offset=8. (More fragments)
+    // reassemblyID = 0x11223344
+    static let gappedIPv6FragmentPacket1: [UInt8] = [
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x10, 0x2C, 0x40,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x1C, 0xD6, 0x90, 0xF7, 0x24, 0x66, 0xD3, 0x1B,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x14, 0x44, 0x4D, 0x27, 0xB8, 0x96, 0xD3, 0x83,
+        0x11, 0x00, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    ]
+    // Fragment at offset=16 (skips offset=8 entirely), MF=0. (Last fragment)
+    // reassemblyID = 0x11223344
+    static let gappedIPv6FragmentPacket2: [UInt8] = [
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x10, 0x2C, 0x40,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x1C, 0xD6, 0x90, 0xF7, 0x24, 0x66, 0xD3, 0x1B,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x14, 0x44, 0x4D, 0x27, 0xB8, 0x96, 0xD3, 0x83,
+        0x11, 0x00, 0x00, 0x10, 0x11, 0x22, 0x33, 0x44,
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+    ]
+
+    // Two fragments both with MF=1 (no terminal fragment).
+    // reassemblyID = 0x55667788
+    static let allMFSetIPv6FragmentPacket1: [UInt8] = [
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x10, 0x2C, 0x40,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x1C, 0xD6, 0x90, 0xF7, 0x24, 0x66, 0xD3, 0x1B,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x14, 0x44, 0x4D, 0x27, 0xB8, 0x96, 0xD3, 0x83,
+        0x11, 0x00, 0x00, 0x01, 0x55, 0x66, 0x77, 0x88,  // offset=0, MF=1
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    ]
+    // Fragment at offset=8, also MF=1.
+    // reassemblyID = 0x55667788
+    static let allMFSetIPv6FragmentPacket2: [UInt8] = [
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x10, 0x2C, 0x40,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x1C, 0xD6, 0x90, 0xF7, 0x24, 0x66, 0xD3, 0x1B,
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x14, 0x44, 0x4D, 0x27, 0xB8, 0x96, 0xD3, 0x83,
+        0x11, 0x00, 0x00, 0x09, 0x55, 0x66, 0x77, 0x88,  // offset=8, MF=1
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+    ]
+
+    // Two fragments whose combined innerLength totals 65536 bytes, overflowing UInt16.
+    // Fragment 1: innerLength=32760, payloadLength=32768 (0x8000)
+    // reassemblyID = 0x99AABBCC
+    static let overflowIPv6FragmentPacket1: [UInt8] = {
+        var packet = [UInt8](repeating: 0, count: 32808)
+        packet[0] = 0x60
+        packet[4] = 0x80
+        packet[5] = 0x00  // payloadLength = 32768
+        packet[6] = 0x2C
+        packet[7] = 0x40
+        packet[8] = 0xFE
+        packet[9] = 0x80
+        packet[16] = 0x1C
+        packet[17] = 0xD6
+        packet[18] = 0x90
+        packet[19] = 0xF7
+        packet[20] = 0x24
+        packet[21] = 0x66
+        packet[22] = 0xD3
+        packet[23] = 0x1B
+        packet[24] = 0xFE
+        packet[25] = 0x80
+        packet[32] = 0x14
+        packet[33] = 0x44
+        packet[34] = 0x4D
+        packet[35] = 0x27
+        packet[36] = 0xB8
+        packet[37] = 0x96
+        packet[38] = 0xD3
+        packet[39] = 0x83
+        packet[40] = 0x11
+        packet[41] = 0x00
+        packet[42] = 0x00
+        packet[43] = 0x01  // offsetFlags: offset=0, MF=1
+        packet[44] = 0x99
+        packet[45] = 0xAA
+        packet[46] = 0xBB
+        packet[47] = 0xCC
+        return packet
+    }()
+
+    // Fragment 2: offset=32760 (unit=4095, offsetFlags=0x7FF8), MF=0, innerLength=32776.
+    // payloadLength = 32784 (0x8010). Combined innerLength: 32760+32776 = 65536 → UInt16 overflow.
+    // reassemblyID = 0x99AABBCC
+    static let overflowIPv6FragmentPacket2: [UInt8] = {
+        var packet = [UInt8](repeating: 0, count: 32824)
+        packet[0] = 0x60
+        packet[4] = 0x80
+        packet[5] = 0x10  // payloadLength = 32784
+        packet[6] = 0x2C
+        packet[7] = 0x40
+        packet[8] = 0xFE
+        packet[9] = 0x80
+        packet[16] = 0x1C
+        packet[17] = 0xD6
+        packet[18] = 0x90
+        packet[19] = 0xF7
+        packet[20] = 0x24
+        packet[21] = 0x66
+        packet[22] = 0xD3
+        packet[23] = 0x1B
+        packet[24] = 0xFE
+        packet[25] = 0x80
+        packet[32] = 0x14
+        packet[33] = 0x44
+        packet[34] = 0x4D
+        packet[35] = 0x27
+        packet[36] = 0xB8
+        packet[37] = 0x96
+        packet[38] = 0xD3
+        packet[39] = 0x83
+        packet[40] = 0x11
+        packet[41] = 0x00
+        packet[42] = 0x7F
+        packet[43] = 0xF8  // offsetFlags: offset=32760 (4095 units), MF=0
+        packet[44] = 0x99
+        packet[45] = 0xAA
+        packet[46] = 0xBB
+        packet[47] = 0xCC
+        return packet
+    }()
+
     func internalTestIP(
         localEndpoint: Endpoint,
         remoteEndpoint: Endpoint,
@@ -116,17 +468,22 @@ final class SwiftNetworkIPTests: NetTestCase {
         expectFailure: Bool = false,
         dscpValue: UInt8 = 0,
         corrumptChecksum: Bool = false,
-        hopLimit: UInt8? = nil
+        hopLimit: UInt8? = nil,
+        expectedIPSnapshot: DataTransferSnapshot? = nil
     ) {
         let parameters = Parameters()
 
         let expectation = XCTestExpectation()
         let context = parameters.context
+
         context.async {
             defer { expectation.fulfill() }
+            let storage = TestNetworkProtocolStorage(context: context)
+
             let path = PathProperties(parameters: parameters)
 
-            let reference = IPProtocol.instance(context: parameters.context)
+            let (ipUpper, ipLower) = storage.createTestIPInstance()
+            let identifier = ipUpper.identifier
             let ipOptions = IPProtocol.options()
             ipOptions.dscpValue = dscpValue
             if corrumptChecksum {
@@ -136,7 +493,7 @@ final class SwiftNetworkIPTests: NetTestCase {
                 ipOptions.hopLimit = ttl
             }
             ipOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 2)
-            ipOptions.setProtocolInstance(reference)
+            ipOptions.setProtocolInstance(identifier)
             parameters.defaultStack.internet = .ip(ipOptions)
 
             let udpOptions = UDPProtocol.options()
@@ -144,28 +501,34 @@ final class SwiftNetworkIPTests: NetTestCase {
             udpOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 1)
             parameters.defaultStack.transport = .udp(udpOptions)
 
-            let ipLinkage = OutboundDatagramLinkage(reference: reference)
-            let upperHarness = DatagramUpperHarness(
+            let (upperHarness, upperHarnessLinkage) = storage.createDatagramUpperHarness(
                 identifier: "Client",
                 local: localEndpoint,
                 remote: remoteEndpoint,
                 parameters: parameters,
                 path: path,
-                context: parameters.context,
-                lowerProtocol: ipLinkage
+                context: parameters.context
             )
-            XCTAssertNotNil(upperHarness, "Failed to attach IP to upper harness")
-            guard let upperHarness else {
-                return
+
+            do {
+                try upperHarnessLinkage.invokeAttachLowerProtocol(
+                    ipLower,
+                    remote: remoteEndpoint,
+                    local: localEndpoint,
+                    parameters: parameters,
+                    path: path
+                )
+            } catch {
+                XCTAssertTrue(false, "Failed to attach IP to upper harness")
             }
 
-            let lowerHarness = DatagramLowerHarness(
+            let (lowerHarness, lowerHarnessLinkage) = storage.createDatagramLowerHarness(
                 identifier: "Client",
                 context: parameters.context
             )
             do {
-                try reference.attachLowerDatagramProtocol(
-                    lowerHarness.reference,
+                try ipUpper.invokeAttachLowerProtocol(
+                    lowerHarnessLinkage,
                     remote: remoteEndpoint,
                     local: localEndpoint,
                     parameters: parameters,
@@ -243,11 +606,98 @@ final class SwiftNetworkIPTests: NetTestCase {
                 XCTAssertEqual(expectedInputBytes, readApplicationBytes, "Failed to read expected IP input data")
             }
 
+            if let expectedIPSnapshot {
+                let metrics = upperHarness.getMetrics(requestedNetworkMetric: .dataTransferSnapshot)
+                switch metrics {
+                case .dataTransferSnapshot(let snapshot):
+                    XCTAssertEqual(snapshot, expectedIPSnapshot)
+                default:
+                    XCTFail("Failed to get IP harness metrics")
+                }
+            }
             upperHarness.stop()
             upperHarness.teardown()
         }
 
         wait(for: [expectation], timeout: 10.0)
+    }
+
+    /// Returns a copy of an input packet with the ECN bits of its IP header set to `ecn`.
+    /// The IPv4 header checksum is recomputed; IPv6 has no header checksum.
+    private static func inputPacket(_ packet: [UInt8], ecn: UInt8) -> [UInt8] {
+        var packet = packet
+        if packet[0] >> 4 == 4 {
+            packet[1] = (packet[1] & ~0x03) | ecn
+            let headerLength = Int(packet[0] & 0x0f) * 4
+            packet[10] = 0
+            packet[11] = 0
+            var sum: UInt32 = 0
+            for index in stride(from: 0, to: headerLength, by: 2) {
+                sum += UInt32(packet[index]) << 8 | UInt32(packet[index + 1])
+            }
+            while sum >> 16 != 0 {
+                sum = (sum & 0xffff) + (sum >> 16)
+            }
+            let checksum = ~UInt16(truncatingIfNeeded: sum)
+            packet[10] = UInt8(checksum >> 8)
+            packet[11] = UInt8(checksum & 0xff)
+        } else {
+            // ECN is the low two bits of the traffic class, which straddles bytes 0 and 1
+            packet[1] = (packet[1] & ~0x30) | (ecn << 4)
+        }
+        return packet
+    }
+
+    /// Runs one packet in each direction through IP and verifies the data transfer snapshot
+    /// reports the same IP packet counts as nw_protocol_ipv4_copy_info / nw_protocol_ipv6_copy_info.
+    private func internalTestIPDataTransferSnapshot(ipv6: Bool) {
+        let localEndpoint: Endpoint
+        let remoteEndpoint: Endpoint
+        let outputPacket: [UInt8]
+        let inputPacket: [UInt8]
+        if ipv6 {
+            localEndpoint = Endpoint(address: IPv6Address(SwiftNetworkIPTests.localIPv6Address)!, port: 0)
+            remoteEndpoint = Endpoint(address: IPv6Address(SwiftNetworkIPTests.remoteIPv6Address)!, port: 0)
+            outputPacket = SwiftNetworkIPTests.outputIPv6Packet
+            inputPacket = SwiftNetworkIPTests.inputIPv6Packet
+        } else {
+            localEndpoint = Endpoint(address: IPv4Address(SwiftNetworkIPTests.localIPv4Address)!, port: 0)
+            remoteEndpoint = Endpoint(address: IPv4Address(SwiftNetworkIPTests.remoteIPv4Address)!, port: 0)
+            outputPacket = SwiftNetworkIPTests.outputIPv4Packet
+            inputPacket = SwiftNetworkIPTests.inputIPv4Packet
+        }
+
+        // (ECN bits, expected ECT(1), ECT(0), CE counts)
+        // IPProtocol.ECN maps raw value 1 to .ect0 and 2 to .ect1
+        let cases: [(ecn: UInt8, ect1: UInt64, ect0: UInt64, ce: UInt64)] = [
+            (0x0, 0, 0, 0),  // Not-ECT
+            (0x1, 0, 1, 0),  // .ect0
+            (0x2, 1, 0, 0),  // .ect1
+            (0x3, 0, 0, 1),  // CE
+        ]
+        for testCase in cases {
+            var expected = DataTransferSnapshot()
+            expected.receivedIPPacketCount = 1
+            expected.receivedIPEct1PacketCount = testCase.ect1
+            expected.receivedIPEct0PacketCount = testCase.ect0
+            expected.receivedIPCEPacketCount = testCase.ce
+            expected.sentIPPacketCount = 1
+            internalTestIP(
+                localEndpoint: localEndpoint,
+                remoteEndpoint: remoteEndpoint,
+                outputPacket: outputPacket,
+                inputPacket: SwiftNetworkIPTests.inputPacket(inputPacket, ecn: testCase.ecn),
+                expectedIPSnapshot: expected
+            )
+        }
+    }
+
+    func testIPv4DataTransferSnapshot() {
+        internalTestIPDataTransferSnapshot(ipv6: false)
+    }
+
+    func testIPv6DataTransferSnapshot() {
+        internalTestIPDataTransferSnapshot(ipv6: true)
     }
 
     func testIPv4() {
@@ -364,83 +814,652 @@ final class SwiftNetworkIPTests: NetTestCase {
         )
     }
 
+    func testThreeAIPv4FragmentsToReassemble() {
+        let readBytes = processIPFragment(
+            packets: [
+                SwiftNetworkIPTests.threeFragmentInputPacket1,
+                SwiftNetworkIPTests.threeFragmentInputPacket2,
+                SwiftNetworkIPTests.threeFragmentInputPacket3,
+            ],
+            localEndpoint: Endpoint(address: IPv4Address(SwiftNetworkIPTests.localIPv4Address)!, port: 0),
+            remoteEndpoint: Endpoint(address: IPv4Address(SwiftNetworkIPTests.remoteIPv4Address)!, port: 0)
+        )
+        XCTAssertNotNil(readBytes, "Failed to receive reassembled IPv4 packet from three fragments")
+        if let readBytes {
+            XCTAssertEqual(
+                readBytes,
+                SwiftNetworkIPTests.threeFragmentPayload,
+                "Reassembled payload did not match expected"
+            )
+        }
+    }
+
+    func testTwoIPv4FragmentsToReassemble() {
+        let readBytes = processIPFragment(
+            packets: [
+                SwiftNetworkIPTests.twoFragmentInputPacket1,
+                SwiftNetworkIPTests.twoFragmentInputPacket2,
+            ],
+            localEndpoint: Endpoint(address: IPv4Address(SwiftNetworkIPTests.localIPv4Address)!, port: 0),
+            remoteEndpoint: Endpoint(address: IPv4Address(SwiftNetworkIPTests.remoteIPv4Address)!, port: 0)
+        )
+        XCTAssertNotNil(readBytes, "Failed to receive reassembled IPv4 packet from two fragments")
+        if let readBytes {
+            XCTAssertEqual(readBytes, SwiftNetworkIPTests.inputMessage, "Reassembled payload did not match expected")
+        }
+    }
+
+    // Verifies that appendReassembledPackets discards a fragment when it detects an offset gap.
+    // fragment 1 has byte offset 0, fragment 2 jumps to byte offset 16, skipping 8.
+    func testGappedIPv4FragmentsProduceNoReassembledFrame() {
+        let readBytes = processIPFragment(
+            packets: [
+                SwiftNetworkIPTests.gappedFragmentInputPacket1,
+                SwiftNetworkIPTests.gappedFragmentInputPacket2,
+            ],
+            localEndpoint: Endpoint(address: IPv4Address(SwiftNetworkIPTests.localIPv4Address)!, port: 0),
+            remoteEndpoint: Endpoint(address: IPv4Address(SwiftNetworkIPTests.remoteIPv4Address)!, port: 0)
+        )
+        XCTAssertNil(readBytes, "Unexpectedly received a packet from a gapped fragment sequence")
+    }
+
+    // Verifies that appendReassembledPackets does not create a reassembled fragment without a terminal MF=0 flag.
+    func testIPv4AllMFSetFragmentsProduceNoReassembledFrame() {
+        let readBytes = processIPFragment(
+            packets: [
+                SwiftNetworkIPTests.noTerminalFragmentPacket1,
+                SwiftNetworkIPTests.noTerminalFragmentPacket2,
+            ],
+            localEndpoint: Endpoint(address: IPv4Address(SwiftNetworkIPTests.localIPv4Address)!, port: 0),
+            remoteEndpoint: Endpoint(address: IPv4Address(SwiftNetworkIPTests.remoteIPv4Address)!, port: 0)
+        )
+        XCTAssertNil(readBytes, "Unexpectedly received a packet when no terminal fragment was present")
+    }
+
+    // Verifies that appendReassembledPackets rejects a complete fragment sequence whose combined
+    // payload would cause rawLength (headerLength + totalPayload) exceeds UInt16.max
+    func testIPv4ReassembledLengthOverflowProducesNoFrame() {
+        let readBytes = processIPFragment(
+            packets: [
+                SwiftNetworkIPTests.overflowFragmentPacket1,
+                SwiftNetworkIPTests.overflowFragmentPacket2,
+            ],
+            localEndpoint: Endpoint(address: IPv4Address(SwiftNetworkIPTests.localIPv4Address)!, port: 0),
+            remoteEndpoint: Endpoint(address: IPv4Address(SwiftNetworkIPTests.remoteIPv4Address)!, port: 0)
+        )
+        XCTAssertNil(readBytes, "Unexpectedly received a packet when reassembled length overflows UInt16")
+    }
+
+    func testTwoIPv6FragmentsToReassemble() {
+        let readBytes = processIPFragment(
+            packets: [
+                SwiftNetworkIPTests.twoIPv6FragmentInputPacket1,
+                SwiftNetworkIPTests.twoIPv6FragmentInputPacket2,
+            ],
+            localEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.localIPv6Address)!, port: 0),
+            remoteEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.remoteIPv6Address)!, port: 0)
+        )
+        XCTAssertNotNil(readBytes, "Failed to receive reassembled IPv6 packet from two fragments")
+        if let readBytes {
+            XCTAssertEqual(
+                readBytes,
+                SwiftNetworkIPTests.inputMessage,
+                "Reassembled IPv6 payload did not match expected"
+            )
+        }
+    }
+
+    func testThreeIPv6FragmentsToReassemble() {
+        let readBytes = processIPFragment(
+            packets: [
+                SwiftNetworkIPTests.threeIPv6FragmentInputPacket1,
+                SwiftNetworkIPTests.threeIPv6FragmentInputPacket2,
+                SwiftNetworkIPTests.threeIPv6FragmentInputPacket3,
+            ],
+            localEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.localIPv6Address)!, port: 0),
+            remoteEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.remoteIPv6Address)!, port: 0)
+        )
+        XCTAssertNotNil(readBytes, "Failed to receive reassembled IPv6 packet from three fragments")
+        if let readBytes {
+            XCTAssertEqual(
+                readBytes,
+                SwiftNetworkIPTests.threeFragmentPayload,
+                "Reassembled IPv6 payload did not match expected"
+            )
+        }
+    }
+
+    // Verifies that a gap between IPv6 fragment offsets prevents reassembly
+    // Fragment 1 covers bytes 0–7; fragment 2 starts at byte 16, skipping byte 8–15
+    func testGappedIPv6FragmentsProduceNoReassembledFrame() {
+        let readBytes = processIPFragment(
+            packets: [
+                SwiftNetworkIPTests.gappedIPv6FragmentPacket1,
+                SwiftNetworkIPTests.gappedIPv6FragmentPacket2,
+            ],
+            localEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.localIPv6Address)!, port: 0),
+            remoteEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.remoteIPv6Address)!, port: 0)
+        )
+        XCTAssertNil(readBytes, "Unexpectedly received a packet from a gapped IPv6 fragment sequence")
+    }
+
+    // Verifies that a sequence with no terminal fragment (all MF=1) is never reassembled
+    func testAllMFSetIPv6FragmentsProduceNoReassembledFrame() {
+        let readBytes = processIPFragment(
+            packets: [
+                SwiftNetworkIPTests.allMFSetIPv6FragmentPacket1,
+                SwiftNetworkIPTests.allMFSetIPv6FragmentPacket2,
+            ],
+            localEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.localIPv6Address)!, port: 0),
+            remoteEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.remoteIPv6Address)!, port: 0)
+        )
+        XCTAssertNil(readBytes, "Unexpectedly received a packet when no terminal IPv6 fragment was present")
+    }
+
+    // Verifies that a fragment sequence whose combined innerLength overflows UInt16 is rejected
+    func testIPv6FragmentOffsetOverflowProducesNoFrame() {
+        let readBytes = processIPFragment(
+            packets: [
+                SwiftNetworkIPTests.overflowIPv6FragmentPacket1,
+                SwiftNetworkIPTests.overflowIPv6FragmentPacket2,
+            ],
+            localEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.localIPv6Address)!, port: 0),
+            remoteEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.remoteIPv6Address)!, port: 0)
+        )
+        XCTAssertNil(readBytes, "Unexpectedly received a packet when IPv6 fragment offset overflows UInt16")
+    }
+
+    // Verifies that three fragments arriving out of order (3, 1, 2) are sorted and reassembled correctly
+    // Verifies that out-of-order IPv6 fragments (3, 1, 2) are sorted and reassembled correctly
+    func testOutOfOrderIPv6FragmentsReassemble() {
+        let readBytes = processIPFragment(
+            packets: [
+                SwiftNetworkIPTests.threeIPv6FragmentInputPacket3,
+                SwiftNetworkIPTests.threeIPv6FragmentInputPacket1,
+                SwiftNetworkIPTests.threeIPv6FragmentInputPacket2,
+            ],
+            localEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.localIPv6Address)!, port: 0),
+            remoteEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.remoteIPv6Address)!, port: 0)
+        )
+        XCTAssertNotNil(readBytes, "Failed to reassemble out-of-order IPv6 fragments")
+        if let readBytes {
+            XCTAssertEqual(
+                readBytes,
+                SwiftNetworkIPTests.threeFragmentPayload,
+                "Reassembled out-of-order IPv6 payload did not match expected"
+            )
+        }
+    }
+
+    // Verifies that overlapping IPv6 fragments are rejected per RFC 5722
+    // Fragment 1 covers bytes 0–15 (MF=1) (More Fragments)
+    // Fragment 2 starts at byte 8, overlapping the last 8 bytes of fragment 1
+    // The fragmentOffset (8) != expectedOffset (16) check drops the sequence
+    func testOverlappingIPv6FragmentsProduceNoReassembledFrame() {
+        let readBytes = processIPFragment(
+            packets: [
+                SwiftNetworkIPTests.overlappingIPv6FragmentPacket1,
+                SwiftNetworkIPTests.overlappingIPv6FragmentPacket2,
+            ],
+            localEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.localIPv6Address)!, port: 0),
+            remoteEndpoint: Endpoint(address: IPv6Address(SwiftNetworkIPTests.remoteIPv6Address)!, port: 0)
+        )
+        XCTAssertNil(readBytes, "Unexpectedly received a packet from overlapping IPv6 fragments (RFC 5722 violation)")
+    }
+
+    func testIPv4OutboundFragmentation() {
+        // Send a 29-byte payload on a path with MTU set to 40 and fragmentation enabled.
+        // IPv4 header is 20 bytes, so max payload per fragment = 20 bytes, aligned to 8 = 16 bytes.
+        // Expected: 2 fragments — payload[0..<16] with MF=1, payload[16..<29] with MF=0.
+        let mtu = 40
+        let payload: [UInt8] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+            0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+            0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+            0x19, 0x1A, 0x1B, 0x1C, 0x1D,
+        ]
+        let parameters = Parameters()
+        let expectation = XCTestExpectation()
+        let context = parameters.context
+        context.async {
+            defer { expectation.fulfill() }
+            // Set directInterface so networkIsSatisfied enables mtu
+            var path = PathProperties(parameters: parameters)
+            path.directInterface = Interface(
+                index: 1,
+                name: "lo0",
+                type: .loopback,
+                subtype: .other,
+                mtu: mtu
+            )
+            path.effectiveMTU = UInt32(mtu)
+
+            let storage = TestNetworkProtocolStorage(context: context)
+
+            let (ipUpper, ipLower) = storage.createTestIPInstance()
+            let ipOptions = IPProtocol.options()
+            // Enable fragmentation through IPOptions
+            ipOptions.flags = IPProtocol.IPOptions.Flags(rawValue: ipOptions.flags.rawValue)
+                .union(.fragmentationEnabledOverridden)
+                .union(.fragmentationEnabled)
+            ipOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 2)
+            ipOptions.setProtocolInstance(ipUpper.identifier)
+            parameters.defaultStack.internet = .ip(ipOptions)
+
+            let udpOptions = UDPProtocol.options()
+            udpOptions.noMetadata = true
+            udpOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 1)
+            parameters.defaultStack.transport = .udp(udpOptions)
+
+            let localEndpoint = Endpoint(address: IPv4Address(SwiftNetworkIPTests.localIPv4Address)!, port: 0)
+            let remoteEndpoint = Endpoint(address: IPv4Address(SwiftNetworkIPTests.remoteIPv4Address)!, port: 0)
+
+            let (upperHarness, upperHarnessLinkage) = storage.createDatagramUpperHarness(
+                identifier: "Client",
+                local: localEndpoint,
+                remote: remoteEndpoint,
+                parameters: parameters,
+                path: path,
+                context: parameters.context
+            )
+            do {
+                try upperHarnessLinkage.invokeAttachLowerProtocol(
+                    ipLower,
+                    remote: remoteEndpoint,
+                    local: localEndpoint,
+                    parameters: parameters,
+                    path: path
+                )
+            } catch {
+                XCTFail("Failed to attach IP to upper harness")
+                return
+            }
+
+            let (lowerHarness, lowerHarnessLinkage) = storage.createDatagramLowerHarness(
+                identifier: "Client",
+                context: parameters.context
+            )
+            do {
+                try ipUpper.invokeAttachLowerProtocol(
+                    lowerHarnessLinkage,
+                    remote: remoteEndpoint,
+                    local: localEndpoint,
+                    parameters: parameters,
+                    path: path
+                )
+            } catch {
+                XCTFail("Failed to attach IP to lower harness")
+                return
+            }
+
+            upperHarness.start { connected in XCTAssertTrue(connected) }
+            _ = upperHarness.write(payload)
+
+            var fragments: [[UInt8]] = []
+            while lowerHarness.hasOutboundPackets {
+                if let packets = lowerHarness.extractLastOutboundPacket() {
+                    fragments.append(packets)
+                }
+            }
+            // Expect exactly 2 fragments: 16-byte payload + 13-byte payload
+            XCTAssertEqual(fragments.count, 2, "Expected exactly 2 IPv4 fragments")
+            guard fragments.count == 2,
+                let fragmentOne = fragments.first,
+                let fragmentTwo = fragments.last
+            else { return }
+
+            // Both must be at least 20 bytes (IPv4 header)
+            XCTAssertGreaterThanOrEqual(fragmentOne.count, 20)
+            XCTAssertGreaterThanOrEqual(fragmentTwo.count, 20)
+            guard fragmentOne.count >= 20, fragmentTwo.count >= 20 else { return }
+
+            // Both fragments must share the same identifier (bytes 4–5 in the header)
+            // This is generatated randomly, so make sure both fragments carry the same id
+            let id1 = UInt16(fragmentOne[4]) << 8 | UInt16(fragmentOne[5])
+            let id2 = UInt16(fragmentTwo[4]) << 8 | UInt16(fragmentTwo[5])
+            XCTAssertEqual(id1, id2, "All fragments must share the same IP identifier")
+
+            // Fragment 1: MF=1 (This is the first fragment so MF=1 needs to be set), offset=0
+            let flagsOffset1 = UInt16(fragmentOne[6]) << 8 | UInt16(fragmentOne[7])
+            XCTAssertNotEqual(flagsOffset1 & 0x2000, 0, "Fragment 1 must have MF=1")
+            XCTAssertEqual(flagsOffset1 & 0x1FFF, 0, "Fragment 1 must have offset=0")
+            // Fragment 1 payload must be the first 16 bytes (first 16 of the 29 bytes payload)
+            XCTAssertEqual(fragmentOne.count, 20 + 16, "Fragment 1 must be header + 16 payload bytes")
+            XCTAssertEqual(Array(fragmentOne[20...]), Array(payload[0..<16]))
+
+            // Fragment 2: MF=0 (last fragment), offset=2 (16 bytes / 8 = 2 units)
+            let flagsOffset2 = UInt16(fragmentTwo[6]) << 8 | UInt16(fragmentTwo[7])
+            XCTAssertEqual(flagsOffset2 & 0x2000, 0, "Fragment 2 must have MF=0")
+            XCTAssertEqual(flagsOffset2 & 0x1FFF, 2, "Fragment 2 must have offset=2 (16 bytes)")
+            // Fragment 2 payload must be the remaining 13 bytes (last 13 of the 29 bytes payload)
+            XCTAssertEqual(fragmentTwo.count, 20 + 13, "Fragment 2 must be header + 13 payload bytes")
+            XCTAssertEqual(Array(fragmentTwo[20...]), Array(payload[16...]))
+
+            upperHarness.stop()
+            upperHarness.teardown()
+        }
+        wait(for: [expectation], timeout: 10.0)
+    }
+
+    func testIPv6OutboundFragmentation() {
+        // Send a 29-byte payload on a path with MTU set to 64 and fragmentation enabled.
+        // IPv6 base header is 40 bytes, Fragment Extension Header is 8 bytes (total overhead = 48).
+        // Max payload per fragment = 64 - 48 = 16 bytes, aligned to 8 = 16 bytes.
+        // Expected: 2 fragments — payload[0..<16] with MF=1, payload[16..<29] with MF=0.
+        let mtu = 64
+        let payload: [UInt8] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+            0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+            0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+            0x19, 0x1A, 0x1B, 0x1C, 0x1D,
+        ]
+        let parameters = Parameters()
+        let expectation = XCTestExpectation()
+        let context = parameters.context
+        context.async {
+            defer { expectation.fulfill() }
+            var path = PathProperties(parameters: parameters)
+            path.directInterface = Interface(
+                index: 1,
+                name: "lo0",
+                type: .loopback,
+                subtype: .other,
+                mtu: mtu
+            )
+            path.effectiveMTU = UInt32(mtu)
+
+            let storage = TestNetworkProtocolStorage(context: context)
+
+            let (ipUpper, ipLower) = storage.createTestIPInstance()
+            let ipOptions = IPProtocol.options()
+            ipOptions.flags = IPProtocol.IPOptions.Flags(rawValue: ipOptions.flags.rawValue)
+                .union(.fragmentationEnabledOverridden)
+                .union(.fragmentationEnabled)
+            ipOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 2)
+            ipOptions.setProtocolInstance(ipUpper.identifier)
+            parameters.defaultStack.internet = .ip(ipOptions)
+
+            let udpOptions = UDPProtocol.options()
+            udpOptions.noMetadata = true
+            udpOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 1)
+            parameters.defaultStack.transport = .udp(udpOptions)
+
+            let localEndpoint = Endpoint(address: IPv6Address(SwiftNetworkIPTests.localIPv6Address)!, port: 0)
+            let remoteEndpoint = Endpoint(address: IPv6Address(SwiftNetworkIPTests.remoteIPv6Address)!, port: 0)
+
+            let (upperHarness, upperHarnessLinkage) = storage.createDatagramUpperHarness(
+                identifier: "Client",
+                local: localEndpoint,
+                remote: remoteEndpoint,
+                parameters: parameters,
+                path: path,
+                context: parameters.context
+            )
+            do {
+                try upperHarnessLinkage.invokeAttachLowerProtocol(
+                    ipLower,
+                    remote: remoteEndpoint,
+                    local: localEndpoint,
+                    parameters: parameters,
+                    path: path
+                )
+            } catch {
+                XCTFail("Failed to attach IP to upper harness")
+                return
+            }
+
+            let (lowerHarness, lowerHarnessLinkage) = storage.createDatagramLowerHarness(
+                identifier: "Client",
+                context: parameters.context
+            )
+            do {
+                try ipUpper.invokeAttachLowerProtocol(
+                    lowerHarnessLinkage,
+                    remote: remoteEndpoint,
+                    local: localEndpoint,
+                    parameters: parameters,
+                    path: path
+                )
+            } catch {
+                XCTFail("Failed to attach IP to lower harness")
+                return
+            }
+
+            upperHarness.start { connected in XCTAssertTrue(connected) }
+            _ = upperHarness.write(payload)
+
+            var fragments: [[UInt8]] = []
+            while lowerHarness.hasOutboundPackets {
+                if let packet = lowerHarness.extractLastOutboundPacket() {
+                    fragments.append(packet)
+                }
+            }
+            // Expect exactly 2 fragments: 16-byte payload + 13-byte payload
+            XCTAssertEqual(fragments.count, 2, "Expected exactly 2 IPv6 fragments")
+            guard fragments.count == 2,
+                let fragmentOne = fragments.first,
+                let fragmentTwo = fragments.last
+            else { return }
+
+            // Each fragment must be at least 48 bytes (40 IPv6 base header + 8 Fragment Extension Header)
+            let minFragmentSize = 40 + 8
+            XCTAssertGreaterThanOrEqual(fragmentOne.count, minFragmentSize)
+            XCTAssertGreaterThanOrEqual(fragmentTwo.count, minFragmentSize)
+            guard fragmentOne.count >= minFragmentSize, fragmentTwo.count >= minFragmentSize else { return }
+
+            XCTAssertEqual(fragmentOne[6], 0x2C, "Fragment 1 Next header must be IPPROTO_FRAGMENT (44)")
+            XCTAssertEqual(fragmentTwo[6], 0x2C, "Fragment 2 Next header must be IPPROTO_FRAGMENT (44)")
+
+            XCTAssertEqual(fragmentOne[40], 0x11, "Fragment 1 must be UDP (17)")
+            XCTAssertEqual(fragmentTwo[40], 0x11, "Fragment 2 must be UDP (17)")
+
+            // Both fragments must share the same identifier (bytes 44–47)
+            XCTAssertEqual(
+                Array(fragmentOne[44...47]),
+                Array(fragmentTwo[44...47]),
+                "All fragments must share the same IPv6 fragment identifier"
+            )
+            let offsetFlags1 = UInt16(fragmentOne[42]) << 8 | UInt16(fragmentOne[43])
+            XCTAssertNotEqual(offsetFlags1 & 0x0001, 0, "Fragment 1 must have MF=1")  // More fragments
+            XCTAssertEqual(offsetFlags1 & 0xFFF8, 0, "Fragment 1 must have byte offset=0")
+            // Fragment 1 payload must be the first 16 bytes of the original payload
+            XCTAssertEqual(fragmentOne.count, minFragmentSize + 16, "Fragment 1 must be header + 16 payload bytes")
+            XCTAssertEqual(Array(fragmentOne[minFragmentSize...]), Array(payload[0..<16]))
+
+            let offsetFlags2 = UInt16(fragmentTwo[42]) << 8 | UInt16(fragmentTwo[43])
+            XCTAssertEqual(offsetFlags2 & 0x0001, 0, "Fragment 2 must have MF=0")  // No more fragments
+            XCTAssertEqual(offsetFlags2 & 0xFFF8, 16, "Fragment 2 must have byte offset=16")
+            // Fragment 2 payload must be the remaining 13 bytes of the original payload
+            XCTAssertEqual(fragmentTwo.count, minFragmentSize + 13, "Fragment 2 must be header + 13 payload bytes")
+            XCTAssertEqual(Array(fragmentTwo[minFragmentSize...]), Array(payload[16...]))
+
+            upperHarness.stop()
+            upperHarness.teardown()
+        }
+        wait(for: [expectation], timeout: 10.0)
+    }
+
+    // Sets up a minimal IP harness to test different fragment and reassembly conditions
+    private func processIPFragment(
+        packets: [[UInt8]],
+        localEndpoint: Endpoint,
+        remoteEndpoint: Endpoint,
+        logIDNumber: Int = 2
+    ) -> [UInt8]? {
+        let parameters = Parameters()
+        var result: [UInt8]? = nil
+        let expectation = XCTestExpectation()
+        let context = parameters.context
+        context.async {
+            defer { expectation.fulfill() }
+            let path = PathProperties(parameters: parameters)
+            let storage = TestNetworkProtocolStorage(context: context)
+
+            let (ipUpper, ipLower) = storage.createTestIPInstance()
+            let ipOptions = IPProtocol.options()
+            ipOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: logIDNumber)
+            ipOptions.setProtocolInstance(ipUpper.identifier)
+            parameters.defaultStack.internet = .ip(ipOptions)
+
+            let udpOptions = UDPProtocol.options()
+            udpOptions.noMetadata = true
+            udpOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 1)
+            parameters.defaultStack.transport = .udp(udpOptions)
+
+            let localEndpoint = localEndpoint
+            let remoteEndpoint = remoteEndpoint
+
+            let (upperHarness, upperHarnessLinkage) = storage.createDatagramUpperHarness(
+                identifier: "Client",
+                local: localEndpoint,
+                remote: remoteEndpoint,
+                parameters: parameters,
+                path: path,
+                context: parameters.context
+            )
+            do {
+                try upperHarnessLinkage.invokeAttachLowerProtocol(
+                    ipLower,
+                    remote: remoteEndpoint,
+                    local: localEndpoint,
+                    parameters: parameters,
+                    path: path
+                )
+            } catch {
+                XCTFail("Failed to attach IP to upper harness")
+                return
+            }
+
+            let (lowerHarness, lowerHarnessLinkage) = storage.createDatagramLowerHarness(
+                identifier: "Client",
+                context: parameters.context
+            )
+            do {
+                try ipUpper.invokeAttachLowerProtocol(
+                    lowerHarnessLinkage,
+                    remote: remoteEndpoint,
+                    local: localEndpoint,
+                    parameters: parameters,
+                    path: path
+                )
+            } catch {
+                XCTFail("Failed to attach IP to lower harness")
+                return
+            }
+
+            upperHarness.start { connected in
+                XCTAssertTrue(connected)
+            }
+
+            for (index, packet) in packets.enumerated() {
+                let isLast = index == packets.count - 1
+                lowerHarness.setNextInboundPacket(packet, sendAvailableEvent: isLast)
+            }
+
+            result = upperHarness.read()
+            upperHarness.stop()
+            upperHarness.teardown()
+        }
+        wait(for: [expectation], timeout: 5.0)
+        return result
+    }
+
     func ipEcho(clientEndpoint: Endpoint, serverEndpoint: Endpoint, messages: [[UInt8]]) {
         let clientParameters = Parameters()
         let expectation = XCTestExpectation()
         let context = clientParameters.context
         context.async {
             defer { expectation.fulfill() }
+            let storage = TestNetworkProtocolStorage(context: context)
             let clientPath = PathProperties(parameters: clientParameters)
-            let clientReference = IPProtocol.instance(context: clientParameters.context)
+
+            let (clientIPUpper, clientIPLower) = storage.createTestIPInstance()
             let clientOptions = IPProtocol.options()
             clientOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 1)
-            clientOptions.setProtocolInstance(clientReference)
+            clientOptions.setProtocolInstance(clientIPLower.identifier)
             clientParameters.defaultStack.internet = .ip(clientOptions)
 
-            let clientIPLinkage = OutboundDatagramLinkage(reference: clientReference)
-            let clientUpperHarness = DatagramUpperHarness(
+            let (clientUpperHarness, clientUpperHarnessLinkage) = storage.createDatagramUpperHarness(
                 identifier: "Client",
                 local: clientEndpoint,
                 remote: serverEndpoint,
                 parameters: clientParameters,
                 path: clientPath,
-                context: clientParameters.context,
-                lowerProtocol: clientIPLinkage
+                context: clientParameters.context
             )
-            XCTAssertNotNil(clientUpperHarness, "Failed to attach IP to client input harness")
-            guard let clientUpperHarness else {
-                return
-            }
-
-            let clientLowerHarness = DatagramLowerHarness(identifier: "Client", context: clientParameters.context)
-            clientLowerHarness.maximumOutputSize = 9000
             do {
-                try clientReference.attachLowerDatagramProtocol(
-                    clientLowerHarness.reference,
+                try clientUpperHarnessLinkage.invokeAttachLowerProtocol(
+                    clientIPLower,
                     remote: serverEndpoint,
                     local: clientEndpoint,
                     parameters: clientParameters,
                     path: clientPath
                 )
             } catch {
-                XCTAssertTrue(false, "Failed to attach IP to lower harness")
+                XCTAssertTrue(false, "Failed to attach IP to client upper harness")
+            }
+
+            let (clientLowerHarness, clientLowerHarnessLinkage) = storage.createDatagramLowerHarness(
+                identifier: "Client",
+                context: clientParameters.context
+            )
+            clientLowerHarness.maximumOutputSize = 9000
+            do {
+                try clientIPUpper.invokeAttachLowerProtocol(
+                    clientLowerHarnessLinkage,
+                    remote: serverEndpoint,
+                    local: clientEndpoint,
+                    parameters: clientParameters,
+                    path: clientPath
+                )
+            } catch {
+                XCTAssertTrue(false, "Failed to attach IP to client lower harness")
             }
 
             let serverParameters = Parameters()
             let serverPath = PathProperties(parameters: serverParameters)
-            let serverReference = IPProtocol.instance(context: clientParameters.context)
+            let (serverIPUpper, serverIPLower) = storage.createTestIPInstance()
+
             let serverOptions = IPProtocol.options()
             serverOptions.setLogID(prefix: "L", parent: "1", protocolLogIDNumber: 1)
-            serverOptions.setProtocolInstance(serverReference)
+            serverOptions.setProtocolInstance(serverIPUpper.identifier)
             serverParameters.defaultStack.internet = .ip(serverOptions)
 
-            let serverIPLinkage = OutboundDatagramLinkage(reference: serverReference)
-            let serverUpperHarness = DatagramUpperHarness(
+            let (serverUpperHarness, serverUpperHarnessLinkage) = storage.createDatagramUpperHarness(
                 identifier: "Server",
                 local: serverEndpoint,
                 remote: clientEndpoint,
                 parameters: serverParameters,
                 path: serverPath,
-                context: serverParameters.context,
-                lowerProtocol: serverIPLinkage
+                context: serverParameters.context
             )
-            XCTAssertNotNil(serverUpperHarness, "Failed to attach IP to server input harness")
-            guard let serverUpperHarness else {
-                return
-            }
-
-            let serverLowerHarness = DatagramLowerHarness(identifier: "Server", context: serverParameters.context)
-            serverLowerHarness.maximumOutputSize = 9000
             do {
-                try serverReference.attachLowerDatagramProtocol(
-                    serverLowerHarness.reference,
+                try serverUpperHarnessLinkage.invokeAttachLowerProtocol(
+                    serverIPLower,
                     remote: clientEndpoint,
                     local: serverEndpoint,
                     parameters: serverParameters,
                     path: serverPath
                 )
             } catch {
-                XCTAssertTrue(false, "Failed to attach IP server to lower harness")
+                XCTAssertTrue(false, "Failed to attach IP to server upper harness")
+            }
+
+            let (serverLowerHarness, serverLowerHarnessLinkage) = storage.createDatagramLowerHarness(
+                identifier: "Server",
+                context: serverParameters.context
+            )
+            serverLowerHarness.maximumOutputSize = 9000
+            do {
+                try serverIPUpper.invokeAttachLowerProtocol(
+                    serverLowerHarnessLinkage,
+                    remote: clientEndpoint,
+                    local: serverEndpoint,
+                    parameters: serverParameters,
+                    path: serverPath
+                )
+            } catch {
+                XCTAssertTrue(false, "Failed to attach IP to server lower harness")
             }
 
             clientUpperHarness.start { connected in

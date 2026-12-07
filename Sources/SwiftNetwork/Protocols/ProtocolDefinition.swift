@@ -14,7 +14,7 @@
 
 @_spi(Essentials)
 @available(Network 0.1.0, *)
-public enum ProtocolLevel: Sendable {
+public enum ProtocolLevel: Sendable, Hashable {
     case link
     case internet
     case transport
@@ -207,14 +207,13 @@ public struct ProtocolIdentifier: Hashable, Sendable {
 @available(Network 0.1.0, *)
 public protocol NetworkProtocol: Sendable {
     associatedtype Options: PerProtocolOptions
-    associatedtype Metadata: PerProtocolMetadata
+    associatedtype Metadata: PerProtocolMetadata & ~Copyable
 
     init()
     func newPerProtocolOptions() -> Options?
     func newPerProtocolOptions(from existing: Options) -> Options
     func newPerProtocolOptions(from serializedBytes: [UInt8]) -> Options?
     func newPerProtocolMetadata() -> Metadata?
-    func newProtocolInstance(context: NetworkContext) -> ProtocolInstanceReference?
 }
 
 @_spi(Essentials)

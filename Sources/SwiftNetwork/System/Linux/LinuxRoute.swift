@@ -12,8 +12,14 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if os(Linux) && canImport(Glibc) && NETLINK_ENABLED
+#if os(Linux) && NETLINK_ENABLED
+
+#if canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+
 internal import Logging
 internal import SwiftNetworkLinuxShim
 
@@ -536,7 +542,7 @@ internal enum SystemRoute {
         }
     }
 }
-#elseif os(Linux)
+#elseif os(Linux) || os(Android)
 internal enum SystemRoute {
     static func routeGetInterfaceIndex(dst: any IPAddress, scopedIndex: UInt32 = 0) throws -> UInt32 {
         0

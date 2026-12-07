@@ -14,12 +14,16 @@
 
 import XCTest
 
-#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux))
+#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux) || os(Android))
 
 #if canImport(SwiftNetwork)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import SwiftNetwork
 #elseif canImport(Network)
 @_spi(Essentials) @_spi(ProtocolProvider) import Network
+#endif
+
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
 #endif
 
 #if IMPORT_SWIFTTLS
@@ -38,6 +42,12 @@ import Crypto
 
 #if canImport(Glibc)
 import Glibc
+internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
 internal import Logging
 #elseif canImport(os)
 internal import os
@@ -85,22 +95,22 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
         tlsOptions.setExternalPSK(identity: epskIdentity, epsk: epskData)
 
         let quicOptions = QUICStreamProtocol.options()
-        quicOptions.tlsOptions = tlsOptions
+        quicOptions.modifyTLSOptions { $0 = tlsOptions }
 
         if sourceConnectionIDLength > 0 {
-            quicOptions.connectionOptions.sourceConnectionIDLength = sourceConnectionIDLength
+            quicOptions.modifyConnectionOptions { $0.sourceConnectionIDLength = sourceConnectionIDLength }
         }
 
         if resendRejectedEarlyDataAutomatically {
-            quicOptions.connectionOptions.resendRejectedEarlyDataAutomatically = true
+            quicOptions.modifyConnectionOptions { $0.resendRejectedEarlyDataAutomatically = true }
         }
 
         return quicOptions
     }
 
     func transferPackets(
-        sender: DatagramLowerHarness,
-        receiver: DatagramLowerHarness,
+        sender: DatagramLowerHarness<TestDatagramLinkageFamily>,
+        receiver: DatagramLowerHarness<TestDatagramLinkageFamily>,
         maximumBurst: Int
     ) -> Int {
         var packetsSent: Int = 0
@@ -116,46 +126,51 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
     }
 
     struct PairedUDPIPPaths {
-        var client: DatagramLowerHarness
-        var server: DatagramLowerHarness
+        var client: DatagramLowerHarness<TestDatagramLinkageFamily>
+        var server: DatagramLowerHarness<TestDatagramLinkageFamily>
 
-        var clientTop: ProtocolInstanceReference
-        var serverTop: ProtocolInstanceReference
+        var clientTop: TestDatagramLinkageFamily.Lower
+        var serverTop: TestDatagramLinkageFamily.Lower
 
         init(
             context: NetworkContext,
+            storage: TestNetworkProtocolStorage,
             identifier: String,
             clientEndpoint: Endpoint,
             serverEndpoint: Endpoint,
             maximumDatagramSize: Int = 1500
         ) {
-            clientTop = UDPProtocol.instance(context: context)
+            let (clientUDPUpper, clientUDPLower) = storage.createTestUDPInstance()
+            clientTop = clientUDPLower
+
             let clientUDPOptions = UDPProtocol.options()
             clientUDPOptions.noMetadata = true
             clientUDPOptions.setLogID(prefix: "C", parent: identifier, protocolLogIDNumber: 2)
-            clientUDPOptions.setProtocolInstance(clientTop)
+            clientUDPOptions.setProtocolInstance(clientUDPLower.identifier)
 
-            let clientIP = IPProtocol.instance(context: context)
+            let (clientIPUpper, clientIPLower) = storage.createTestIPInstance()
+
             let clientIPOptions = IPProtocol.options()
             clientIPOptions.setLogID(prefix: "C", parent: identifier, protocolLogIDNumber: 3)
-            clientIPOptions.setProtocolInstance(clientIP)
+            clientIPOptions.setProtocolInstance(clientIPLower.identifier)
 
-            serverTop = UDPProtocol.instance(context: context)
+            let (serverUDPUpper, serverUDPLower) = storage.createTestUDPInstance()
+            serverTop = serverUDPLower
+
             let serverUDPOptions = UDPProtocol.options()
             serverUDPOptions.noMetadata = true
             serverUDPOptions.setLogID(prefix: "L", parent: identifier, protocolLogIDNumber: 2)
-            serverUDPOptions.setProtocolInstance(serverTop)
+            serverUDPOptions.setProtocolInstance(serverUDPLower.identifier)
 
-            let serverIP = IPProtocol.instance(context: context)
+            let (serverIPUpper, serverIPLower) = storage.createTestIPInstance()
+
             let serverIPOptions = IPProtocol.options()
             serverIPOptions.setLogID(prefix: "L", parent: identifier, protocolLogIDNumber: 3)
-            serverIPOptions.setProtocolInstance(serverIP)
+            serverIPOptions.setProtocolInstance(serverIPLower.identifier)
 
-            var clientParameters = Parameters()
-            clientParameters.context = context
+            let clientParameters = Parameters(context: context)
 
-            var serverParameters = Parameters()
-            serverParameters.context = context
+            let serverParameters = Parameters(context: context)
 
             let clientPath = PathProperties(parameters: clientParameters)
             let serverPath = PathProperties(parameters: serverParameters)
@@ -166,36 +181,48 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
             serverParameters.defaultStack.transport = .udp(serverUDPOptions)
             serverParameters.defaultStack.internet = .ip(serverIPOptions)
 
-            client = DatagramLowerHarness(identifier: "Client" + identifier, context: context)
-            server = DatagramLowerHarness(identifier: "Server" + identifier, context: context)
+            let (clientLowerHarness, clientLowerHarnessLinkage) = storage.createDatagramLowerHarness(
+                identifier: "Client" + identifier,
+                context: context
+            )
+            client = clientLowerHarness
+
+            let (serverLowerHarness, serverLowerHarnessLinkage) = storage.createDatagramLowerHarness(
+                identifier: "Server" + identifier,
+                context: context
+            )
+            server = serverLowerHarness
 
             client.maximumOutputSize = maximumDatagramSize
             server.maximumOutputSize = maximumDatagramSize
 
-            try! clientTop.attachLowerDatagramProtocol(
-                clientIP,
+            // Attach from the upper linkage so both directions are bound: the upper protocol's
+            // `lower` is set, and `invokeAttachLowerProtocol` calls back into
+            // `invokeAttachUpperProtocol` on the lower protocol.
+            try! clientUDPUpper.invokeAttachLowerProtocol(
+                clientIPLower,
                 remote: serverEndpoint,
                 local: clientEndpoint,
                 parameters: clientParameters,
                 path: clientPath
             )
-            try! clientIP.attachLowerDatagramProtocol(
-                client.reference,
+            try! clientIPUpper.invokeAttachLowerProtocol(
+                clientLowerHarnessLinkage,
                 remote: serverEndpoint,
                 local: clientEndpoint,
                 parameters: clientParameters,
                 path: clientPath
             )
 
-            try! serverTop.attachLowerDatagramProtocol(
-                serverIP,
+            try! serverUDPUpper.invokeAttachLowerProtocol(
+                serverIPLower,
                 remote: clientEndpoint,
                 local: serverEndpoint,
                 parameters: serverParameters,
                 path: serverPath
             )
-            try! serverIP.attachLowerDatagramProtocol(
-                server.reference,
+            try! serverIPUpper.invokeAttachLowerProtocol(
+                serverLowerHarnessLinkage,
                 remote: clientEndpoint,
                 local: serverEndpoint,
                 parameters: serverParameters,
@@ -204,8 +231,8 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
         }
 
         private func transferPackets(
-            sender: DatagramLowerHarness,
-            receiver: DatagramLowerHarness,
+            sender: DatagramLowerHarness<TestDatagramLinkageFamily>,
+            receiver: DatagramLowerHarness<TestDatagramLinkageFamily>,
             maximumBurst: Int
         ) -> Int {
             var packetsSent: Int = 0
@@ -234,7 +261,11 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
         acceptEarlyData: Bool = true,
         resumedTransportParameters: [UInt8]? = nil,
         expectFailure: Bool = false,
-        resendRejectedEarlyDataAutomatically: Bool = false
+        resendRejectedEarlyDataAutomatically: Bool = false,
+        expectRoomReopenedAfterRejection: Bool = false,
+        openSecondStreamDuringEarlyData: Bool = false,
+        cancelFirstStreamBeforeHandshake: Bool = false,
+        beforeFirstFlight: ((_ client: QUICConnection, _ server: QUICConnection) -> Void)? = nil
     ) -> [UInt8]? {
         let clientParameters = Parameters()
 
@@ -242,23 +273,59 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
         let context = clientParameters.context
         var clientConnected = false
         var serverConnected = false
-        var clientUpperHarness: StreamUpperHarness?
-        var serverUpperHarness: NewStreamFlowHarness?
-        var clientQUICReference: ProtocolInstanceReference?
-        var serverQUICReference: ProtocolInstanceReference?
+        var clientUpperHarness: StreamUpperHarness<TestStreamLinkageFamily>?
+        var serverUpperHarness: NewStreamFlowHarness<TestStreamLinkageFamily>?
+        var clientQUICInstance: InstanceIdentifier?
+        var serverQUICInstance: InstanceIdentifier?
+        var secondUpperHarness: StreamUpperHarness<TestStreamLinkageFamily>?
+        var secondStreamConnectedBeforeHandshake: Bool?
+        var packetsTransferred = false
+        var clientHarnessTornDown = false
+
+        let storage = TestNetworkProtocolStorage(context: context)
 
         var pairedPathsArray = [PairedUDPIPPaths]()
+        #if !NETWORK_PRIVATE
+        var quicConnections: [QUICConnection] = []
+        #endif
+
+        // Every exit has to run this: a connection left up keeps its timers armed on the shared
+        // implicit context, and keeps running during the tests that follow in the same process.
+        func stopAndTearDown() {
+            let stopExpectation = XCTestExpectation()
+            context.async {
+                secondUpperHarness?.stop()
+                if !clientHarnessTornDown {
+                    clientUpperHarness?.stop()
+                }
+                serverUpperHarness?.stop()
+
+                secondUpperHarness?.teardown()
+                if !clientHarnessTornDown {
+                    clientUpperHarness?.teardown()
+                }
+                serverUpperHarness?.teardown()
+                storage.releaseHeldInstances()
+                stopExpectation.fulfill()
+            }
+            wait(for: [stopExpectation], timeout: 10.0)
+            #if !NETWORK_PRIVATE
+            waitForQUICConnectionsToFinish(quicConnections, on: context)
+            #endif
+        }
 
         var earlyDataRejected = false
         var remoteTransportParameters: [UInt8]? = nil
         let rejectedExpectation = XCTestExpectation()
         let errorExpectation = XCTestExpectation()
+        let roomReopenedExpectation = XCTestExpectation()
 
         context.async {
             defer { expectation.fulfill() }
 
             let pairedPaths = PairedUDPIPPaths(
                 context: context,
+                storage: storage,
                 identifier: "1",
                 clientEndpoint: clientEndpoint,
                 serverEndpoint: serverEndpoint
@@ -266,8 +333,13 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
             pairedPathsArray.append(pairedPaths)
 
             let clientPath = PathProperties(parameters: clientParameters)
-            let clientQUIC = QUICProtocol.instance(context: context)
-            clientQUICReference = clientQUIC
+            let (clientQUICStreamListener, _, clientQUICMultipath) = storage.createTestQUICInstance()
+            clientQUICInstance = clientQUICStreamListener.identifier
+            #if !NETWORK_PRIVATE
+            if let connection = storage.quicInstance(for: clientQUICStreamListener.base) {
+                quicConnections.append(connection)
+            }
+            #endif
 
             let clientQUICOptions: ProtocolOptions<QUICProtocol>
             clientQUICOptions = self.createQUICTestOptions(
@@ -277,27 +349,40 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
                 resendRejectedEarlyDataAutomatically: resendRejectedEarlyDataAutomatically
             )
             clientQUICOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 1)
-            clientQUICOptions.setProtocolInstance(clientQUIC)
+            clientQUICOptions.setProtocolInstance(clientQUICStreamListener.identifier)
 
             clientParameters.defaultStack.prepend(applicationProtocol: .quic(clientQUICOptions))
 
-            let clientListenerLinkage = StreamListenerLinkage(reference: clientQUIC)
-            clientUpperHarness = StreamUpperHarness(
+            let (clientUpperHarnessInstance, clientUpperHarnessLinkage) = storage.createStreamUpperHarness(
                 identifier: "Client",
                 local: clientEndpoint,
                 remote: serverEndpoint,
                 parameters: clientParameters,
                 path: clientPath,
-                context: clientParameters.context,
-                listenerProtocol: clientListenerLinkage
+                context: context
             )
-            XCTAssertNotNil(clientUpperHarness, "Failed to attach stack to client upper harness")
+            clientUpperHarness = clientUpperHarnessInstance
             guard let clientUpperHarness else {
+                XCTFail("Failed to attach stack to client upper harness")
                 return
             }
 
             do {
-                try clientQUIC.attachLowerDatagramProtocolForNewPath(
+                try clientQUICStreamListener.invokeAttachUpperProtocolToNewFlow(
+                    clientUpperHarnessLinkage,
+                    remote: serverEndpoint,
+                    local: clientEndpoint,
+                    parameters: clientParameters,
+                    path: clientPath
+                )
+            } catch {
+                XCTFail("Failed to attach client upper harness to QUIC: \(error)")
+                return
+            }
+
+            do {
+                var clientQUICMultipath = clientQUICMultipath
+                try clientQUICMultipath.invokeAttachLowerProtocolForNewPath(
                     pairedPaths.clientTop,
                     remote: serverEndpoint,
                     local: clientEndpoint,
@@ -305,38 +390,58 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
                     path: clientPath
                 )
             } catch {
-                XCTAssertTrue(false, "Failed to attach client stack")
+                XCTFail("Failed to attach client stack: \(error)")
+                return
             }
 
             var serverParameters = Parameters()
             serverParameters.isServer = true
             let serverPath = PathProperties(parameters: serverParameters)
-            let serverQUIC = QUICProtocol.instance(context: context)
-            serverQUICReference = serverQUIC
+            let (serverQUICStreamListener, _, serverQUICMultipath) = storage.createTestQUICInstance()
+            serverQUICInstance = serverQUICStreamListener.identifier
+            #if !NETWORK_PRIVATE
+            if let connection = storage.quicInstance(for: serverQUICStreamListener.base) {
+                quicConnections.append(connection)
+            }
+            #endif
 
             let serverQUICOptions = self.createQUICTestOptions(server: true, enableEarlyData: acceptEarlyData)
             serverQUICOptions.setLogID(prefix: "L", parent: "1", protocolLogIDNumber: 1)
-            serverQUICOptions.setProtocolInstance(serverQUIC)
+            serverQUICOptions.setProtocolInstance(serverQUICStreamListener.identifier)
 
             serverParameters.defaultStack.prepend(applicationProtocol: .quic(serverQUICOptions))
 
-            let serverListenerLinkage = StreamListenerLinkage(reference: serverQUIC)
-            serverUpperHarness = NewStreamFlowHarness(
+            let (serverUpperHarnessInstance, serverUpperHarnessLinkage) = storage.createNewStreamFlowHarness(
                 identifier: "Server",
                 local: serverEndpoint,
                 remote: clientEndpoint,
                 parameters: serverParameters,
                 path: serverPath,
-                context: serverParameters.context,
-                listenerProtocol: serverListenerLinkage
+                context: context
             )
-            XCTAssertNotNil(serverUpperHarness, "Failed to attach QUIC to server upper harness")
+            serverUpperHarness = serverUpperHarnessInstance
             guard let serverUpperHarness else {
+                XCTFail("Failed to attach QUIC to server upper harness")
                 return
             }
 
             do {
-                try serverQUIC.attachLowerDatagramProtocolForNewPath(
+                // Attach from the upper linkage so both directions are bound.
+                try serverUpperHarnessLinkage.invokeAttachLowerProtocol(
+                    serverQUICStreamListener,
+                    remote: clientEndpoint,
+                    local: serverEndpoint,
+                    parameters: serverParameters,
+                    path: serverPath
+                )
+            } catch {
+                XCTFail("Failed to attach server upper harness to QUIC: \(error)")
+                return
+            }
+
+            do {
+                var serverQUICMultipath = serverQUICMultipath
+                try serverQUICMultipath.invokeAttachLowerProtocolForNewPath(
                     pairedPaths.serverTop,
                     remote: clientEndpoint,
                     local: serverEndpoint,
@@ -344,7 +449,8 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
                     path: serverPath
                 )
             } catch {
-                XCTAssertTrue(false, "Failed to attach server stack")
+                XCTFail("Failed to attach server stack: \(error)")
+                return
             }
 
             clientUpperHarness.completions.earlyDataRejected = {
@@ -365,21 +471,88 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
 
             serverUpperHarness.start { connected in
                 serverConnected = true
-                XCTAssertTrue(connected, "QUIC server failed to become connected")
+                // The cancelled stream takes the client connection with it
+                if !expectFailure, !cancelFirstStreamBeforeHandshake {
+                    XCTAssertTrue(connected, "QUIC server failed to become connected")
+                }
                 expectation.fulfill()
             }
 
             clientUpperHarness.start { connected in
                 clientConnected = true
-                XCTAssertTrue(connected, "QUIC client failed to become connected")
+                if !cancelFirstStreamBeforeHandshake {
+                    XCTAssertTrue(connected, "QUIC client failed to become connected")
+                }
             }
 
             if let dataToSend {
                 Logger.test.info("Writing data to send")
                 let wrote = clientUpperHarness.write(dataToSend, earlyData: true)
                 XCTAssertTrue(wrote, "QUIC client failed to write")
+
+                if expectRoomReopenedAfterRejection {
+                    // The early data fills the send queue, so the stream reports no room and a
+                    // writer waits to be told it has some again.
+                    var roomWithEarlyDataQueued: Int?
+                    do {
+                        roomWithEarlyDataQueued = try clientUpperHarness.invokeGetOutboundStreamDataRoomAvailable()
+                    } catch {
+                        XCTFail("Reading the room failed: \(error)")
+                    }
+                    XCTAssertEqual(roomWithEarlyDataQueued, 0, "The early data must leave the stream with no room")
+                    clientUpperHarness.discardPendingOutboundRoomAvailable()
+                    clientUpperHarness.fromExternal { eventContext in
+                        clientUpperHarness.waitForOutboundRoomAvailable(in: &eventContext) { _ in
+                            roomReopenedExpectation.fulfill()
+                        }
+                    }
+                }
             }
 
+            if cancelFirstStreamBeforeHandshake {
+                clientUpperHarness.stop()
+                clientUpperHarness.teardown()
+                clientHarnessTornDown = true
+            }
+
+            if openSecondStreamDuringEarlyData {
+                let (secondHarness, secondLinkage) = storage.createStreamUpperHarness(
+                    identifier: "Second",
+                    local: clientEndpoint,
+                    remote: serverEndpoint,
+                    parameters: clientParameters,
+                    path: clientPath,
+                    context: context
+                )
+                secondUpperHarness = secondHarness
+                do {
+                    try clientQUICStreamListener.invokeAttachUpperProtocolToNewFlow(
+                        secondLinkage,
+                        remote: serverEndpoint,
+                        local: clientEndpoint,
+                        parameters: clientParameters,
+                        path: clientPath
+                    )
+                } catch {
+                    XCTFail("Failed to attach the second stream to QUIC: \(error)")
+                    return
+                }
+                secondHarness.start { connected in
+                    secondStreamConnectedBeforeHandshake = connected && !packetsTransferred
+                }
+            }
+
+            if let beforeFirstFlight {
+                guard let clientConnection = storage.quicInstance(for: clientQUICStreamListener.base),
+                    let serverConnection = storage.quicInstance(for: serverQUICStreamListener.base)
+                else {
+                    XCTFail("Failed to find the QUIC connections")
+                    return
+                }
+                beforeFirstFlight(clientConnection, serverConnection)
+            }
+
+            packetsTransferred = true
             while !serverConnected {
                 if pairedPaths.transferPackets() == 0 {
                     break
@@ -392,16 +565,33 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
         } else {
 
             wait(for: [expectation], timeout: 10.0)
-            XCTAssertTrue(clientConnected, "QUIC stack client wasn't connected")
-            XCTAssertTrue(serverConnected, "QUIC stack server wasn't connected")
+            if !cancelFirstStreamBeforeHandshake {
+                XCTAssertTrue(clientConnected, "QUIC stack client wasn't connected")
+            }
+            if !cancelFirstStreamBeforeHandshake {
+                XCTAssertTrue(serverConnected, "QUIC stack server wasn't connected")
 
-            XCTAssertNotNil(clientQUICReference)
-            XCTAssertNotNil(serverQUICReference)
+                XCTAssertNotNil(clientQUICInstance)
+                XCTAssertNotNil(serverQUICInstance)
+            }
 
-            if let dataToSend {
+            if openSecondStreamDuringEarlyData {
+                XCTAssertEqual(
+                    secondStreamConnectedBeforeHandshake,
+                    true,
+                    "A stream opened during early data did not connect before the handshake"
+                )
+            }
+
+            if let dataToSend, !cancelFirstStreamBeforeHandshake {
                 if !acceptEarlyData, !resendRejectedEarlyDataAutomatically {
                     wait(for: [rejectedExpectation], timeout: 5.0)
                     XCTAssertTrue(earlyDataRejected, "Early data not rejected")
+                    if expectRoomReopenedAfterRejection {
+                        wait(for: [roomReopenedExpectation], timeout: 5.0)
+                        stopAndTearDown()
+                        return nil
+                    }
                     context.async {
                         Logger.test.info("Re-writing data to send")
                         let wrote = clientUpperHarness?.write(dataToSend) ?? false
@@ -434,16 +624,7 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
             }
         }
 
-        let stopExpectation = XCTestExpectation()
-        context.async {
-            clientUpperHarness?.stop()
-            serverUpperHarness?.stop()
-
-            clientUpperHarness?.teardown()
-            serverUpperHarness?.teardown()
-            stopExpectation.fulfill()
-        }
-        wait(for: [stopExpectation], timeout: 10.0)
+        stopAndTearDown()
 
         return remoteTransportParameters
     }
@@ -504,6 +685,51 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
         )
     }
 
+    /// The H3 control stream relies on this to send SETTINGS with the first request.
+    func testStreamOpenedDuringEarlyDataConnectsBeforeTheHandshake() {
+        let ipv4Client = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 1234)
+        let ipv4Server = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 8080)
+        let transportParameters = quicStackHandshake(
+            clientEndpoint: ipv4Client,
+            serverEndpoint: ipv4Server,
+            dataToSend: Array("Hello World!".utf8)
+        )
+        guard let transportParameters else {
+            XCTFail("QUIC client failed to get transport parameters from server for resumption")
+            return
+        }
+
+        quicStackHandshake(
+            clientEndpoint: ipv4Client,
+            serverEndpoint: ipv4Server,
+            dataToSend: Array("Hello World!".utf8),
+            resumedTransportParameters: transportParameters,
+            openSecondStreamDuringEarlyData: true
+        )
+    }
+
+    func testStreamCancelledBeforeHandshakeDetachesCleanly() {
+        let ipv4Client = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 1234)
+        let ipv4Server = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 8080)
+        let transportParameters = quicStackHandshake(
+            clientEndpoint: ipv4Client,
+            serverEndpoint: ipv4Server,
+            dataToSend: Array("Hello World!".utf8)
+        )
+        guard let transportParameters else {
+            XCTFail("QUIC client failed to get transport parameters from server for resumption")
+            return
+        }
+
+        quicStackHandshake(
+            clientEndpoint: ipv4Client,
+            serverEndpoint: ipv4Server,
+            dataToSend: Array("Hello World!".utf8),
+            resumedTransportParameters: transportParameters,
+            cancelFirstStreamBeforeHandshake: true
+        )
+    }
+
     #if !NETWORK_PRIVATE
     func testQUICExternalPSKWithEarlyDataInvalidTransportParameters() throws {
         let ipv4Client = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 1234)
@@ -535,6 +761,20 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
         )
     }
 
+    func testQUICEarlyDataRejectionReopensTheRoomOfAStreamWithQueuedEarlyData() throws {
+        let ipv4Client = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 1234)
+        let ipv4Server = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 8080)
+        let serializedParameters = try? fakeTransportParameters.serialize(forEarlyData: true)
+        quicStackHandshake(
+            clientEndpoint: ipv4Client,
+            serverEndpoint: ipv4Server,
+            dataToSend: [UInt8](repeating: 0x5a, count: 64 * 1024),
+            acceptEarlyData: false,
+            resumedTransportParameters: serializedParameters,
+            expectRoomReopenedAfterRejection: true
+        )
+    }
+
     func testQUICExternalPSKWithEarlyDataNotAcceptedAutomaticResent() {
         let ipv4Client = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 1234)
         let ipv4Server = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 8080)
@@ -548,6 +788,41 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
             resumedTransportParameters: serializedParameters,
             resendRejectedEarlyDataAutomatically: true
         )
+    }
+
+    func testQUICServerClosesOnRetireConnectionIDInEarlyData() {
+        // RFC 9000 §12.5: RETIRE_CONNECTION_ID cannot be sent in 0-RTT packets (erratum 7365 fixes
+        // Table 3 to match), so the server treats one as a PROTOCOL_VIOLATION
+        let ipv4Client = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 1234)
+        let ipv4Server = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 8080)
+        let transportParameters = fakeTransportParameters
+        let serializedParameters = try? transportParameters.serialize(forEarlyData: true)
+        var serverConnection: QUICConnection?
+        quicStackHandshake(
+            clientEndpoint: ipv4Client,
+            serverEndpoint: ipv4Server,
+            dataToSend: Array("Hello World!".utf8),
+            resumedTransportParameters: serializedParameters,
+            expectFailure: true,
+            beforeFirstFlight: { client, server in
+                serverConnection = server
+                client.fromExternal { eventContext in
+                    // The client has no Handshake keys yet, so application data goes out in 0-RTT packets
+                    client.withPendingItems(for: .applicationData) {
+                        $0.addRetireConnectionID(FrameRetireConnectionID(sequence: 0))
+                    }
+                    client.sendFrames(in: &eventContext)
+                }
+            }
+        )
+        XCTAssertEqual(
+            serverConnection?.closeError?.code,
+            QUICTransportError.QUICTransportErrorCode.protocolViolation.rawValue,
+            "Server did not close on RETIRE_CONNECTION_ID in a 0-RTT packet"
+        )
+        // Processing the frame also fails with PROTOCOL_VIOLATION, so only the frame type shows that
+        // the 0-RTT check rejected it
+        XCTAssertEqual(serverConnection?.closeFrameType, .retireConnectionID)
     }
     #endif
 }

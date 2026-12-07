@@ -22,6 +22,12 @@ internal import DequeModule
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -193,6 +199,7 @@ struct PacketNumber: Comparable, ExpressibleByIntegerLiteral, Hashable, CustomSt
         return (bits + 7) / 8
     }
 
+    @inline(always)
     func encode(
         lastAcked: PacketNumber,
         fixedSize: EncodedPacketNumber.Size? = nil
@@ -204,7 +211,7 @@ struct PacketNumber: Comparable, ExpressibleByIntegerLiteral, Hashable, CustomSt
         // check for packet number not greater than lastAcked.
         // If lastAcked == .none the peer has not yet acknowledged anything in this packet number space
         if lastAcked != .none, self <= lastAcked {
-            Logger.proto.error("Ack number underflow: \(self) <= \(lastAcked)")
+            outlinedProtoLogError("Ack number underflow; number, lastAcked", self.value, lastAcked.value)
             throw QUICError.packet(QUICPacketError.ackNumberUnderflow)
         }
 
@@ -214,7 +221,7 @@ struct PacketNumber: Comparable, ExpressibleByIntegerLiteral, Hashable, CustomSt
         var truncatedPacketNumber = self.value
         var size: EncodedPacketNumber.Size
         if let fixedSize {
-            Logger.proto.error("WARNING: Use overrideSentNumberSize only for unit testing!")
+            outlinedProtoLogError("WARNING: Use overrideSentNumberSize only for unit testing!")
             size = fixedSize
         } else {
             if difference <= 0xff {
@@ -247,6 +254,7 @@ enum PacketNumberSpace: UInt8, Comparable, CaseIterable {
     case initial = 0
     case handshake = 1
     case applicationData = 2
+    @inline(always)
     static func fromKeyState(keyState: PacketKeyState) -> PacketNumberSpace {
         switch keyState {
         case .earlyData, .phase0, .phase1:

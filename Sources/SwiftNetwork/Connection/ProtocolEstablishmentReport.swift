@@ -14,7 +14,7 @@
 
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
-public enum ClientAccurateECNState: UInt32, Equatable {
+public enum ClientAccurateECNState: UInt32, Equatable, Sendable {
     case ecnInvalid = 0
     case ecnFeatureDisabled = 1
     case ecnFeatureEnabled = 2
@@ -29,7 +29,7 @@ public enum ClientAccurateECNState: UInt32, Equatable {
 
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
-public enum ServerAccurateECNState: UInt32, Equatable {
+public enum ServerAccurateECNState: UInt32, Equatable, Sendable {
     case ecnInvalid = 0
     case ecnFeatureDisabled = 1
     case ecnFeatureEnabled = 2
@@ -43,24 +43,41 @@ public enum ServerAccurateECNState: UInt32, Equatable {
     case ecnNegotiationSuccessECTBleachingDetected = 10
 }
 
+/// Which protocol a report came from, the way a protocol's options name the protocol they were attached to.
+@available(Network 0.1.0, *)
+enum ProtocolEstablishmentSource: Equatable, Sendable {
+    case instance(InstanceIdentifier)
+    #if !NETWORK_EMBEDDED
+    case legacyHandle(UInt)
+    #endif
+
+    #if !NETWORK_EMBEDDED
+    init(handle: UnsafeRawPointer) {
+        self = .legacyHandle(UInt(bitPattern: handle))
+    }
+    #endif
+}
+
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
-public struct ProtocolEstablishmentReport: Equatable {
-    let handshakeMilliseconds: NetworkDuration
-    let handshakeRTTMilliseconds: NetworkDuration
-    let protocolIdentifier: ProtocolIdentifier
-    let clientAccurateECNState: ClientAccurateECNState
-    let serverAccurateECNState: ServerAccurateECNState
+public struct ProtocolEstablishmentReport: Equatable, Sendable {
+    var source: ProtocolEstablishmentSource? = nil
 
-    init(
-        handshakeMilliseconds: NetworkDuration,
-        handshakeRTTMilliseconds: NetworkDuration,
+    public let handshakeDuration: NetworkDuration
+    public let handshakeRTT: NetworkDuration
+    public let protocolIdentifier: ProtocolIdentifier
+    public let clientAccurateECNState: ClientAccurateECNState
+    public let serverAccurateECNState: ServerAccurateECNState
+
+    public init(
+        handshakeDuration: NetworkDuration,
+        handshakeRTT: NetworkDuration,
         protocolIdentifier: ProtocolIdentifier,
         clientAccurateECNState: ClientAccurateECNState = .ecnInvalid,
         serverAccurateECNState: ServerAccurateECNState = .ecnInvalid
     ) {
-        self.handshakeMilliseconds = handshakeMilliseconds
-        self.handshakeRTTMilliseconds = handshakeRTTMilliseconds
+        self.handshakeDuration = handshakeDuration
+        self.handshakeRTT = handshakeRTT
         self.protocolIdentifier = protocolIdentifier
         self.clientAccurateECNState = clientAccurateECNState
         self.serverAccurateECNState = serverAccurateECNState
@@ -76,22 +93,22 @@ public struct ProtocolEstablishmentReport: Equatable {
         static let quicStatelessResetReceived = Flags(rawValue: 1 << 2)
         static let quicStatelessResetDuringPathProbe = Flags(rawValue: 1 << 3)
     }
-    private var flags = Flags()
-    var l4sEnabled: Bool {
+    fileprivate var flags = Flags()
+    public var l4sEnabled: Bool {
         get { flags.contains(.l4sEnabled) }
         set { if newValue { flags.insert(.l4sEnabled) } else { flags.remove(.l4sEnabled) } }
     }
-    var quicMigrationSupported: Bool {
+    public var quicMigrationSupported: Bool {
         get { flags.contains(.quicMigrationSupported) }
         set { if newValue { flags.insert(.quicMigrationSupported) } else { flags.remove(.quicMigrationSupported) } }
     }
-    var quicStatelessResetReceived: Bool {
+    public var quicStatelessResetReceived: Bool {
         get { flags.contains(.quicStatelessResetReceived) }
         set {
             if newValue { flags.insert(.quicStatelessResetReceived) } else { flags.remove(.quicStatelessResetReceived) }
         }
     }
-    var quicStatelessResetDuringPathProbe: Bool {
+    public var quicStatelessResetDuringPathProbe: Bool {
         get { flags.contains(.quicStatelessResetDuringPathProbe) }
         set {
             if newValue {
@@ -100,5 +117,21 @@ public struct ProtocolEstablishmentReport: Equatable {
                 flags.remove(.quicStatelessResetDuringPathProbe)
             }
         }
+    }
+}
+
+@available(Network 0.1.0, *)
+extension ProtocolEstablishmentReport {
+    public static func == (lhs: ProtocolEstablishmentReport, rhs: ProtocolEstablishmentReport) -> Bool {
+        lhs.handshakeDuration == rhs.handshakeDuration && lhs.handshakeRTT == rhs.handshakeRTT
+            && lhs.protocolIdentifier == rhs.protocolIdentifier
+            && lhs.clientAccurateECNState == rhs.clientAccurateECNState
+            && lhs.serverAccurateECNState == rhs.serverAccurateECNState && lhs.flags == rhs.flags
+    }
+
+    func tagged(_ source: ProtocolEstablishmentSource) -> ProtocolEstablishmentReport {
+        var copy = self
+        copy.source = source
+        return copy
     }
 }

@@ -17,6 +17,12 @@
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -84,6 +90,7 @@ enum QUICStatistic: Int, CaseIterable {
     case txRetransmittedPackets
     case txLostBytes
     case txLostPackets
+    case txSpuriousLostPackets
 
     case rxApplicationCloseError
     case txApplicationCloseError
@@ -146,7 +153,7 @@ enum QUICStatistic: Int, CaseIterable {
 @available(anyAppleOS 26, *)
 struct Statistics: ~Copyable {
 
-    private var statisticsArray: [98 of Int]
+    private var statisticsArray: [99 of Int]
 
     init() {
         statisticsArray = .init(repeating: 0)
@@ -165,6 +172,8 @@ struct Statistics: ~Copyable {
         }
     }
 
+    @inline(always)
+    @inlinable
     mutating func increment(_ key: QUICStatistic, by value: Int = 1) {
         statisticsArray[key.rawValue] &+= value
     }

@@ -22,12 +22,25 @@ import XCTest
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
 #endif
 
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
+#endif
+
 @available(Network 0.1.0, *)
 final class PacerTests: XCTestCase {
 
     var connection: QUICConnection!
     override func setUp() {
-        connection = QUICConnection(context: NetworkContext.implicitContext)
+        connection = NetworkContext.implicitContext.onQueue {
+            QUICConnection(context: NetworkContext.implicitContext)
+        }
+    }
+
+    override func tearDown() {
+        // The connection was built directly rather than attached to a stack, so nothing else
+        // hands its event state back.
+        connection.context.onQueue { self.connection.destroyFromExternalTest() }
+        connection = nil
     }
 
     func testGetSendTime() {
@@ -35,21 +48,20 @@ final class PacerTests: XCTestCase {
         pacer.rate = 1_000_000
         pacer.burstSize = 0
 
-        let path = QUICPath(parent: connection)
-
         let packetLength: UInt16 = 1000
         var sendTimeAbsolute = NetworkClock.Instant(nanoseconds: 0)
         var sendTimeContinuous = NetworkClock.Instant(nanoseconds: 0)
 
-        let timeBefore = NetworkClock.Instant.nowAbsolute
+        let timeBefore = NetworkClock.Instant.systemNowAbsolute
         pacer.getSendTime(
-            path: path,
+            now: connection.now,
+            nowAbsolute: connection.nowAbsolute,
             packetLength: packetLength,
             sendTimeAbsolute: &sendTimeAbsolute,
             sendTimeContinuous: &sendTimeContinuous
         )
 
-        let timeAfter = NetworkClock.Instant.nowAbsolute
+        let timeAfter = NetworkClock.Instant.systemNowAbsolute
 
         XCTAssertGreaterThanOrEqual(
             pacer.packetSentTime,
@@ -76,7 +88,8 @@ final class PacerTests: XCTestCase {
         let previousCurrentSize = pacer.currentSize
         pacer.setBurstSize(burstSize: 2000)
         pacer.getSendTime(
-            path: path,
+            now: connection.now,
+            nowAbsolute: connection.nowAbsolute,
             packetLength: packetLength,
             sendTimeAbsolute: &sendTimeAbsolute,
             sendTimeContinuous: &sendTimeContinuous
@@ -94,7 +107,8 @@ final class PacerTests: XCTestCase {
 
         // Send again now that currentSize >= burstSize
         pacer.getSendTime(
-            path: path,
+            now: connection.now,
+            nowAbsolute: connection.nowAbsolute,
             packetLength: packetLength,
             sendTimeAbsolute: &sendTimeAbsolute,
             sendTimeContinuous: &sendTimeContinuous
@@ -113,21 +127,23 @@ final class PacerTests: XCTestCase {
 
     func testPacerBurstLimit() {
 
-        let path = QUICPath(parent: connection)
-        path.pacePackets = true
-        path.set(interface: nil, priority: 1, isInitial: true)
-        // startupRate is 10 Mbps, this will affect the pacing time
-        path.pacer.setInitialState(10_000_000, 10000)
-        path.pacer.reset()
+        let pathID = connection.makeTestPath { path in
+            path.pacePackets = true
+            path.set(interface: nil, priority: 1, isInitial: true)
+            // startupRate is 10 Mbps, this will affect the pacing time
+            path.pacer.setInitialState(10_000_000, 10000)
+            path.pacer.reset()
+        }
         var sendTimeAbsolute = NetworkClock.Instant(nanoseconds: 0)
         var sendTimeContinuous = NetworkClock.Instant(nanoseconds: 0)
-        path.pacer.getSendTime(
-            path: path,
-            packetLength: 1500,
-            sendTimeAbsolute: &sendTimeAbsolute,
-            sendTimeContinuous: &sendTimeContinuous
-        )
-        let currentTime = NetworkClock.Instant.now
+        connection.testPath(pathID) {
+            $0.pacedSendTime(
+                packetLength: 1500,
+                sendTimeAbsolute: &sendTimeAbsolute,
+                sendTimeContinuous: &sendTimeContinuous
+            )
+        }
+        let currentTime = NetworkClock.Instant.systemNow
         // First packet should be sent out almost immediately
         XCTAssertTrue(
             sendTimeAbsolute <= (currentTime + NetworkClock.Instant(nanoseconds: 1_000_000).time)
@@ -135,27 +151,29 @@ final class PacerTests: XCTestCase {
 
         let previousAbsoluteTime = sendTimeAbsolute
         // Should not have reached the burst size yet, absolute times should match
-        path.pacer.getSendTime(
-            path: path,
-            packetLength: 1500,
-            sendTimeAbsolute: &sendTimeAbsolute,
-            sendTimeContinuous: &sendTimeContinuous
-        )
-        XCTAssertEqual(sendTimeAbsolute, previousAbsoluteTime)
-        // Invoke the burst behavior
-        let initialBurstAbsoluteTime = sendTimeAbsolute
-        for _ in 0..<6 {
-            path.pacer.getSendTime(
-                path: path,
+        connection.testPath(pathID) {
+            $0.pacedSendTime(
                 packetLength: 1500,
                 sendTimeAbsolute: &sendTimeAbsolute,
                 sendTimeContinuous: &sendTimeContinuous
             )
         }
+        XCTAssertEqual(sendTimeAbsolute, previousAbsoluteTime)
+        // Invoke the burst behavior
+        let initialBurstAbsoluteTime = sendTimeAbsolute
+        for _ in 0..<6 {
+            connection.testPath(pathID) {
+                $0.pacedSendTime(
+                    packetLength: 1500,
+                    sendTimeAbsolute: &sendTimeAbsolute,
+                    sendTimeContinuous: &sendTimeContinuous
+                )
+            }
+        }
         let timeDifference = sendTimeAbsolute - initialBurstAbsoluteTime
         // We should see a pacing time less than maxBurstIntervalKernelPacing (Should be around 1-2ms)
         XCTAssertTrue(
-            timeDifference.time.milliseconds <= Constants.maxBurstIntervalKernelPacing.milliseconds
+            timeDifference.milliseconds <= Constants.maxBurstIntervalKernelPacing.milliseconds
         )
     }
 }

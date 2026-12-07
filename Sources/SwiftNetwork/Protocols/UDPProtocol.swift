@@ -15,6 +15,12 @@
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -24,7 +30,6 @@ internal import os
 public struct UDPProtocol: NetworkProtocol {
     public typealias Options = UDPOptions
     public typealias Metadata = UDPMetadata
-    typealias Instance = UDPInstance
 
     static public var headerLength: Int {
         MemoryLayout<UInt16>.size * 4
@@ -45,6 +50,7 @@ public struct UDPProtocol: NetworkProtocol {
         static public let noMetadata = UDPOptions(rawValue: 1 << 1)
         static public let ignoreInboundChecksum = UDPOptions(rawValue: 1 << 2)
         static public let useQUICStats = UDPOptions(rawValue: 1 << 3)
+        static public let fullChecksumOffload = UDPOptions(rawValue: 1 << 4)
 
         #if NETWORK_PRIVATE
         var privateStorage = UDPProtocolOptionsPrivateStorage()
@@ -78,33 +84,66 @@ public struct UDPProtocol: NetworkProtocol {
         public func isEqual(to other: UDPMetadata, for: ProtocolCompareMode) -> Bool { true }
     }
 
-    struct UDPInstance: ~Copyable, OneToOneDatagramProtocol {
-        var upper = InboundDatagramLinkage()
-        var lower = OutboundDatagramLinkage()
+    struct UDPInstanceFlags: OptionSet {
+        init(rawValue: Self.RawValue) {
+            self.rawValue = rawValue
+        }
+        var rawValue: UInt16
+        static let isIPv4 = UDPInstanceFlags(rawValue: 1 << 0)
+        static let flowControlled = UDPInstanceFlags(rawValue: 1 << 1)
+        static let outputPending = UDPInstanceFlags(rawValue: 1 << 2)
+        static let partialChecksumOffload = UDPInstanceFlags(rawValue: 1 << 3)
+        static let noChecksum = UDPInstanceFlags(rawValue: 1 << 4)
+        static let noMetadata = UDPInstanceFlags(rawValue: 1 << 5)
+        static let ignoreInboundChecksum = UDPInstanceFlags(rawValue: 1 << 6)
+        static let upperTransportIsQUIC = UDPInstanceFlags(rawValue: 1 << 7)
+        static let fullChecksumOffload = UDPInstanceFlags(rawValue: 1 << 8)
+        static let reportedReceiveError = UDPInstanceFlags(rawValue: 1 << 9)
+        static let gotPathAttributes = UDPInstanceFlags(rawValue: 1 << 10)
+    }
 
-        var udpInstanceIndex: NetworkStateIndex? = nil
+    struct UDPInstance: ~Copyable, OneToOneDatagramProtocol {
+
+        typealias UpperProtocol = BaseInboundDatagramLinkage
+        typealias LowerProtocol = BaseOutboundDatagramLinkage
+
+        var upper = UpperProtocol()
+        var lower = LowerProtocol()
 
         private(set) var context: NetworkContext
-        init(context: NetworkContext) { self.context = context }
+        init(context: NetworkContext) {
+            self.init(context: context, in: &context.eventContext)
+        }
 
-        private(set) var reference: ProtocolInstanceReference = .init()
+        init(context: NetworkContext, in eventContext: inout NetworkContext.EventContext) {
+            self.context = context
+            self.identifier = InstanceIdentifier(
+                eventManager: &self.eventManager,
+                in: &eventContext
+            )
+        }
+
+        var identifier: InstanceIdentifier
 
         var log = NetworkLoggerState()
 
         var eventManager = ProtocolEventManager()
 
-        // Only called by newProtocolInstance()
-        fileprivate static func registerNewUDP(on context: NetworkContext) -> ProtocolInstanceReference {
-            let udp = UDPInstance(context: context)
-            let registeredIndex = context.registerUDPInstance(udp)
-            context.udpInstances[registeredIndex].udpInstanceIndex = registeredIndex
-            context.udpInstances[registeredIndex].reference = ProtocolInstanceReference(
-                udp: &context.udpInstances[registeredIndex]
-            )
-            return context.udpInstances[registeredIndex].reference
-        }
-
         var passthroughEvents = true
+
+        enum UDPStats {
+            case inboundPackets
+            case outboundPackets
+            case headerDrops
+            case badlength
+            case badChecksum
+            case softwareChecksumReceive
+            case softwareChecksumSend
+            case addNetControlProtocolBytesReceived
+            case addNetControlProtocolPacketsReceived
+            case addNetControlProtocolBytesSent
+            case clear
+        }
 
         var ipv4Local: IPv4Address = IPv4Address.any
         var ipv4Remote: IPv4Address = IPv4Address.any
@@ -118,25 +157,11 @@ public struct UDPProtocol: NetworkProtocol {
 
         var serviceClass = Parameters.ServiceClass.bestEffort
         var maximumDatagramSize: Int = 0
-
-        struct Flags: OptionSet {
-            init(rawValue: Self.RawValue) {
-                self.rawValue = rawValue
-            }
-            var rawValue: UInt16
-            static let isIPv4 = Flags(rawValue: 1 << 0)
-            static let flowControlled = Flags(rawValue: 1 << 1)
-            static let outputPending = Flags(rawValue: 1 << 2)
-            static let partialChecksumOffload = Flags(rawValue: 1 << 3)
-            static let noChecksum = Flags(rawValue: 1 << 4)
-            static let noMetadata = Flags(rawValue: 1 << 5)
-            static let ignoreInboundChecksum = Flags(rawValue: 1 << 6)
-            static let upperTransportIsQUIC = Flags(rawValue: 1 << 7)
-            static let fullChecksumOffload = Flags(rawValue: 1 << 8)
-            static let reportedReceiveError = Flags(rawValue: 1 << 9)
-            static let gotPathAttributes = Flags(rawValue: 1 << 10)
+        var isIPv4: Bool {
+            flags.contains(.isIPv4)
         }
-        var flags: Flags = Flags()
+
+        var flags = UDPInstanceFlags()
 
         var gotPathAttributes: Bool {
             get { flags.contains(.gotPathAttributes) }
@@ -149,6 +174,13 @@ public struct UDPProtocol: NetworkProtocol {
             self.maximumDatagramSize = path.maximumPacketSize
             if self.maximumDatagramSize > UDPProtocol.headerLength {
                 self.maximumDatagramSize -= UDPProtocol.headerLength
+            }
+            let udpChecksumOffload: UInt32 = path.hardwareChecksumFlags
+            if isIPv4 && ((udpChecksumOffload & InterfaceChecksumFlags.udpIPv4.rawValue) != 0)
+                || !isIPv4 && ((udpChecksumOffload & InterfaceChecksumFlags.udpIPv6.rawValue) != 0)
+            {
+                self.flags.insert(.fullChecksumOffload)
+                self.flags.remove(.partialChecksumOffload)
             }
         }
 
@@ -199,6 +231,21 @@ public struct UDPProtocol: NetworkProtocol {
                 if udpOptions.ignoreInboundChecksum {
                     self.flags.insert(.ignoreInboundChecksum)
                 }
+                if udpOptions.fullChecksumOffload {
+                    self.flags.insert(.fullChecksumOffload)
+                }
+                #if !NETWORK_EMBEDDED
+                if let transport = parameters.defaultStack.transport {
+                    if transport.options == udpOptions, udpOptions.useQUICStats {
+                        self.flags.insert(.upperTransportIsQUIC)
+                    } else if let quicOptions = transport.options,
+                        quicOptions.matches(identifier: QUICStreamProtocol.identifier)
+                            || quicOptions.matches(identifier: QUICConnectionProtocol.identifier)
+                    {
+                        self.flags.insert(.upperTransportIsQUIC)
+                    }
+                }
+                #endif
             }
         }
 
@@ -206,11 +253,12 @@ public struct UDPProtocol: NetworkProtocol {
             17  // IPPROTO_UDP
         }
 
+        @_optimize(speed)
         func pseudoHeaderChecksum(inboundChecksum: UInt16?, length: Int) -> UInt16 {
             let inbound = (inboundChecksum != nil)
             let existingChecksum: UInt16 = inboundChecksum ?? 0
             var checksumValue: UInt16 = 0
-            if self.flags.contains(.isIPv4) {
+            if isIPv4 {
                 checksumValue = Checksum.ipv4PseudoHeader(
                     source: inbound ? ipv4Remote : ipv4Local,
                     dest: inbound ? ipv4Local : ipv4Remote,
@@ -252,23 +300,34 @@ public struct UDPProtocol: NetworkProtocol {
             }
         }
 
-        mutating func receiveDatagrams(maximumDatagramCount: Int) throws(NetworkError) -> FrameArray? {
+        mutating func receiveDatagrams(
+            maximumDatagramCount: Int,
+            in eventContext: inout NetworkContext.EventContext
+        ) throws(NetworkError) -> FrameArray? {
             repeat {
-                guard var frameArray = try invokeReceiveDatagrams(maximumDatagramCount: maximumDatagramCount),
+                guard
+                    var frameArray = try invokeReceiveDatagrams(
+                        maximumDatagramCount: maximumDatagramCount,
+                        in: &eventContext
+                    ),
                     frameArray.count > 0
                 else {
                     return nil
                 }
 
+                var totalReceivedBytes: Int = 0
+                var totalReceivedPackets: Int = 0
                 frameArray.iterateMutableFrames { frame in
                     guard frame.isValid else {
                         log.info("UDP frame is no longer valid")
                         frame.finalize(success: false)
+                        recordStatsEvent(stat: .clear)
                         return .removeFrameAndContinue
                     }
 
                     let frameLength = frame.unclaimedLength
 
+                    recordStatsEvent(stat: .inboundPackets)
                     var length: UInt16 = 0
                     var checksum: UInt16 = 0
                     let result = Deserializer.deserialize(&frame, claim: false) { read throws(DeserializationError) in
@@ -280,7 +339,7 @@ public struct UDPProtocol: NetworkProtocol {
 
                     guard result.isValid else {
                         log.info("Failed to parse UDP header: \(result)")
-
+                        recordStatsEvent(stat: .headerDrops)
                         // Keep processing other frames even if some are invalid.
                         frame.finalize(success: false)
                         return .removeFrameAndContinue
@@ -288,12 +347,14 @@ public struct UDPProtocol: NetworkProtocol {
 
                     guard length <= frameLength else {
                         log.error("Received length \(length) > \(frameLength)")
+                        recordStatsEvent(stat: .badlength)
                         frame.finalize(success: false)
                         return .removeFrameAndContinue
                     }
 
-                    guard self.flags.contains(.isIPv4) || checksum != 0 else {
+                    guard isIPv4 || checksum != 0 else {
                         log.error("Received an IPv6 packet with zero checksum")
+                        recordStatsEvent(stat: .badChecksum)
                         frame.finalize(success: false)
                         return .removeFrameAndContinue
                     }
@@ -303,6 +364,7 @@ public struct UDPProtocol: NetworkProtocol {
                             frame.finalize(success: false)
                             return .removeFrameAndContinue
                         }
+                        recordStatsEvent(stat: .softwareChecksumReceive, value: frame.unclaimedLength)
                     }
 
                     #if !NETWORK_EMBEDDED
@@ -324,9 +386,13 @@ public struct UDPProtocol: NetworkProtocol {
                     }
 
                     self.receiveByteCount += (frameLength - UDPProtocol.headerLength)
+                    totalReceivedBytes += frameLength
+                    totalReceivedPackets += 1
                     return .continueIterating
                 }
 
+                recordStatsEvent(stat: .addNetControlProtocolBytesReceived, value: totalReceivedBytes)
+                recordStatsEvent(stat: .addNetControlProtocolPacketsReceived, value: totalReceivedPackets)
                 guard !frameArray.isEmpty else {
                     log.error("Dropped inbound packets, checking for more")
                     continue
@@ -342,9 +408,29 @@ public struct UDPProtocol: NetworkProtocol {
             return value + UDPProtocol.headerLength
         }
 
+        mutating func handleNetworkProtocolEvent(
+            _ event: NetworkProtocolEvent,
+            in eventContext: inout NetworkContext.EventContext
+        ) -> HandleNetworkEventResult {
+            guard let controlled = event.flowControlState else {
+                return .unconsumed
+            }
+            if controlled {
+                self.flags.insert(.flowControlled)
+            } else {
+                self.flags.remove(.flowControlled)
+                if self.flags.contains(.outputPending) {
+                    self.flags.remove(.outputPending)
+                    deliverOutboundRoomAvailableEvent(in: &eventContext)
+                }
+            }
+            return .consumed
+        }
+
         mutating func getDatagramsToSend(
             maximumDatagramCount: Int,
-            minimumDatagramSize: Int
+            minimumDatagramSize: Int,
+            in eventContext: inout NetworkContext.EventContext
         ) throws(NetworkError) -> FrameArray? {
             if self.flags.contains(.flowControlled) {
                 // Wait until UDP flow is allowed
@@ -354,7 +440,8 @@ public struct UDPProtocol: NetworkProtocol {
 
             var outputFrames = try invokeGetDatagramsToSend(
                 maximumDatagramCount: maximumDatagramCount,
-                minimumDatagramSize: incrementByUDPHeaderLength(minimumDatagramSize)
+                minimumDatagramSize: incrementByUDPHeaderLength(minimumDatagramSize),
+                in: &eventContext
             )
             outputFrames?.iterateMutableFrames { frame in
                 _ = frame.claim(fromStart: UDPProtocol.headerLength)
@@ -364,8 +451,12 @@ public struct UDPProtocol: NetworkProtocol {
             return outputFrames
         }
 
-        mutating func sendDatagrams(_ datagrams: consuming FrameArray) throws(NetworkError) {
+        mutating func sendDatagrams(
+            _ datagrams: consuming FrameArray,
+            in eventContext: inout NetworkContext.EventContext
+        ) throws(NetworkError) {
             datagrams.iterateMutableFrames { frame in
+                recordStatsEvent(stat: .outboundPackets)
                 guard frame.unclaim(fromStart: UDPProtocol.headerLength) else {
                     frame.finalize(success: false)
                     return .removeFrameAndContinue
@@ -376,6 +467,9 @@ public struct UDPProtocol: NetworkProtocol {
                     try write.uint16NetworkByteOrder(localPort)
                     try write.uint16NetworkByteOrder(remotePort)
                     try write.uint16NetworkByteOrder(UInt16(length))
+                    if isIPv4 && self.flags.contains(.noChecksum) {
+                        try write.uint16(0)
+                    }
                 }
 
                 guard result.isValid else {
@@ -388,7 +482,7 @@ public struct UDPProtocol: NetworkProtocol {
                     frame.serviceClass = self.serviceClass
                 }
 
-                if !self.flags.contains(.isIPv4) || !self.flags.contains(.noChecksum) {
+                if !isIPv4 || !self.flags.contains(.noChecksum) {
                     // Always insert pseudo header checksum
                     let checksumValue = pseudoHeaderChecksum(inboundChecksum: nil, length: length)
 
@@ -404,33 +498,69 @@ public struct UDPProtocol: NetworkProtocol {
                         return .removeFrameAndContinue
                     }
 
-                    let finalizedChecksum = false
                     if self.flags.contains(.fullChecksumOffload) {
-                        // TODO: Checksum offload
-                    } else if self.flags.contains(.partialChecksumOffload) {
-                        // TODO: Checksum offload
+                        let csumFlags: ChecksumFlags =
+                            isIPv4
+                            ? [.udpIPv4, .zeroInvert]
+                            : [.udpIPv6, .zeroInvert]
+                        frame.checksumOffloadFlags |= csumFlags.rawValue
                     }
 
-                    if !finalizedChecksum {
-                        do throws(ChecksumError) {
-                            try frame.finalizeIPChecksum(checksumOffset: checksumOffset, zeroInvert: true)
-                        } catch {
-                            log.error("Failed to finalize UDP checksum")
-                            frame.finalize(success: false)
-                            return .removeFrameAndContinue
+                    if !self.flags.contains(.fullChecksumOffload) {
+                        var checksumOffloadDisabled = !self.flags.contains(.partialChecksumOffload)
+                        if !checksumOffloadDisabled {
+                            let csumStart = UInt16(isIPv4 ? IPProtocol.ipv4HeaderLength : IPProtocol.ipv6HeaderLength)
+                            let csumWrite = csumStart + UInt16(checksumOffset)
+                            let csumFlags: ChecksumFlags = [.partial, .zeroInvert]
+                            if !frame.setInternetChecksum(
+                                flags: csumFlags,
+                                startOffset: csumStart,
+                                checksumOffset: csumWrite
+                            ) {
+                                checksumOffloadDisabled = true
+                            }
+                        }
+
+                        if checksumOffloadDisabled {
+                            do throws(ChecksumError) {
+                                try frame.finalizeIPChecksum(checksumOffset: checksumOffset, zeroInvert: true)
+                                recordStatsEvent(stat: .softwareChecksumSend, value: frame.unclaimedLength)
+                            } catch {
+                                log.error("Failed to finalize UDP checksum")
+                                recordStatsEvent(stat: .clear)
+                                frame.finalize(success: false)
+                                return .removeFrameAndContinue
+                            }
                         }
                     }
                 }
+                transmitByteCount += length - UDPProtocol.headerLength
+                recordStatsEvent(stat: .addNetControlProtocolBytesSent, value: frame.unclaimedLength)
 
                 return .continueIterating
             }
 
-            return try invokeSendDatagrams(datagrams)
+            return try invokeSendDatagrams(datagrams, in: &eventContext)
         }
 
         #if !NETWORK_EMBEDDED
         var metadata: AbstractProtocolMetadata? { nil }
         #endif
+
+        func updateDataTransferSnapshot(_ snapshot: inout DataTransferSnapshot) {
+            snapshot.receivedTransportByteCount = UInt64(receiveByteCount)
+            snapshot.sentTransportByteCount = UInt64(transmitByteCount)
+        }
+
+        mutating func handleDisconnectedEvent(
+            error: NetworkError?,
+            for instance: InstanceIdentifier,
+            in eventContext: inout NetworkContext.EventContext
+        ) {
+            recordStatsEvent(stat: .clear)
+        }
+
+        mutating func recordStatsEvent(stat: UDPStats, value: Int? = nil) {}
     }
 
     public init() {}
@@ -441,10 +571,6 @@ public struct UDPProtocol: NetworkProtocol {
     }
     public func newPerProtocolMetadata() -> UDPMetadata? { UDPMetadata() }
 
-    public func newProtocolInstance(context: NetworkContext) -> ProtocolInstanceReference? {
-        UDPInstance.registerNewUDP(on: context)
-    }
-
     static public let identifier = ProtocolIdentifier(name: "udp", level: .transport, mapping: .oneToOne)
 
     #if !NETWORK_PRIVATE
@@ -452,10 +578,6 @@ public struct UDPProtocol: NetworkProtocol {
     #endif
 
     static public func options() -> ProtocolOptions<UDPProtocol> { UDPProtocol.definition.protocolOptions() }
-
-    static public func instance(context: NetworkContext) -> ProtocolInstanceReference {
-        UDPProtocol().newProtocolInstance(context: context)!
-    }
 }
 
 @available(Network 0.1.0, *)
@@ -463,10 +585,12 @@ extension ProtocolOptions<UDPProtocol> {
     public var preferNoChecksum: Bool {
         get { perProtocolOptions!.contains(.preferNoChecksum) }
         set {
-            if newValue {
-                perProtocolOptions!.insert(.preferNoChecksum)
-            } else {
-                perProtocolOptions!.remove(.preferNoChecksum)
+            modifyPerProtocolOptions { udpOptions in
+                if newValue {
+                    udpOptions.insert(.preferNoChecksum)
+                } else {
+                    udpOptions.remove(.preferNoChecksum)
+                }
             }
         }
     }
@@ -474,10 +598,12 @@ extension ProtocolOptions<UDPProtocol> {
     public var noMetadata: Bool {
         get { perProtocolOptions!.contains(.noMetadata) }
         set {
-            if newValue {
-                perProtocolOptions!.insert(.noMetadata)
-            } else {
-                perProtocolOptions!.remove(.noMetadata)
+            modifyPerProtocolOptions { udpOptions in
+                if newValue {
+                    udpOptions.insert(.noMetadata)
+                } else {
+                    udpOptions.remove(.noMetadata)
+                }
             }
         }
     }
@@ -485,10 +611,12 @@ extension ProtocolOptions<UDPProtocol> {
     public var ignoreInboundChecksum: Bool {
         get { perProtocolOptions!.contains(.ignoreInboundChecksum) }
         set {
-            if newValue {
-                perProtocolOptions!.insert(.ignoreInboundChecksum)
-            } else {
-                perProtocolOptions!.remove(.ignoreInboundChecksum)
+            modifyPerProtocolOptions { udpOptions in
+                if newValue {
+                    udpOptions.insert(.ignoreInboundChecksum)
+                } else {
+                    udpOptions.remove(.ignoreInboundChecksum)
+                }
             }
         }
     }
@@ -496,10 +624,25 @@ extension ProtocolOptions<UDPProtocol> {
     public var useQUICStats: Bool {
         get { perProtocolOptions!.contains(.useQUICStats) }
         set {
-            if newValue {
-                perProtocolOptions!.insert(.useQUICStats)
-            } else {
-                perProtocolOptions!.remove(.useQUICStats)
+            modifyPerProtocolOptions { udpOptions in
+                if newValue {
+                    udpOptions.insert(.useQUICStats)
+                } else {
+                    udpOptions.remove(.useQUICStats)
+                }
+            }
+        }
+    }
+
+    public var fullChecksumOffload: Bool {
+        get { perProtocolOptions!.contains(.fullChecksumOffload) }
+        set {
+            modifyPerProtocolOptions { udpOptions in
+                if newValue {
+                    udpOptions.insert(.fullChecksumOffload)
+                } else {
+                    udpOptions.remove(.fullChecksumOffload)
+                }
             }
         }
     }

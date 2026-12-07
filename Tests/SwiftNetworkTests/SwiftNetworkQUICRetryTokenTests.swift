@@ -14,12 +14,16 @@
 
 import XCTest
 
-#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux))
+#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux) || os(Android))
 
 #if canImport(SwiftNetwork)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import SwiftNetwork
 #elseif canImport(Network)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
+#endif
+
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
 #endif
 
 #if IMPORT_SWIFTTLS
@@ -39,6 +43,12 @@ import Crypto
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -50,33 +60,35 @@ internal import os
 final class SwiftNetworkQUICRetryTokenTests: NetTestCase {
     func testQUICInternalServerForceRetryDuringInitial() throws {
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.retry = true
-        serverOptions.connectionOptions.sourceConnectionID = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        serverOptions.modifyConnectionOptions { $0.retry = true }
+        serverOptions.modifyConnectionOptions {
+            $0.sourceConnectionID = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        }
 
         QUICTestHarness().runQUICTest(
             serverOptions: serverOptions,
             afterHandshake: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate tokens")
-                harness.context.async {
+                harness.onContext {
                     XCTAssertNotNil(
                         harness.state?.clientInstance.initialToken,
                         "Client should have an initial retry token"
                     )
-                    XCTAssertNotNil(
+                    // The server's token was reset after verifying the client token.
+                    XCTAssertNil(
                         harness.state?.serverInstance.initialToken,
-                        "Server should have an initial retry token"
+                        "Server must discard the retry token once validated, so it is never sent in an INITIAL"
                     )
-                    expectation.fulfill()
                 }
-                self.wait(for: [expectation], timeout: 5.0)
             }
         )
     }
 
     func testQUICInternalServerForceRetryDuringInitialWithGiantALPNList() throws {
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.retry = true
-        serverOptions.connectionOptions.sourceConnectionID = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        serverOptions.modifyConnectionOptions { $0.retry = true }
+        serverOptions.modifyConnectionOptions {
+            $0.sourceConnectionID = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        }
 
         var alpnList = ["network_test"]
         for i in 0..<100 {
@@ -86,25 +98,23 @@ final class SwiftNetworkQUICRetryTokenTests: NetTestCase {
         let clientOptions = QUICProtocol.options()
         var tlsOptions = clientOptions.tlsOptions
         tlsOptions.applicationProtocols = alpnList
-        clientOptions.tlsOptions = tlsOptions
+        clientOptions.modifyTLSOptions { $0 = tlsOptions }
 
         QUICTestHarness().runQUICTest(
             clientOptions: clientOptions,
             serverOptions: serverOptions,
             afterHandshake: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate tokens")
-                harness.context.async {
+                harness.onContext {
                     XCTAssertNotNil(
                         harness.state?.clientInstance.initialToken,
                         "Client should have an initial retry token"
                     )
-                    XCTAssertNotNil(
+                    // The server's token was reset after verifying the client token.
+                    XCTAssertNil(
                         harness.state?.serverInstance.initialToken,
-                        "Server should have an initial retry token"
+                        "Server must discard the retry token once validated, so it is never sent in an INITIAL"
                     )
-                    expectation.fulfill()
                 }
-                self.wait(for: [expectation], timeout: 5.0)
             }
         )
     }
@@ -112,26 +122,26 @@ final class SwiftNetworkQUICRetryTokenTests: NetTestCase {
     func testQUICInternalClientForceRetryDuringInitialFollowedByDataExchange() throws {
         let dataBlock: [UInt8] = Array("Hello World!".utf8)
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.retry = true
-        serverOptions.connectionOptions.sourceConnectionID = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        serverOptions.modifyConnectionOptions { $0.retry = true }
+        serverOptions.modifyConnectionOptions {
+            $0.sourceConnectionID = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        }
 
         QUICTestHarness().runQUICTest(
             dataBlock: dataBlock,
             serverOptions: serverOptions,
             afterHandshake: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate tokens")
-                harness.context.async {
+                harness.onContext {
                     XCTAssertNotNil(
                         harness.state?.clientInstance.initialToken,
                         "Client should have an initial retry token"
                     )
-                    XCTAssertNotNil(
+                    // The server's token was reset after verifying the client token.
+                    XCTAssertNil(
                         harness.state?.serverInstance.initialToken,
-                        "Server should have an initial retry token"
+                        "Server must discard the retry token once validated, so it is never sent in an INITIAL"
                     )
-                    expectation.fulfill()
                 }
-                self.wait(for: [expectation], timeout: 5.0)
             }
         )
     }

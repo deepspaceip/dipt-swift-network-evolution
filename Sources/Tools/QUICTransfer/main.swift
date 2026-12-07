@@ -13,11 +13,20 @@
 //===----------------------------------------------------------------------===//
 
 @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetwork
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
+#endif
 @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkBenchmarks
 import Dispatch
 
 #if canImport(Glibc)
 import Glibc
+internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
 internal import Logging
 #elseif canImport(os)
 internal import os
@@ -39,8 +48,6 @@ final class QUICTransfer {
     // 169.254.225.163
     let remoteIPv4Address: [UInt8] = [0xa9, 0xfe, 0xe1, 0xa3]
 
-    let dataBenchmarkUtility = DataBenchmarkUtility()
-    let quicBenchmakrUtility = QUICBenchmarkUtility()
     let NSEC_PER_MSEC = UInt64(Duration.milliseconds(1) / Duration.nanoseconds(1))
     var serverSigningKey = P256.Signing.PrivateKey()
 
@@ -49,17 +56,17 @@ final class QUICTransfer {
         loggingHandle: LoggingHandle,
         group: DispatchGroup,
         sendSize: Int,
-        linkDelay: NetworkDuration = .zero
+        linkDelay: NetworkDuration = .zero,
+        quicOnly: Bool = false
     ) -> Double {
         let ipv4Client = Endpoint(address: IPv4Address(localIPv4Address)!, port: 1234)
         let ipv4Server = Endpoint(address: IPv4Address(remoteIPv4Address)!, port: 2345)
-        var clientStream: StreamUpperHarness? = nil
-        var clientInput: NewStreamFlowHarness? = nil
-        var serverInput: NewStreamFlowHarness? = nil
+        var clientStream: StreamUpperHarness<TestStreamLinkageFamily>? = nil
+        var clientInput: NewStreamFlowHarness<TestStreamLinkageFamily>? = nil
+        var serverInput: NewStreamFlowHarness<TestStreamLinkageFamily>? = nil
         // Create a random payload to send back and forth
         var payload = [UInt8](repeating: 0, count: sendSize)
         payload = (0..<sendSize).map { _ in UInt8.random(in: 0...255) }
-        var index = 0
         print("Running QUIC transfer, transferring \(iterations) packet\(iterations > 1 ? "s" : "")")
         let timestart = DispatchTime.now().uptimeNanoseconds
 
@@ -74,22 +81,29 @@ final class QUICTransfer {
         serverParameters.context = context
 
         context.activate()
+        // The storage owns the protocol instances and hands back the linkages used to wire the
+        // stack together.
+        let storage = TestNetworkProtocolStorage(context: context)
         context.async {
             // Client
-            let clientIP = IPProtocol.instance(context: clientParameters.context)
+            let (clientIPUpper, clientIPLower) = storage.createTestIPInstance()
             let clientIPOptions = IPProtocol.options()
             clientIPOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 3)
-            clientIPOptions.setProtocolInstance(clientIP)
-            clientParameters.defaultStack.internet = .ip(clientIPOptions)
+            clientIPOptions.setProtocolInstance(clientIPLower.identifier)
+            if !quicOnly {
+                clientParameters.defaultStack.internet = .ip(clientIPOptions)
+            }
 
-            let clientUDP = UDPProtocol.instance(context: context)
+            let (clientUDPUpper, clientUDPLower) = storage.createTestUDPInstance()
             let clientUDPOptions = UDPProtocol.options()
             clientUDPOptions.noMetadata = true
             clientUDPOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 2)
-            clientUDPOptions.setProtocolInstance(clientUDP)
-            clientParameters.defaultStack.transport = .udp(clientUDPOptions)
+            clientUDPOptions.setProtocolInstance(clientUDPLower.identifier)
+            if !quicOnly {
+                clientParameters.defaultStack.transport = .udp(clientUDPOptions)
+            }
 
-            let clientQUIC = QUICProtocol.instance(context: context)
+            var (clientQUICStreamListener, _, clientQUICMultipath) = storage.createTestQUICInstance()
             var clientTLSOptions = SwiftTLSProtocol.Options()
             clientTLSOptions.applicationProtocols = ["network_test"]
             clientTLSOptions.serverName = "quic-test.local"
@@ -97,63 +111,95 @@ final class QUICTransfer {
                 [UInt8](self.serverSigningKey.publicKey.derRepresentation)
             ]
             let clientQUICOptions = QUICStreamProtocol.options()
-            clientQUICOptions.tlsOptions = clientTLSOptions
+            clientQUICOptions.modifyTLSOptions { $0 = clientTLSOptions }
             clientQUICOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 1)
-            clientQUICOptions.setProtocolInstance(clientQUIC)
-            clientParameters.defaultStack.prepend(applicationProtocol: .quic(clientQUICOptions))
+            clientQUICOptions.setProtocolInstance(clientQUICStreamListener.identifier)
+            if !quicOnly {
+                clientParameters.defaultStack.prepend(applicationProtocol: .quic(clientQUICOptions))
+            } else {
+                clientParameters.defaultStack.transport = .quic(clientQUICOptions)
+            }
 
-            let clientOutput = BridgeDatagramProtocol.instance(context: clientParameters.context)
+            let clientOutput = storage.createTestBridgeDatagramInstance()
             let bridgeOptions = BridgeDatagramProtocol.options()
             bridgeOptions.linkDelay = linkDelay
-            bridgeOptions.setProtocolInstance(clientOutput)
+            bridgeOptions.setProtocolInstance(clientOutput.identifier)
             clientParameters.defaultStack.link = .custom(bridgeOptions)
 
-            let clientListenerLinkage = StreamListenerLinkage(reference: clientQUIC)
-            clientInput = NewStreamFlowHarness(
+            let (clientInputInstance, clientInputLinkage) = storage.createNewStreamFlowHarness(
                 identifier: "Client",
                 local: ipv4Client,
                 remote: ipv4Server,
                 parameters: clientParameters,
                 path: path,
-                context: context,
-                listenerProtocol: clientListenerLinkage
+                context: context
             )
+            clientInput = clientInputInstance
 
-            clientStream = StreamUpperHarness(
+            let (clientStreamInstance, clientStreamLinkage) = storage.createStreamUpperHarness(
                 identifier: "C1",
                 local: ipv4Client,
                 remote: ipv4Server,
                 parameters: clientParameters,
                 path: path,
-                context: context,
-                listenerProtocol: clientListenerLinkage
+                context: context
             )
+            clientStream = clientStreamInstance
             guard let clientInput else {
                 group.leave()
                 return
             }
             do {
-                try clientQUIC.attachLowerDatagramProtocolForNewPath(
-                    clientUDP,
+                // Attach the application layers to QUIC. `clientInput` observes inbound flows,
+                // and `clientStream` is the outbound stream this tool writes on.
+                try clientInputLinkage.invokeAttachLowerProtocol(
+                    clientQUICStreamListener,
                     remote: ipv4Server,
                     local: ipv4Client,
                     parameters: clientParameters,
                     path: path
                 )
-                try clientUDP.attachLowerDatagramProtocol(
-                    clientIP,
+                try clientQUICStreamListener.invokeAttachUpperProtocolToNewFlow(
+                    clientStreamLinkage,
                     remote: ipv4Server,
                     local: ipv4Client,
                     parameters: clientParameters,
                     path: path
                 )
-                try clientIP.attachLowerDatagramProtocol(
-                    clientOutput,
-                    remote: ipv4Server,
-                    local: ipv4Client,
-                    parameters: clientParameters,
-                    path: path
-                )
+
+                if !quicOnly {
+                    // Use QUIC -> UDP -> IP -> BridgeProtocol
+                    try clientQUICMultipath.invokeAttachLowerProtocolForNewPath(
+                        clientUDPLower,
+                        remote: ipv4Server,
+                        local: ipv4Client,
+                        parameters: clientParameters,
+                        path: path
+                    )
+                    try clientUDPUpper.invokeAttachLowerProtocol(
+                        clientIPLower,
+                        remote: ipv4Server,
+                        local: ipv4Client,
+                        parameters: clientParameters,
+                        path: path
+                    )
+                    try clientIPUpper.invokeAttachLowerProtocol(
+                        clientOutput,
+                        remote: ipv4Server,
+                        local: ipv4Client,
+                        parameters: clientParameters,
+                        path: path
+                    )
+                } else {
+                    // Use only QUIC -> Bridge Protocol
+                    try clientQUICMultipath.invokeAttachLowerProtocolForNewPath(
+                        clientOutput,
+                        remote: ipv4Server,
+                        local: ipv4Client,
+                        parameters: clientParameters,
+                        path: path
+                    )
+                }
             } catch {
                 loggingHandle.log("Failed to attach client IP to lower protocol")
                 group.leave()
@@ -161,75 +207,102 @@ final class QUICTransfer {
             }
             // Server
             let serverPath = PathProperties(parameters: serverParameters)
-            let serverIP = IPProtocol.instance(context: context)
+            let (serverIPUpper, serverIPLower) = storage.createTestIPInstance()
             let serverIPOptions = IPProtocol.options()
             serverIPOptions.setLogID(prefix: "L", parent: "1", protocolLogIDNumber: 3)
-            clientIPOptions.setProtocolInstance(serverIP)
-            serverParameters.defaultStack.internet = .ip(serverIPOptions)
+            serverIPOptions.setProtocolInstance(serverIPLower.identifier)
+            if !quicOnly {
+                serverParameters.defaultStack.internet = .ip(serverIPOptions)
+            }
 
-            let serverUDP = UDPProtocol.instance(context: context)
+            let (serverUDPUpper, serverUDPLower) = storage.createTestUDPInstance()
             let serverUDPOptions = UDPProtocol.options()
             serverUDPOptions.noMetadata = true
             serverUDPOptions.setLogID(prefix: "L", parent: "1", protocolLogIDNumber: 2)
-            serverUDPOptions.setProtocolInstance(serverUDP)
-            serverParameters.defaultStack.transport = .udp(serverUDPOptions)
+            serverUDPOptions.setProtocolInstance(serverUDPLower.identifier)
+            if !quicOnly {
+                serverParameters.defaultStack.transport = .udp(serverUDPOptions)
+            }
 
-            let serverQUIC = QUICProtocol.instance(context: context)
+            var (serverQUICStreamListener, _, serverQUICMultipath) = storage.createTestQUICInstance()
             var serverTLSOptions = SwiftTLSProtocol.Options()
             serverTLSOptions.applicationProtocols = ["network_test"]
             serverTLSOptions.serverName = "quic-test.local"
             serverTLSOptions.rawPrivateKey = [UInt8](self.serverSigningKey.rawRepresentation)
 
             let serverQUICOptions = QUICStreamProtocol.options()
-            serverQUICOptions.tlsOptions = serverTLSOptions
+            serverQUICOptions.modifyTLSOptions { $0 = serverTLSOptions }
             serverQUICOptions.setLogID(prefix: "L", parent: "1", protocolLogIDNumber: 1)
-            serverQUICOptions.setProtocolInstance(serverQUIC)
-            serverParameters.defaultStack.prepend(applicationProtocol: .quic(serverQUICOptions))
+            serverQUICOptions.setProtocolInstance(serverQUICStreamListener.identifier)
+            if !quicOnly {
+                serverParameters.defaultStack.prepend(applicationProtocol: .quic(serverQUICOptions))
+            } else {
+                serverParameters.defaultStack.transport = .quic(serverQUICOptions)
+            }
 
-            let serverOutput = BridgeDatagramProtocol.instance(context: context)
+            let serverOutput = storage.createTestBridgeDatagramInstance()
             let serverBridgeOptions = BridgeDatagramProtocol.options()
             serverBridgeOptions.linkDelay = linkDelay
-            serverBridgeOptions.setProtocolInstance(serverOutput)
+            serverBridgeOptions.setProtocolInstance(serverOutput.identifier)
             serverParameters.defaultStack.link = .custom(serverBridgeOptions)
 
-            let serverListenerLinkage = StreamListenerLinkage(reference: serverQUIC)
-            serverInput = NewStreamFlowHarness(
+            let (serverInputInstance, serverInputLinkage) = storage.createNewStreamFlowHarness(
                 identifier: "Server",
                 local: ipv4Server,
                 remote: ipv4Client,
                 parameters: serverParameters,
                 path: serverPath,
-                context: serverParameters.context,
-                listenerProtocol: serverListenerLinkage
+                context: context
             )
+            serverInput = serverInputInstance
 
             guard let serverInput else {
                 group.leave()
                 return
             }
             do {
-                try serverQUIC.attachLowerDatagramProtocolForNewPath(
-                    serverUDP,
+                // Attach from the upper linkage so both directions are bound.
+                try serverInputLinkage.invokeAttachLowerProtocol(
+                    serverQUICStreamListener,
                     remote: ipv4Client,
                     local: ipv4Server,
                     parameters: serverParameters,
                     path: serverPath
                 )
 
-                try serverUDP.attachLowerDatagramProtocol(
-                    serverIP,
-                    remote: ipv4Client,
-                    local: ipv4Server,
-                    parameters: clientParameters,
-                    path: path
-                )
-                try serverIP.attachLowerDatagramProtocol(
-                    serverOutput,
-                    remote: ipv4Client,
-                    local: ipv4Server,
-                    parameters: serverParameters,
-                    path: serverPath
-                )
+                if !quicOnly {
+                    // Use QUIC -> UDP -> IP -> BridgeProtocol
+                    try serverQUICMultipath.invokeAttachLowerProtocolForNewPath(
+                        serverUDPLower,
+                        remote: ipv4Client,
+                        local: ipv4Server,
+                        parameters: serverParameters,
+                        path: serverPath
+                    )
+                    try serverUDPUpper.invokeAttachLowerProtocol(
+                        serverIPLower,
+                        remote: ipv4Client,
+                        local: ipv4Server,
+                        parameters: serverParameters,
+                        path: serverPath
+                    )
+                    try serverIPUpper.invokeAttachLowerProtocol(
+                        serverOutput,
+                        remote: ipv4Client,
+                        local: ipv4Server,
+                        parameters: serverParameters,
+                        path: serverPath
+                    )
+                } else {
+                    // Use only QUIC -> Bridge Protocol
+                    try serverQUICMultipath.invokeAttachLowerProtocolForNewPath(
+                        serverOutput,
+                        remote: ipv4Client,
+                        local: ipv4Server,
+                        parameters: serverParameters,
+                        path: serverPath
+                    )
+                }
             } catch {
                 loggingHandle.log("Failed to attach server IP to lower protocol")
                 group.leave()
@@ -246,55 +319,70 @@ final class QUICTransfer {
         guard let serverInput, let clientInput, let clientStream else {
             return 0
         }
-        var serverStream: StreamUpperHarness?
+        var serverStream: StreamUpperHarness<TestStreamLinkageFamily>?
 
+        var writeIndex = 0
+        var writeSucceeded = true
         var totalReadSize = 0
-        while index < iterations {
-            group.enter()
-            context.async {
-                guard clientStream.write(payload) else {
-                    loggingHandle.log("Client failed to write at iteration: \(index)")
-                    group.leave()
-                    return
-                }
-                if serverStream == nil {
-                    group.enter()
-                    serverInput.waitForNewFlow {
-                        loggingHandle.log("Server got new inbound flow")
-                        serverStream = serverInput.upperHarnesses.last
-                        group.leave()
-                    }
-                }
-                group.leave()
-            }
-            group.wait()
+        let totalExpectedSize = iterations * payload.count
+        let doneSemaphore = DispatchSemaphore(value: 0)
 
-            guard let serverStream else {
-                return 0
+        // Client write loop to perform all writes until finished
+        func writeLoop() {
+            guard writeIndex < iterations else { return }
+            guard clientStream.write(payload) else {
+                loggingHandle.log("Client failed to write at iteration: \(writeIndex)")
+                writeSucceeded = false
+                return
             }
-
-            group.enter()
+            writeIndex += 1
             context.async {
-                var serverReadDataSizeForIteration = 0
-                var serverReadCompletion: ((Bool) -> Void)? = nil
-                serverReadCompletion = { _ in
-                    let readBytes = serverStream.readAndDrop()
-                    if readBytes > 0 {
-                        serverReadDataSizeForIteration += readBytes
-                        totalReadSize += readBytes
-                    }
-                    if serverReadDataSizeForIteration >= payload.count {
-                        serverReadCompletion = nil
-                        index += 1
-                        group.leave()
-                    } else {
-                        serverStream.waitForInboundDataAvailable(completion: serverReadCompletion!)
-                    }
-                }
-                serverStream.waitForInboundDataAvailable(completion: serverReadCompletion!)
+                writeLoop()
             }
-            group.wait()
         }
+
+        // Server read loop: keeps draining inbound data as it arrives.
+        // Readloop used for multiple iterations
+        func readLoop(stream: StreamUpperHarness<TestStreamLinkageFamily>) {
+            stream.waitForInboundDataAvailable { state, available in
+                guard available else { return }
+                totalReadSize += stream.readAndDrop(in: &state)
+                if totalReadSize >= totalExpectedSize {
+                    doneSemaphore.signal()
+                } else {
+                    readLoop(stream: stream)
+                }
+            }
+        }
+
+        context.async {
+            // Setup inbound flow observer and then start the client write loop
+            serverInput.waitForNewFlow { state in
+                serverStream = serverInput.upperHarnesses.last
+                if let serverStream {
+                    // If there is only one inbound read then a read can take place here and that is it.
+                    // If there are more data after the first read then a read loop will need to be setup
+                    // to observe the rest of the inbound data events.
+                    totalReadSize += serverStream.readAndDrop(in: &state)
+                    if totalReadSize >= totalExpectedSize {
+                        doneSemaphore.signal()
+                    } else {
+                        readLoop(stream: serverStream)
+                    }
+                    readLoop(stream: serverStream)
+                } else {
+                    doneSemaphore.signal()
+                }
+            }
+            writeLoop()
+        }
+        doneSemaphore.wait()
+
+        guard serverStream != nil, writeSucceeded else {
+            return 0
+        }
+
+        let index = min(totalReadSize / payload.count, iterations)
 
         group.enter()
         context.async {
@@ -326,6 +414,7 @@ if #available(anyAppleOS 26, *) {
     var loggingHandler: LoggingHandle = LoggingHandle(loggingType: .none)
     var sendSize = 500000  // 500kb
     var linkDelay = NetworkDuration.zero
+    var quicOnly = false
     let arguments = CommandLine.arguments.dropFirst(0)
     if arguments.contains("-iterations"),
         let index = arguments.firstIndex(of: "-iterations")
@@ -335,6 +424,10 @@ if #available(anyAppleOS 26, *) {
                 iterations = parsedIterations
             }
         }
+    }
+
+    if arguments.contains("-quicOnly") {
+        quicOnly = true
     }
 
     if arguments.contains("-logging"),
@@ -375,7 +468,8 @@ if #available(anyAppleOS 26, *) {
         loggingHandle: loggingHandler,
         group: group,
         sendSize: sendSize,
-        linkDelay: linkDelay
+        linkDelay: linkDelay,
+        quicOnly: quicOnly
     )
     if totalTime > 0 {
         print("Finished all (\(iterations)) transfers in \(totalTime) seconds")

@@ -22,6 +22,20 @@ import XCTest
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
 #endif
 
+#if canImport(SwiftNetworkTestSupport)
+@_spi(Essentials) import SwiftNetworkTestSupport
+#endif
+
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
+#endif
+
+#if canImport(CryptoKit)
+import CryptoKit
+#elseif canImport(Crypto)
+import Crypto
+#endif
+
 #if canImport(BasicContainers)
 import BasicContainers
 internal import DequeModule
@@ -32,8 +46,13 @@ let recoveryTestsLogPrefixer: LogPrefixer = LogPrefixer("[RecoveryTests]")
 
 @available(Network 0.1.0, *)
 final class RecoveryTests: XCTestCase {
-    var connection = QUICConnection(context: .implicitContext)
-    var path: QUICPath! = nil
+    var connection = NetworkContext.implicitContext.onQueue {
+        QUICConnection(context: .implicitContext)
+    }
+    var pathID: MultiplexingPathIdentifier = 0
+    // The base linkages are storage-backed, so lower harnesses have to come from storage
+    // rather than being wrapped in a bare linkage.
+    let storage = TestNetworkProtocolStorage(context: .implicitContext)
 
     override func setUp() {
         let expectation = XCTestExpectation()
@@ -41,42 +60,67 @@ final class RecoveryTests: XCTestCase {
             try? self.connection.setup(remote: nil, local: nil, parameters: nil, path: nil)
             self.connection.recovery = Recovery(logPrefixer: recoveryTestsLogPrefixer)
             self.connection.recovery.connection = self.connection
-            let lowerHarness = DatagramLowerHarness(
+            let (lowerHarness, lowerHarnessLinkage) = self.storage.createDatagramLowerHarness(
                 identifier: "Client",
                 context: .implicitContext
             )
-            lowerHarness.connect()
-            var newPath = QUICPath(parent: self.connection)
+            lowerHarness.fromExternal { eventContext in
+                lowerHarness.connect(in: &eventContext)
+            }
+            var newPath = QUICPath.makeFromExternalTest(parent: self.connection)
             newPath.set(interface: nil, priority: 1, isInitial: true)
-            newPath.assignDCID(QUICConnectionID(0))
+            self.connection.fromExternal { eventContext in
+                newPath.assignDCID(QUICConnectionID(0), in: &eventContext)
+            }
             newPath.setSCID(QUICConnectionID(0))
-            try? newPath.attachLowerProtocol(
-                lowerHarness.reference,
+            // Bind both directions: `attachLowerProtocol` only points the path at the harness,
+            // so the harness also needs the path as its upper protocol or its `validate(upper:)`
+            // rejects every call and `getDatagramsToSend` fails with EINVAL.
+            // The path is a framework protocol, so it is bound through the base form of the
+            // harness's linkage -- which carries the box that reaches back to the harness.
+            _ = try? newPath.attachLowerProtocol(lowerHarnessLinkage.base)
+            self.pathID = self.connection.installCurrentPath(newPath)
+            // The linkage names the path by the identifier it got when it was inserted
+            let upperLinkage = self.storage.completingQUICTestPathLinkage(
+                self.connection.testPath(self.pathID) { (path: inout QUICPath) in path.asUpperLinkage() },
+                connection: self.connection
+            )
+            try? lowerHarnessLinkage.base.invokeAttachUpperProtocol(
+                upperLinkage,
                 remote: nil,
                 local: nil,
                 parameters: nil,
                 path: nil
             )
-            self.path = newPath
-            self.connection.currentPath = newPath
-            self.connection.multiplexingPaths[newPath.identifier] = newPath
             expectation.fulfill()
         }
         wait(for: [expectation], timeout: 5.0)
     }
 
     override func tearDown() {
-        self.connection.currentPath = nil
+        self.connection.currentPathID = nil
+        self.connection.context.onQueue {
+            self.connection.destroyAllPaths(in: &self.connection.context.eventContext)
+        }
     }
 
     func sentPacket(_ sentPacket: consuming SentPacketRecord, connection: QUICConnection) {
+        var sentPacket = sentPacket
+        // The packet builder tells the path about a packet it builds, before Recovery records it
+        connection.notePathSent(&sentPacket)
         var packets = NetworkUniqueDeque<SentPacketRecord>()
         packets.append(sentPacket)
-        connection.recovery.recordSentPackets(packets, connection: connection)
+        // Driven straight from the test body rather than from the context queue, so
+        // acquire the state directly instead of going through `fromExternal`.
+        connection.recovery.recordSentPackets(
+            &packets,
+            connection: connection,
+            in: &connection.context.eventContext
+        )
     }
 
     func testInitialValues() {
-        connection.withCurrentPath { path in
+        connection.testCurrentPath { (path: inout QUICPath) in
             XCTAssertEqual(path.recoveryState.PTOPeriod, .zero)
         }
         XCTAssertEqual(
@@ -112,37 +156,66 @@ final class RecoveryTests: XCTestCase {
     }
 
     func testSentPacket() {
-        var packet = SentPacketRecord()
-        packet.identifier = .init(space: .initial, number: 1)
-        packet.isInFlightEligible = true
-        packet.isAckEliciting = true
-        packet.totalLength = 20 + 96
-        let sentPath = connection.currentPath?.identifier ?? .none
-        packet.sentPath = sentPath
-        let space = packet.identifier.space
-        sentPacket(packet, connection: connection)
+        let space = connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .initial, number: 1)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 20 + 96
+            let sentPath = connection.currentPathID ?? .none
+            packet.sentPath = sentPath
+            let space = packet.identifier.space
+            sentPacket(packet, connection: connection)
+            return space
+        }
         XCTAssertEqual(
             connection.recovery.getLargestSentPN(packetNumberSpace: space),
             1
         )
         //path.withCongestionControl { XCTAssertEqual($0.bytesInFlight, 116) }
-        XCTAssertEqual(path.congestionControlBytesInFlight, 116)
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlBytesInFlight }, 116)
         connection.recovery.withImmutableInnerState(packetNumberSpace: space) {
             innerState in
             XCTAssertEqual(innerState.ackElicitingPacketsInFlight, 1)
         }
     }
 
-    func testResetInitialSpace() throws {
-        var packet = SentPacketRecord()
-        packet.identifier = .init(space: .initial, number: 10)
-        packet.isInFlightEligible = true
-        packet.isAckEliciting = true
-        packet.totalLength = 500 + 500
-        packet.sentPath = connection.currentPath?.identifier ?? .none
-        let space = packet.identifier.space
+    // The packet builder charges the path's congestion control for a packet when it builds it. A packet that
+    // Recovery then refuses, for being sent out of order, must not stay charged: nothing would ever
+    // acknowledge or lose it.
+    func testOutOfOrderSentPacketIsNotLeftInFlight() {
+        connection.context.onQueue {
+            for number: Int64 in [5, 3] {
+                var packet = SentPacketRecord()
+                packet.identifier = .init(space: .applicationData, number: PacketNumber(number))
+                packet.isInFlightEligible = true
+                packet.isAckEliciting = true
+                packet.totalLength = Int(number) * 100
+                packet.sentPath = connection.currentPathID ?? .none
+                sentPacket(packet, connection: connection)
+            }
+        }
+        XCTAssertEqual(connection.recovery.getLargestSentPN(packetNumberSpace: .applicationData), 5)
+        // Only packet 5 (500 bytes) is in flight; packet 3 (300 bytes) was refused and refunded
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlBytesInFlight }, 500)
+        connection.recovery.withImmutableInnerState(packetNumberSpace: .applicationData) { innerState in
+            XCTAssertEqual(innerState.ackElicitingPacketsInFlight, 1)
+        }
+    }
 
-        sentPacket(packet, connection: connection)
+    func testResetInitialSpace() throws {
+        let space = connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .initial, number: 10)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 500 + 500
+            packet.sentPath = connection.currentPathID ?? .none
+            let space = packet.identifier.space
+
+            sentPacket(packet, connection: connection)
+            return space
+        }
 
         XCTAssertEqual(
             connection.recovery.getLargestSentPN(
@@ -184,15 +257,18 @@ final class RecoveryTests: XCTestCase {
     }
 
     func testResetHandshakeSpace() throws {
-        var packet = SentPacketRecord()
-        packet.identifier = .init(space: .handshake, number: 1)
-        packet.isInFlightEligible = true
-        packet.isAckEliciting = true
-        packet.totalLength = 500 + 500
-        packet.sentPath = connection.currentPath?.identifier ?? .none
-        let space = packet.identifier.space
+        let space = connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .handshake, number: 1)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 500 + 500
+            packet.sentPath = connection.currentPathID ?? .none
+            let space = packet.identifier.space
 
-        sentPacket(packet, connection: connection)
+            sentPacket(packet, connection: connection)
+            return space
+        }
 
         XCTAssertEqual(
             connection.recovery.getLargestSentPN(
@@ -234,15 +310,18 @@ final class RecoveryTests: XCTestCase {
     }
 
     func testResetApplicationDataSpace() throws {
-        var packet = SentPacketRecord()
-        packet.identifier = .init(space: .applicationData, number: 4)
-        packet.isInFlightEligible = true
-        packet.isAckEliciting = true
-        packet.totalLength = 500 + 500
-        packet.sentPath = connection.currentPath?.identifier ?? .none
-        let space = packet.identifier.space
+        let space = connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .applicationData, number: 4)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 500 + 500
+            packet.sentPath = connection.currentPathID ?? .none
+            let space = packet.identifier.space
 
-        sentPacket(packet, connection: connection)
+            sentPacket(packet, connection: connection)
+            return space
+        }
 
         XCTAssertEqual(
             connection.recovery.getLargestSentPN(
@@ -284,16 +363,19 @@ final class RecoveryTests: XCTestCase {
     }
 
     func testResetApplicationSpaceNonAckEliciting() throws {
-        var packet = SentPacketRecord()
-        packet.identifier = .init(space: .applicationData, number: 10)
-        packet.isInFlightEligible = true
-        packet.isAckEliciting = false
-        packet.totalLength = 500 + 516
-        let sentPath = connection.currentPath?.identifier ?? .none
-        packet.sentPath = sentPath
-        let space = packet.identifier.space
+        let space = connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .applicationData, number: 10)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = false
+            packet.totalLength = 500 + 516
+            let sentPath = connection.currentPathID ?? .none
+            packet.sentPath = sentPath
+            let space = packet.identifier.space
 
-        sentPacket(packet, connection: connection)
+            sentPacket(packet, connection: connection)
+            return space
+        }
 
         XCTAssertEqual(
             connection.recovery.getLargestSentPN(
@@ -301,7 +383,7 @@ final class RecoveryTests: XCTestCase {
             ),
             10
         )
-        XCTAssertEqual(path.congestionControlBytesInFlight, 1016)
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlBytesInFlight }, 1016)
         connection.recovery.withImmutableInnerState(packetNumberSpace: space) {
             innerState in
             XCTAssertEqual(innerState.ackElicitingPacketsInFlight, 0)
@@ -335,28 +417,25 @@ final class RecoveryTests: XCTestCase {
     }
 
     func testPacketAcked() {
-        let ackFrame = FrameAck(
-            packetNumberSpace: .applicationData,
-            largest: 3,
-            delay: 0,
-            ranges: [FrameAckRange(gap: 0, range: 3)]
-        )
-        var packet = SentPacketRecord()
-        packet.identifier = .init(space: .applicationData, number: 3)
-        packet.isInFlightEligible = true
-        packet.isAckEliciting = true
-        packet.totalLength = 500 + 540
-        let sentPath = connection.currentPath?.identifier ?? .none
-        packet.sentPath = sentPath
-        let space = packet.identifier.space
-        sentPacket(packet, connection: connection)
+        let space = connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .applicationData, number: 3)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 500 + 540
+            let sentPath = connection.currentPathID ?? .none
+            packet.sentPath = sentPath
+            let space = packet.identifier.space
+            sentPacket(packet, connection: connection)
+            return space
+        }
         XCTAssertEqual(
             connection.recovery.getLargestSentPN(
                 packetNumberSpace: space
             ),
             3
         )
-        XCTAssertEqual(path.congestionControlBytesInFlight, 1040)
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlBytesInFlight }, 1040)
         connection.recovery.withImmutableInnerState(packetNumberSpace: space) {
             innerState in
             XCTAssertEqual(innerState.ackElicitingPacketsInFlight, 1)
@@ -369,16 +448,25 @@ final class RecoveryTests: XCTestCase {
         )
 
         // Validate that the congestion window starts at the default
-        XCTAssertEqual(path.congestionControlWindow, 12000)
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlWindow }, 12000)
 
-        connection.recovery.receivedAck(
-            ack: ackFrame,
-            ackedPath: connection.currentPath!,
-            connection: connection
-        )
+        connection.context.onQueue {
+            let ackFrame = FrameAck(
+                packetNumberSpace: .applicationData,
+                largest: 3,
+                delay: 0,
+                ranges: [FrameAckRange(gap: 0, range: 3)]
+            )
+            connection.recovery.receivedAck(
+                ack: ackFrame,
+                ackedPath: connection.currentPathID!,
+                connection: connection,
+                in: &connection.context.eventContext
+            )
+        }
 
         // Validate that the congestion window has grown after the packet is acked
-        XCTAssertGreaterThan(path.congestionControlWindow, 12000)
+        XCTAssertGreaterThan(connection.testPath(pathID) { $0.congestionControlWindow }, 12000)
 
         XCTAssertEqual(
             connection.recovery.getLargestSentPN(
@@ -386,7 +474,7 @@ final class RecoveryTests: XCTestCase {
             ),
             3
         )
-        XCTAssertEqual(path.congestionControlBytesInFlight, 0)
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlBytesInFlight }, 0)
         connection.recovery.withImmutableInnerState(packetNumberSpace: space) {
             innerState in
             XCTAssertEqual(innerState.ackElicitingPacketsInFlight, 0)
@@ -394,24 +482,379 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(connection.recovery.getLargestAckedPN(packetNumberSpace: space), 3)
     }
 
-    func testPacketAckedNonAckEliciting() throws {
-        let ackFrame = FrameAck(
-            packetNumberSpace: .applicationData,
-            largest: 3,
-            delay: 0,
-            ranges: [FrameAckRange(gap: 0, range: 3)]
-        )
-        var packet = SentPacketRecord()
-        packet.identifier = .init(space: .applicationData, number: 3)
-        packet.isInFlightEligible = true
-        packet.isAckEliciting = false
-        packet.totalLength = 500 + 524
-        packet.sentPath = connection.currentPath?.identifier ?? .none
-        packet.transmittedItems = TransmittedItems()
-        packet.transmittedItems.ackFrame = .init(ackFrame)
-        let space = packet.identifier.space
+    // MARK: - Loss detection and spurious losses
 
-        sentPacket(packet, connection: connection)
+    /// Records ack-eliciting application data packets of 1000 bytes sent on `path` at `time`.
+    private func sendPackets(
+        _ numbers: ClosedRange<Int64>,
+        on pathID: MultiplexingPathIdentifier,
+        at time: NetworkClock.Instant
+    ) {
+        // The context asserts that its event context is acquired on its queue, so hop there to
+        // record the packets.
+        connection.context.onQueue {
+            connection.pinnedClock = .init(continuous: time, absolute: time)
+            for number in numbers {
+                var packet = SentPacketRecord()
+                packet.identifier = .init(space: .applicationData, number: PacketNumber(number))
+                packet.isInFlightEligible = true
+                packet.isAckEliciting = true
+                packet.totalLength = 1000
+                packet.sentPath = pathID
+                sentPacket(packet, connection: connection)
+            }
+        }
+    }
+
+    /// Delivers, on `path` at `time`, an ACK frame with a single range covering `acked`.
+    private func receiveAck(
+        _ acked: ClosedRange<Int64>,
+        on pathID: MultiplexingPathIdentifier,
+        at time: NetworkClock.Instant
+    ) {
+        // As in `sendPackets`, the ACK is delivered on the context's queue.
+        connection.context.onQueue {
+            connection.pinnedClock = .init(continuous: time, absolute: time)
+            connection.recovery.receivedAck(
+                ack: FrameAck(
+                    packetNumberSpace: .applicationData,
+                    largest: PacketNumber(acked.upperBound),
+                    delay: 0,
+                    ranges: [FrameAckRange(gap: 0, range: PacketNumber(acked.upperBound - acked.lowerBound))]
+                ),
+                ackedPath: pathID,
+                connection: connection,
+                in: &connection.context.eventContext
+            )
+        }
+    }
+
+    private func slowStartThreshold(of pathID: MultiplexingPathIdentifier) -> UInt64 {
+        var snapshot = DataTransferSnapshot()
+        connection.testPath(pathID) { $0.congestionControlFilloutDataTransferSnapshot(snapshot: &snapshot) }
+        return snapshot.transportSlowStartThreshold
+    }
+
+    /// Returns the lost time and congestion window flag of an outstanding packet, or `nil` if it
+    /// is no longer outstanding.
+    private func outstandingEntry(_ number: Int64) -> (lostTime: NetworkClock.Instant, reducedCongestionWindow: Bool)? {
+        connection.recovery.withImmutableInnerState(packetNumberSpace: .applicationData) { innerState in
+            var result: (lostTime: NetworkClock.Instant, reducedCongestionWindow: Bool)?
+            innerState.findSentPacketEntry(packetNumber: PacketNumber(number)) { entry in
+                result = (entry.lostTime, entry.reducedCongestionWindow)
+            }
+            return result
+        }
+    }
+
+    private var lostPacketCount: Int {
+        connection.recovery.withImmutableInnerState(packetNumberSpace: .applicationData) { $0.lostPacketCount }
+    }
+
+    // RFC 9002 Section 7.3.2: a loss of a packet sent after recovery started is a new congestion
+    // event. Congestion control must be given the sent time of the packets lost in this round,
+    // not of an earlier one; on a fresh connection that earlier time is zero and looks like it
+    // predates every recovery period.
+    func testFirstLossReducesCongestionWindow() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+        let initialWindow = connection.testPath(pathID) { $0.congestionControlWindow }
+
+        // Packet 0 is overtaken by three later packets, so it is lost by the packet threshold.
+        sendPackets(0...4, on: pathID, at: start)
+        receiveAck(1...4, on: pathID, at: start + .milliseconds(10))
+
+        XCTAssertNotEqual(outstandingEntry(0)?.lostTime ?? .zero, .zero, "Packet 0 should have been declared lost")
+        XCTAssertLessThan(connection.testPath(pathID) { $0.congestionControlWindow }, initialWindow)
+        XCTAssertEqual(slowStartThreshold(of: pathID), connection.testPath(pathID) { $0.congestionControlWindow })
+        XCTAssertEqual(
+            outstandingEntry(0)?.reducedCongestionWindow,
+            true,
+            "The lost packet must record that it reduced the window, so a spurious loss can undo it"
+        )
+    }
+
+    // A lost packet stays outstanding for up to an RTT, so a late ACK for it is recognized as a
+    // spurious loss: the congestion window reduction is undone and the reordering threshold grows.
+    func testLateAckForLostPacketUndoesCongestionWindowReduction() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+        let initialWindow = connection.testPath(pathID) { $0.congestionControlWindow }
+
+        sendPackets(0...4, on: pathID, at: start)
+        receiveAck(1...4, on: pathID, at: start + .milliseconds(10))
+        XCTAssertLessThan(connection.testPath(pathID) { $0.congestionControlWindow }, initialWindow)
+
+        // The lost packet is kept, but no longer counts as awaiting acknowledgment.
+        XCTAssertNotEqual(outstandingEntry(0)?.lostTime ?? .zero, .zero)
+        XCTAssertEqual(lostPacketCount, 1)
+        XCTAssertFalse(connection.recovery.hasOutstandingPackets)
+        XCTAssertEqual(connection.recovery.totalAckElicitingPacketsInFlight, 0)
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlBytesInFlight }, 0)
+
+        // Packet 0 was only reordered: its ACK arrives within an RTT of the loss.
+        receiveAck(0...4, on: pathID, at: start + .milliseconds(15))
+
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlWindow }, initialWindow)
+        XCTAssertEqual(slowStartThreshold(of: pathID), UInt64.max)
+        XCTAssertNil(outstandingEntry(0))
+        XCTAssertEqual(lostPacketCount, 0)
+        // Packet 0 was overtaken by four packets, so a threshold of five would have tolerated it.
+        connection.recovery.withImmutableInnerState(packetNumberSpace: .applicationData) { innerState in
+            XCTAssertEqual(innerState.packetThreshold, 5)
+        }
+    }
+
+    // A lost packet is no longer kept once an RTT has passed since its loss: an ACK for it is no
+    // longer expected.
+    func testLostPacketIsDroppedOneRTTAfterItsLoss() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+        let initialWindow = connection.testPath(pathID) { $0.congestionControlWindow }
+
+        sendPackets(0...4, on: pathID, at: start)
+        receiveAck(1...4, on: pathID, at: start + .milliseconds(10))
+        XCTAssertEqual(lostPacketCount, 1)
+
+        // Less than an RTT after the loss, the lost packet is still kept.
+        sendPackets(5...5, on: pathID, at: start + .milliseconds(10))
+        receiveAck(1...5, on: pathID, at: start + .milliseconds(15))
+        XCTAssertNotNil(outstandingEntry(0))
+        XCTAssertEqual(lostPacketCount, 1)
+
+        // More than an RTT after the loss, it is dropped.
+        sendPackets(6...6, on: pathID, at: start + .milliseconds(15))
+        receiveAck(1...6, on: pathID, at: start + .milliseconds(40))
+        XCTAssertNil(outstandingEntry(0))
+        XCTAssertEqual(lostPacketCount, 0)
+        XCTAssertFalse(connection.recovery.hasOutstandingPackets)
+
+        // An ACK for it now is no longer treated as a spurious loss: the window stays reduced.
+        let windowBeforeLateAck = connection.testPath(pathID) { $0.congestionControlWindow }
+        XCTAssertLessThan(windowBeforeLateAck, initialWindow)
+        receiveAck(0...6, on: pathID, at: start + .milliseconds(45))
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlWindow }, windowBeforeLateAck)
+    }
+
+    /// A packet declared lost on one path and then acknowledged on another must undo the
+    /// congestion window reduction on the path it was sent on, not the path the ACK came in on.
+    func testSpuriousLossUndoesCongestionWindowOnSentPath() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+
+        // A second path that the spuriously lost packet goes out on. `path` (from setUp)
+        // receives every ACK.
+        let sentPathID = connection.makeTestPath { $0.set(interface: nil, priority: 1, isInitial: true) }
+        defer {
+            connection.context.onQueue {
+                if let removed = connection.removePath(sentPathID) { removed.destroyFromExternalTest() }
+            }
+        }
+        XCTAssertNotEqual(sentPathID, pathID)
+        let ackPathInitialWindow = connection.testPath(pathID) { $0.congestionControlWindow }
+        let sentPathInitialWindow = connection.testPath(sentPathID) { $0.congestionControlWindow }
+
+        // A real loss on the ACK path puts it in recovery, so undoing the wrong path's
+        // reduction would be visible.
+        sendPackets(0...4, on: pathID, at: start)
+        receiveAck(1...4, on: pathID, at: start + .milliseconds(10))
+        XCTAssertLessThan(connection.testPath(pathID) { $0.congestionControlWindow }, ackPathInitialWindow)
+
+        // Packet 5 goes out on the other path and is overtaken by three packets on the ACK path.
+        sendPackets(5...5, on: sentPathID, at: start + .milliseconds(10))
+        sendPackets(6...8, on: pathID, at: start + .milliseconds(10))
+        receiveAck(6...8, on: pathID, at: start + .milliseconds(20))
+        XCTAssertLessThan(connection.testPath(sentPathID) { $0.congestionControlWindow }, sentPathInitialWindow)
+        XCTAssertEqual(outstandingEntry(5)?.reducedCongestionWindow, true)
+        let ackPathWindow = connection.testPath(pathID) { $0.congestionControlWindow }
+        let ackPathSlowStartThreshold = slowStartThreshold(of: pathID)
+
+        // Packet 5 was only reordered; its ACK comes in on the ACK path.
+        receiveAck(5...8, on: pathID, at: start + .milliseconds(25))
+
+        // The reduction is undone on the path that sent the packet...
+        XCTAssertEqual(connection.testPath(sentPathID) { $0.congestionControlWindow }, sentPathInitialWindow)
+        XCTAssertEqual(slowStartThreshold(of: sentPathID), UInt64.max)
+        // ...and the ACK path, whose own loss was real, stays in recovery.
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlWindow }, ackPathWindow)
+        XCTAssertEqual(slowStartThreshold(of: pathID), ackPathSlowStartThreshold)
+        XCTAssertNil(outstandingEntry(5))
+    }
+
+    /// The packets lost by one ACK can span paths, so the lost bytes are reported to the path
+    /// each packet was sent on, in packet-number runs. Both paths' bytes in flight must come
+    /// down, and each path's window reduction must be attributed to the last packet of its run
+    /// so a late ACK for it can undo that path's reduction.
+    func testLostBytesAreReportedPerSentPath() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+
+        let secondPathID = connection.makeTestPath { $0.set(interface: nil, priority: 1, isInitial: true) }
+        defer {
+            connection.context.onQueue {
+                if let removed = connection.removePath(secondPathID) { removed.destroyFromExternalTest() }
+            }
+        }
+        XCTAssertNotEqual(secondPathID, pathID)
+        let initialWindow = connection.testPath(pathID) { $0.congestionControlWindow }
+        let secondPathInitialWindow = connection.testPath(secondPathID) { $0.congestionControlWindow }
+
+        // Packets 0-1 on the ACK path, 2-3 on the second path, 4-7 on the ACK path again: one
+        // ACK for 4-7 declares 0-3 lost as a single batch spanning both paths.
+        sendPackets(0...1, on: pathID, at: start)
+        sendPackets(2...3, on: secondPathID, at: start)
+        sendPackets(4...7, on: pathID, at: start)
+        receiveAck(4...7, on: pathID, at: start + .milliseconds(10))
+        XCTAssertEqual(lostPacketCount, 4)
+
+        // Each path's own bytes came down.
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlBytesInFlight }, 0)
+        XCTAssertEqual(connection.testPath(secondPathID) { $0.congestionControlBytesInFlight }, 0)
+        // The loss on each path reduced that path's window.
+        XCTAssertLessThan(connection.testPath(pathID) { $0.congestionControlWindow }, initialWindow)
+        XCTAssertLessThan(connection.testPath(secondPathID) { $0.congestionControlWindow }, secondPathInitialWindow)
+        // The reduction of each path is attributed to the last packet of its run.
+        XCTAssertEqual(outstandingEntry(0)?.reducedCongestionWindow, false)
+        XCTAssertEqual(outstandingEntry(1)?.reducedCongestionWindow, true)
+        XCTAssertEqual(outstandingEntry(2)?.reducedCongestionWindow, false)
+        XCTAssertEqual(outstandingEntry(3)?.reducedCongestionWindow, true)
+    }
+
+    /// A lost packet is kept for the RTT of the path it was sent on, not the RTT of the path the
+    /// ACK arrives on. Here the ACK path's RTT is short and the sent path's RTT is the long
+    /// initial estimate: the lost packet must survive an ACK arriving long after the ACK path's
+    /// RTT has passed, so the late ACK for it still undoes its sent path's window reduction.
+    func testLostPacketIsKeptForTheSentPathsRTT() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+
+        let sentPathID = connection.makeTestPath { $0.set(interface: nil, priority: 1, isInitial: true) }
+        defer {
+            connection.context.onQueue {
+                if let removed = connection.removePath(sentPathID) { removed.destroyFromExternalTest() }
+            }
+        }
+        XCTAssertNotEqual(sentPathID, pathID)
+        let sentPathInitialWindow = connection.testPath(sentPathID) { $0.congestionControlWindow }
+
+        // Packet 0 goes out on the sent path and is overtaken by packets on the ACK path.
+        sendPackets(0...0, on: sentPathID, at: start)
+        sendPackets(1...4, on: pathID, at: start)
+        receiveAck(1...4, on: pathID, at: start + .milliseconds(10))
+        XCTAssertNotEqual(outstandingEntry(0)?.lostTime ?? .zero, .zero)
+        XCTAssertLessThan(connection.testPath(sentPathID) { $0.congestionControlWindow }, sentPathInitialWindow)
+        XCTAssertEqual(outstandingEntry(0)?.reducedCongestionWindow, true)
+
+        // An ACK on the ACK path 95 ms after the loss. The ACK path's RTT is ~10 ms, so the
+        // lost packet would be dropped if the ACK path's RTT decided retention; the sent path's
+        // RTT (the 333 ms initial estimate, never sampled) keeps it.
+        sendPackets(9...9, on: pathID, at: start + .milliseconds(100))
+        receiveAck(9...9, on: pathID, at: start + .milliseconds(105))
+        XCTAssertNotNil(outstandingEntry(0), "The lost packet must be kept for its sent path's RTT")
+        XCTAssertEqual(lostPacketCount, 1)
+
+        // The late ACK for the lost packet is recognized as a spurious loss and undoes the
+        // reduction on its sent path.
+        receiveAck(0...9, on: pathID, at: start + .milliseconds(150))
+        XCTAssertEqual(connection.testPath(sentPathID) { $0.congestionControlWindow }, sentPathInitialWindow)
+        XCTAssertEqual(slowStartThreshold(of: sentPathID), UInt64.max)
+        XCTAssertNil(outstandingEntry(0))
+        XCTAssertEqual(lostPacketCount, 0)
+        XCTAssertEqual(connection.stats[.txSpuriousLostPackets], 1)
+    }
+
+    /// A lost packet whose sent path is gone can no longer be matched to an RTT, so the next
+    /// ACK drops it instead of keeping it for that path's RTT.
+    func testLostPacketIsDroppedWhenItsSentPathIsRemoved() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+
+        let sentPathID = connection.makeTestPath { $0.set(interface: nil, priority: 1, isInitial: true) }
+        defer {
+            connection.context.onQueue {
+                if let removed = connection.removePath(sentPathID) { removed.destroyFromExternalTest() }
+            }
+        }
+        XCTAssertNotEqual(sentPathID, pathID)
+
+        // Packet 0 is declared lost on the sent path and would normally be kept for that
+        // path's RTT.
+        sendPackets(0...0, on: sentPathID, at: start)
+        sendPackets(1...4, on: pathID, at: start)
+        receiveAck(1...4, on: pathID, at: start + .milliseconds(10))
+        XCTAssertEqual(lostPacketCount, 1)
+
+        // The sent path goes away.
+        connection.context.onQueue {
+            if let removed = connection.removePath(sentPathID) { removed.destroyFromExternalTest() }
+        }
+
+        // The next ACK drops the lost packet: nothing retains it for a path that is gone.
+        sendPackets(9...9, on: pathID, at: start + .milliseconds(15))
+        receiveAck(9...9, on: pathID, at: start + .milliseconds(16))
+        XCTAssertNil(outstandingEntry(0))
+        XCTAssertEqual(lostPacketCount, 0)
+    }
+
+    /// RFC 9000 section 14.4: the loss of a PMTUD probe is not a reliable signal of congestion,
+    /// so a lost probe must not trigger a congestion control reaction. As in the C
+    /// implementation, probes are skipped when the largest lost sent time is updated, so the
+    /// stale time (zero on a fresh connection) predates every recovery period and hides the
+    /// congestion event. The probe's bytes still count as lost.
+    func testLostPMTUDProbeDoesNotReduceCongestionWindow() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+        let initialWindow = connection.testPath(pathID) { $0.congestionControlWindow }
+
+        // Packet 0 is a PMTUD probe.
+        connection.pinnedClock = .init(continuous: start, absolute: start)
+        connection.context.onQueue {
+            var probe = SentPacketRecord()
+            probe.identifier = .init(space: .applicationData, number: 0)
+            probe.isInFlightEligible = true
+            probe.isAckEliciting = true
+            probe.totalLength = 1000
+            probe.sentPath = pathID
+            probe.transmittedItems.pmtudProbeMSS = 1200
+            sentPacket(probe, connection: connection)
+        }
+
+        // The probe is overtaken by regular packets and declared lost by the packet threshold.
+        sendPackets(1...4, on: pathID, at: start)
+        receiveAck(1...4, on: pathID, at: start + .milliseconds(10))
+        XCTAssertNotEqual(outstandingEntry(0)?.lostTime ?? .zero, .zero, "The probe should have been declared lost")
+        XCTAssertEqual(lostPacketCount, 1)
+
+        // Its loss is not a congestion event: the window is unchanged.
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlWindow }, initialWindow)
+        XCTAssertEqual(slowStartThreshold(of: pathID), UInt64.max)
+        XCTAssertEqual(outstandingEntry(0)?.reducedCongestionWindow, false)
+        // Its bytes still count as lost.
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlBytesInFlight }, 0)
+    }
+
+    func testPacketAckedNonAckEliciting() throws {
+        func makeAckFrame() -> FrameAck {
+            FrameAck(
+                packetNumberSpace: .applicationData,
+                largest: 3,
+                delay: 0,
+                ranges: [FrameAckRange(gap: 0, range: 3)]
+            )
+        }
+        let space = connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .applicationData, number: 3)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = false
+            packet.totalLength = 500 + 524
+            packet.sentPath = connection.currentPathID ?? .none
+            packet.transmittedItems = TransmittedItems()
+            packet.transmittedItems.ackFrame = .init(makeAckFrame())
+            let space = packet.identifier.space
+            sentPacket(packet, connection: connection)
+            return space
+        }
 
         XCTAssertEqual(
             connection.recovery.getLargestSentPN(packetNumberSpace: space),
@@ -426,12 +869,14 @@ final class RecoveryTests: XCTestCase {
             XCTAssertEqual(innerState.ackElicitingPacketsInFlight, 0)
         }
 
-        connection.recovery
-            .receivedAck(
-                ack: ackFrame,
-                ackedPath: connection.currentPath!,
-                connection: connection
+        connection.context.onQueue {
+            connection.recovery.receivedAck(
+                ack: makeAckFrame(),
+                ackedPath: connection.currentPathID!,
+                connection: connection,
+                in: &connection.context.eventContext
             )
+        }
 
         XCTAssertEqual(
             connection.recovery.getLargestSentPN(packetNumberSpace: space),
@@ -448,15 +893,135 @@ final class RecoveryTests: XCTestCase {
 
     }
 
+    /// Sends one packet and acknowledges it with the given ACK Delay field, at pinned clock
+    /// times relative to `start`.
+    private func sendAndAck(
+        _ number: Int64,
+        start: NetworkClock.Instant,
+        sentAt: NetworkDuration,
+        ackedAt: NetworkDuration,
+        delay: UInt64
+    ) {
+        connection.pinnedClock = .init(continuous: start + sentAt, absolute: start + sentAt)
+        recordSparsePackets([number])
+        connection.pinnedClock = .init(continuous: start + ackedAt, absolute: start + ackedAt)
+        connection.recovery.receivedAck(
+            ack: FrameAck(
+                packetNumberSpace: .applicationData,
+                largest: PacketNumber(number),
+                delay: delay,
+                ranges: [FrameAckRange(gap: 0, range: 0)]
+            ),
+            ackedPath: connection.currentPathID!,
+            connection: connection,
+            in: &connection.context.eventContext
+        )
+    }
+
+    // RFC 9000 Section 19.3: the ACK Delay field is decoded by multiplying it by 2 to the
+    // power of the ack_delay_exponent the peer advertised.
+    func testAckDelayIsScaledByRemoteDelayExponent() {
+        let start = connection.now
+        defer { connection.pinnedClock = nil }
+        connection.testPath(pathID) { $0.rtt.remoteMaxAckDelay = .milliseconds(25) }
+        connection.ack.remoteDelayExponent = 5
+
+        // The first sample only seeds the estimator, so it leaves the minimum RTT at 10 ms.
+        connection.context.onQueue {
+            sendAndAck(1, start: start, sentAt: .zero, ackedAt: .milliseconds(10), delay: 0)
+        }
+        // 625 on the wire is 625 << 5 = 20,000 microseconds.
+        connection.context.onQueue {
+            sendAndAck(2, start: start, sentAt: .milliseconds(10), ackedAt: .milliseconds(110), delay: 625)
+        }
+
+        XCTAssertEqual(connection.testPath(pathID) { $0.rtt.latestRTT }, .milliseconds(100))
+        XCTAssertEqual(connection.testPath(pathID) { $0.rtt.adjustedRTT }, .milliseconds(80))
+    }
+
+    // RFC 9002 Section 5.3: the acknowledgment delay is limited to the peer's max_ack_delay,
+    // and that comparison takes the decoded delay.
+    func testDecodedAckDelayAboveRemoteMaxAckDelayIsLimited() {
+        let start = connection.now
+        defer { connection.pinnedClock = nil }
+        connection.testPath(pathID) { $0.rtt.remoteMaxAckDelay = .milliseconds(25) }
+        connection.ack.remoteDelayExponent = 5
+
+        connection.context.onQueue {
+            sendAndAck(1, start: start, sentAt: .zero, ackedAt: .milliseconds(10), delay: 0)
+        }
+        // 1,000 on the wire is 1,000 << 5 = 32,000 microseconds, above the 25 ms maximum. The
+        // undecoded 1,000 microseconds would be below it.
+        connection.context.onQueue {
+            sendAndAck(2, start: start, sentAt: .milliseconds(10), ackedAt: .milliseconds(110), delay: 1000)
+        }
+
+        XCTAssertEqual(connection.testPath(pathID) { $0.rtt.latestRTT }, .milliseconds(100))
+        XCTAssertEqual(connection.testPath(pathID) { $0.rtt.adjustedRTT }, .milliseconds(75))
+    }
+
+    // After a migration the old path is torn down while packets sent on it can still be in flight.
+    // The ACK for such a packet must still take it out of the in-flight count, or the PTO timer is
+    // armed for it forever, and must still mark what it carried as acknowledged.
+    func testPacketAckedAfterSentPathTornDown() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+
+        let oldPathID = connection.makeTestPath { $0.set(interface: nil, priority: 1, isInitial: true) }
+        connection.unackedKeepaliveCount = 1
+        connection.context.onQueue {
+            connection.pinnedClock = .init(continuous: start, absolute: start)
+            for number: Int64 in 0...1 {
+                var packet = SentPacketRecord()
+                packet.identifier = .init(space: .applicationData, number: PacketNumber(number))
+                packet.isInFlightEligible = true
+                packet.isAckEliciting = true
+                packet.totalLength = 1200
+                packet.sentPath = oldPathID
+                packet.transmittedItems.isKeepalive = number == 0
+                sentPacket(packet, connection: connection)
+            }
+        }
+        XCTAssertEqual(connection.recovery.totalAckElicitingPacketsInFlight, 2)
+
+        // `tearDownMigratedPath` removes the old path as soon as the connection has migrated away.
+        connection.context.onQueue {
+            if let removed = connection.removePath(oldPathID) { removed.destroyFromExternalTest() }
+        }
+
+        connection.context.onQueue {
+            let ackTime = start + .milliseconds(10)
+            connection.pinnedClock = .init(continuous: ackTime, absolute: ackTime)
+            connection.recovery.receivedAck(
+                ack: FrameAck(
+                    packetNumberSpace: .applicationData,
+                    largest: 1,
+                    delay: 0,
+                    ranges: [FrameAckRange(gap: 0, range: 1)]
+                ),
+                ackedPath: connection.currentPathID!,
+                connection: connection,
+                in: &connection.context.eventContext
+            )
+        }
+
+        XCTAssertFalse(connection.recovery.hasOutstandingPackets)
+        XCTAssertEqual(connection.recovery.totalAckElicitingPacketsInFlight, 0)
+        XCTAssertEqual(connection.unackedKeepaliveCount, 0)
+    }
+
     func testResetPNSpaceAndDiscard() {
-        var packet = SentPacketRecord()
-        packet.identifier = .init(space: .applicationData, number: 3)
-        packet.isInFlightEligible = true
-        packet.isAckEliciting = true
-        packet.totalLength = 540 + 500
-        packet.sentPath = connection.currentPath?.identifier ?? .none
-        let space = packet.identifier.space
-        sentPacket(packet, connection: connection)
+        let space = connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .applicationData, number: 3)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 540 + 500
+            packet.sentPath = connection.currentPathID ?? .none
+            let space = packet.identifier.space
+            sentPacket(packet, connection: connection)
+            return space
+        }
         XCTAssertEqual(
             connection.recovery.getLargestSentPN(packetNumberSpace: space),
             PacketNumber(3)
@@ -481,7 +1046,9 @@ final class RecoveryTests: XCTestCase {
         }
         let expectation = XCTestExpectation()
         self.connection.context.async {
-            self.connection.recovery.resetAll()
+            self.connection.fromExternal { eventContext in
+                self.connection.recovery.resetAll(in: &eventContext)
+            }
             expectation.fulfill()
         }
         wait(for: [expectation], timeout: 5.0)
@@ -562,17 +1129,20 @@ final class RecoveryTests: XCTestCase {
     }
 
     func testPTO() {
-        var packet = SentPacketRecord()
-        packet.identifier = .init(space: .initial, number: 0)
-        packet.isInFlightEligible = true
-        packet.isAckEliciting = true
-        packet.totalLength = 20 + 96
-        // Pretend there was an ACK eliciting frame inside the packet.
-        packet.transmittedItems.ping = true
-        let sentPath = connection.currentPath?.identifier ?? .none
-        packet.sentPath = sentPath
-        var timeNow = NetworkClock.Instant.now
-        sentPacket(packet, connection: connection)
+        var timeNow = connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .initial, number: 0)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 20 + 96
+            // Pretend there was an ACK eliciting frame inside the packet.
+            packet.transmittedItems.ping = true
+            let sentPath = connection.currentPathID ?? .none
+            packet.sentPath = sentPath
+            let timeNow = NetworkClock.Instant.systemNow
+            sentPacket(packet, connection: connection)
+            return timeNow
+        }
         XCTAssertEqual(
             connection.recovery.getLargestSentPN(packetNumberSpace: .initial),
             0
@@ -587,13 +1157,18 @@ final class RecoveryTests: XCTestCase {
             innerState in
             XCTAssertEqual(innerState.ackElicitingPacketsInFlight, 0)
         }
-        XCTAssertEqual(path.recoveryState.PTOCount, 0)
-        XCTAssertGreaterThan(connection.recovery.computedTimeout, .milliseconds(900))
+        XCTAssertEqual(connection.testPath(pathID) { $0.recoveryState.PTOCount }, 0)
+        // `PTOPeriod` is the backed-off period; `computedTimeout` is what remains of it once the
+        // fired instant is taken into account, and this test advances its own clock by whole
+        // seconds between fires, so only the former doubles.
+        XCTAssertGreaterThan(connection.testPath(pathID) { $0.recoveryState.PTOPeriod }, .milliseconds(900))
 
         var expectation = XCTestExpectation()
         self.connection.context.async {
             timeNow = timeNow.advanced(by: .seconds(1))
-            self.connection.recovery.timerFired(timeNow: timeNow)
+            self.connection.fromExternal { eventContext in
+                self.connection.recovery.timerFired(at: timeNow, in: &eventContext)
+            }
             expectation.fulfill()
         }
         wait(for: [expectation], timeout: 5.0)
@@ -608,13 +1183,15 @@ final class RecoveryTests: XCTestCase {
             innerState in
             XCTAssertEqual(innerState.ackElicitingPacketsInFlight, 0)
         }
-        XCTAssertEqual(path.recoveryState.PTOCount, 1)
-        XCTAssertGreaterThan(connection.recovery.computedTimeout, .milliseconds(1900))
+        XCTAssertEqual(connection.testPath(pathID) { $0.recoveryState.PTOCount }, 1)
+        XCTAssertGreaterThan(connection.testPath(pathID) { $0.recoveryState.PTOPeriod }, .milliseconds(1900))
 
         expectation = XCTestExpectation()
         self.connection.context.async {
             timeNow = timeNow.advanced(by: .seconds(2))
-            self.connection.recovery.timerFired(timeNow: timeNow)
+            self.connection.fromExternal { eventContext in
+                self.connection.recovery.timerFired(at: timeNow, in: &eventContext)
+            }
             expectation.fulfill()
         }
         wait(for: [expectation], timeout: 5.0)
@@ -629,13 +1206,15 @@ final class RecoveryTests: XCTestCase {
             innerState in
             XCTAssertEqual(innerState.ackElicitingPacketsInFlight, 0)
         }
-        XCTAssertEqual(path.recoveryState.PTOCount, 2)
-        XCTAssertGreaterThan(connection.recovery.computedTimeout, .milliseconds(3900))
+        XCTAssertEqual(connection.testPath(pathID) { $0.recoveryState.PTOCount }, 2)
+        XCTAssertGreaterThan(connection.testPath(pathID) { $0.recoveryState.PTOPeriod }, .milliseconds(3900))
 
         expectation = XCTestExpectation()
         self.connection.context.async {
             timeNow = timeNow.advanced(by: .seconds(4))
-            self.connection.recovery.timerFired(timeNow: timeNow)
+            self.connection.fromExternal { eventContext in
+                self.connection.recovery.timerFired(at: timeNow, in: &eventContext)
+            }
             expectation.fulfill()
         }
         wait(for: [expectation], timeout: 5.0)
@@ -650,9 +1229,953 @@ final class RecoveryTests: XCTestCase {
             innerState in
             XCTAssertEqual(innerState.ackElicitingPacketsInFlight, 0)
         }
-        XCTAssertEqual(path.recoveryState.PTOCount, 3)
-        XCTAssertGreaterThan(connection.recovery.computedTimeout, .milliseconds(7900))
+        XCTAssertEqual(connection.testPath(pathID) { $0.recoveryState.PTOCount }, 3)
+        XCTAssertGreaterThan(connection.testPath(pathID) { $0.recoveryState.PTOPeriod }, .milliseconds(7900))
     }
+
+    // Once the connection has been in PTO recovery for the default limit, the next PTO sends no probe and
+    // flags the connection to be closed.
+    func testPTOLimitReached() {
+        connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .initial, number: 0)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 20 + 96
+            packet.transmittedItems.ping = true
+            packet.sentPath = connection.currentPathID ?? .none
+            sentPacket(packet, connection: connection)
+        }
+
+        let start = NetworkClock.Instant.systemNow
+        let expectation = XCTestExpectation()
+        self.connection.context.async {
+            self.connection.fromExternal { eventContext in
+                // The first PTO starts the clock.
+                self.connection.recovery.timerFired(at: start, in: &eventContext)
+                XCTAssertEqual(self.connection.recovery.firstPTOTimestamp, start)
+                XCTAssertEqual(self.connection.testPath(self.pathID) { $0.recoveryState.PTOCount }, 1)
+
+                // Still inside the limit, so it probes as usual.
+                self.connection.recovery.timerFired(at: start.advanced(by: .seconds(10)), in: &eventContext)
+                XCTAssertFalse(self.connection.recovery.ptoLimitReached)
+                XCTAssertEqual(self.connection.testPath(self.pathID) { $0.recoveryState.PTOCount }, 2)
+                let inFlight = self.connection.recovery.totalAckElicitingPacketsInFlight
+
+                // The default limit after the first PTO: stop probing and flag the connection to close.
+                self.connection.recovery.timerFired(
+                    at: start.advanced(by: Constants.defaultMaxPTODuration),
+                    in: &eventContext
+                )
+                XCTAssertTrue(self.connection.recovery.ptoLimitReached)
+                XCTAssertEqual(
+                    self.connection.testPath(self.pathID) { $0.recoveryState.PTOCount },
+                    2,
+                    "PTO counted after the limit"
+                )
+                XCTAssertEqual(
+                    self.connection.recovery.totalAckElicitingPacketsInFlight,
+                    inFlight,
+                    "Probe sent after the limit"
+                )
+            }
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // The limit is per connection, so a connection can be given a longer one than the default.
+    func testPTOLimitIsConfigurable() {
+        XCTAssertEqual(connection.maxPTODuration, Constants.defaultMaxPTODuration, "Unexpected default PTO limit")
+        connection.maxPTODuration = .seconds(30)
+
+        connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .initial, number: 0)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 20 + 96
+            packet.transmittedItems.ping = true
+            packet.sentPath = connection.currentPathID ?? .none
+            sentPacket(packet, connection: connection)
+        }
+
+        let start = NetworkClock.Instant.systemNow
+        let expectation = XCTestExpectation()
+        self.connection.context.async {
+            self.connection.fromExternal { eventContext in
+                self.connection.recovery.timerFired(at: start, in: &eventContext)
+                XCTAssertEqual(self.connection.recovery.firstPTOTimestamp, start)
+
+                // Past the default but inside the configured limit, so it still probes.
+                self.connection.recovery.timerFired(at: start.advanced(by: .seconds(29)), in: &eventContext)
+                XCTAssertFalse(self.connection.recovery.ptoLimitReached)
+                XCTAssertEqual(self.connection.testPath(self.pathID) { $0.recoveryState.PTOCount }, 2)
+
+                // The configured limit.
+                self.connection.recovery.timerFired(at: start.advanced(by: .seconds(30)), in: &eventContext)
+                XCTAssertTrue(self.connection.recovery.ptoLimitReached)
+                XCTAssertEqual(
+                    self.connection.testPath(self.pathID) { $0.recoveryState.PTOCount },
+                    2,
+                    "PTO counted after the limit"
+                )
+            }
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // A limit of zero disables it, so the connection keeps probing past the default.
+    func testPTOLimitCanBeDisabled() {
+        connection.maxPTODuration = .zero
+
+        connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .initial, number: 0)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 20 + 96
+            packet.transmittedItems.ping = true
+            packet.sentPath = connection.currentPathID ?? .none
+            sentPacket(packet, connection: connection)
+        }
+
+        let start = NetworkClock.Instant.systemNow
+        let expectation = XCTestExpectation()
+        self.connection.context.async {
+            self.connection.fromExternal { eventContext in
+                self.connection.recovery.timerFired(at: start, in: &eventContext)
+                XCTAssertEqual(self.connection.testPath(self.pathID) { $0.recoveryState.PTOCount }, 1)
+                XCTAssertGreaterThan(
+                    self.connection.recovery.computedTimeout,
+                    Recovery.timerGranularity,
+                    "Timer clamped to a disabled limit"
+                )
+
+                // Well past the default, and still probing.
+                self.connection.recovery.timerFired(at: start.advanced(by: .minutes(10)), in: &eventContext)
+                XCTAssertFalse(self.connection.recovery.ptoLimitReached)
+                XCTAssertEqual(self.connection.testPath(self.pathID) { $0.recoveryState.PTOCount }, 2)
+            }
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // The limit is checked when the PTO timer fires, and the backoff would otherwise arm that timer well past it. Each
+    // time the timer fires the clock moves on by the delay it was armed with, so the connection has to be flagged to
+    // close at exactly the limit.
+    func testPTOTimerFiresAtTheLimit() {
+        connection.maxPTODuration = .seconds(10)
+
+        connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .initial, number: 0)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 20 + 96
+            packet.transmittedItems.ping = true
+            packet.sentPath = connection.currentPathID ?? .none
+            sentPacket(packet, connection: connection)
+        }
+
+        let start = NetworkClock.Instant.systemNow
+        let expectation = XCTestExpectation()
+        self.connection.context.async {
+            self.connection.fromExternal { eventContext in
+                var now = start
+                var fires = 0
+                repeat {
+                    self.connection.recovery.timerFired(at: now, in: &eventContext)
+                    fires += 1
+                    if self.connection.recovery.ptoLimitReached { break }
+                    now = now.advanced(by: self.connection.recovery.computedTimeout)
+                } while fires < 20
+
+                XCTAssertTrue(self.connection.recovery.ptoLimitReached, "The limit was never reached")
+                XCTAssertEqual(start.duration(to: now), .seconds(10), "The timer did not fire at the limit")
+            }
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // A zero delay cancels the timer, so a limit that is already reached, or about to be, must still leave the timer
+    // armed; otherwise the connection would never close.
+    func testPTOTimerStaysArmedAtTheLimit() {
+        connection.maxPTODuration = .seconds(10)
+
+        connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .initial, number: 0)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 20 + 96
+            packet.transmittedItems.ping = true
+            packet.sentPath = connection.currentPathID ?? .none
+            sentPacket(packet, connection: connection)
+        }
+
+        let start = NetworkClock.Instant.systemNow
+        let expectation = XCTestExpectation()
+        self.connection.context.async {
+            self.connection.fromExternal { eventContext in
+                self.connection.recovery.timerFired(at: start, in: &eventContext)
+                XCTAssertEqual(self.connection.recovery.firstPTOTimestamp, start)
+
+                for remaining in [NetworkDuration.milliseconds(1), .zero, .seconds(-5)] {
+                    let now = start.advanced(by: .seconds(10)).advanced(by: .zero - remaining)
+                    self.connection.recovery.resetTimer(now: now, connection: self.connection, in: &eventContext)
+                    XCTAssertEqual(
+                        self.connection.recovery.computedTimeout,
+                        Recovery.timerGranularity,
+                        "Timer not left armed with \(remaining) to the limit"
+                    )
+                }
+            }
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // An acknowledgment of new data ends the PTO episode, so the limit runs from the first PTO after
+    // it rather than from the first PTO overall.
+    func testPTOLimitClockRestartsAfterAck() {
+        connection.recovery.received1RTTAck = true
+        // An established connection, so the probe goes in the application data space.
+        connection.context.onQueue {
+            connection.state = .connected
+        }
+        connection.context.onQueue {
+            recordSparsePackets([0, 1])
+        }
+
+        let start = NetworkClock.Instant.systemNow
+        let expectation = XCTestExpectation()
+        self.connection.context.async {
+            self.connection.fromExternal { eventContext in
+                self.connection.recovery.timerFired(at: start, in: &eventContext)
+                XCTAssertEqual(self.connection.recovery.firstPTOTimestamp, start)
+                XCTAssertEqual(self.connection.testPath(self.pathID) { $0.recoveryState.PTOCount }, 1)
+
+                // Packet 1 stays in flight, so the timer is not cancelled.
+                self.connection.recovery.receivedAck(
+                    ack: FrameAck(
+                        packetNumberSpace: .applicationData,
+                        largest: 0,
+                        delay: 0,
+                        ranges: [FrameAckRange(gap: 0, range: 0)]
+                    ),
+                    ackedPath: self.pathID,
+                    connection: self.connection,
+                    in: &eventContext
+                )
+                XCTAssertNil(self.connection.recovery.firstPTOTimestamp, "ACK did not end the PTO episode")
+                XCTAssertEqual(self.connection.testPath(self.pathID) { $0.recoveryState.PTOCount }, 0)
+                XCTAssertGreaterThan(self.connection.recovery.totalAckElicitingPacketsInFlight, 0)
+
+                // Three minutes after the first PTO overall, but the first of a new episode.
+                self.connection.recovery.timerFired(at: start.advanced(by: .minutes(3)), in: &eventContext)
+                XCTAssertFalse(self.connection.recovery.ptoLimitReached)
+                XCTAssertEqual(self.connection.recovery.firstPTOTimestamp, start.advanced(by: .minutes(3)))
+                XCTAssertEqual(self.connection.testPath(self.pathID) { $0.recoveryState.PTOCount }, 1)
+            }
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // A PTO that fires with nothing in flight starts no PTO episode, so it must not leave the clock
+    // running for a later loss episode.
+    func testSpuriousPTODoesNotStartPTOLimitClock() {
+        connection.recovery.received1RTTAck = true
+        // An established connection, so the probe goes in the application data space.
+        connection.context.onQueue {
+            connection.state = .connected
+        }
+        XCTAssertEqual(connection.recovery.totalAckElicitingPacketsInFlight, 0)
+
+        let start = NetworkClock.Instant.systemNow
+        let expectation = XCTestExpectation()
+        self.connection.context.async {
+            self.connection.fromExternal { eventContext in
+                self.connection.recovery.timerFired(at: start, in: &eventContext)
+                XCTAssertNil(self.connection.recovery.firstPTOTimestamp)
+                XCTAssertEqual(self.connection.testPath(self.pathID) { $0.recoveryState.PTOCount }, 0)
+
+                var packet = SentPacketRecord()
+                packet.identifier = .init(space: .applicationData, number: 0)
+                packet.isInFlightEligible = true
+                packet.isAckEliciting = true
+                packet.totalLength = 100
+                packet.sentPath = self.connection.currentPathID ?? .none
+                self.connection.notePathSent(&packet)
+                var packets = NetworkUniqueDeque<SentPacketRecord>()
+                packets.append(packet)
+                self.connection.recovery.recordSentPackets(&packets, connection: self.connection, in: &eventContext)
+
+                // The first PTO of this episode probes, however long after the spurious one.
+                self.connection.recovery.timerFired(at: start.advanced(by: .minutes(3)), in: &eventContext)
+                XCTAssertFalse(self.connection.recovery.ptoLimitReached)
+                XCTAssertEqual(self.connection.recovery.firstPTOTimestamp, start.advanced(by: .minutes(3)))
+                XCTAssertEqual(self.connection.testPath(self.pathID) { $0.recoveryState.PTOCount }, 1)
+            }
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // A PTO with ack-eliciting data in flight must emit a probe, even when the only outstanding
+    // packet carries STREAM data for a now-closed flow (so it can't be rebuilt) and the connection
+    // is validated; otherwise `sendPTO` sends nothing and the connection makes no progress until the
+    // idle timeout closes it.
+    func testValidatedPTOProbesWhenTailRetransmitProducesNothing() {
+        // Register a flow and close it, so its STREAM data can never be rebuilt for retransmission.
+        let streamFlowID = connection.context.onQueue { () -> MultiplexedFlowIdentifier in
+            var stream = QUICStreamInstance(parent: connection, inbound: true)
+            stream.setup(streamID: QUICStreamID(0), logPrefixer: recoveryTestsLogPrefixer)
+            stream.closed = true
+            XCTAssertFalse(stream.isOpen)
+            let flowID = stream.flowIdentifier
+            // Nothing else hands the stream's event state back, since it is built outside a protocol
+            // stack. The connection owns the stream from here on.
+            stream.destroyFromExternalTest()
+            connection.insertFlow(stream, for: flowID)
+            return flowID
+        }
+
+        // A single ack-eliciting application-data packet is outstanding, carrying only that flow's
+        // STREAM data. This keeps ackElicitingPacketsInFlight > 0 (so the PTO stays armed) while
+        // being unrebuildable once the flow is closed.
+        connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .applicationData, number: 0)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 20 + 96
+            packet.sentPath = connection.currentPathID ?? .none
+            packet.transmittedItems.sentStreams.append(
+                TransmittedItems.SentStream(
+                    flowID: streamFlowID,
+                    streamID: QUICStreamID(0),
+                    offset: 0,
+                    length: 32,
+                    isFinal: true
+                )
+            )
+            XCTAssertTrue(packet.transmittedItems.hasRetransmissibleItems)
+            sentPacket(packet, connection: connection)
+        }
+
+        connection.recovery.withImmutableInnerState(packetNumberSpace: .applicationData) { innerState in
+            XCTAssertEqual(innerState.ackElicitingPacketsInFlight, 1)
+        }
+
+        // Establish (address-validated) connection: peerCompletedValidation must be true. This is
+        // the condition under which the anti-deadlock PING is incorrectly skipped.
+        connection.recovery.received1RTTAck = true
+        XCTAssertTrue(connection.recovery.peerCompletedValidation(connection: connection))
+        XCTAssertEqual(connection.testPath(pathID) { $0.recoveryState.PTOCount }, 0)
+
+        // Fire the PTO with no new ack-eliciting data pending.
+        let expectation = XCTestExpectation()
+        self.connection.context.async {
+            self.connection.fromExternal { eventContext in
+                _ = self.connection.withCurrentPath { (path: inout QUICPath) in
+                    self.connection.recovery.sendPTO(
+                        connection: self.connection,
+                        path: &path,
+                        in: &eventContext
+                    )
+                }
+            }
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+
+        // A probe must have been recorded, taking the packets in flight to two, and the PTO counted.
+        XCTAssertEqual(
+            connection.recovery.totalAckElicitingPacketsInFlight,
+            2,
+            "PTO produced no probe for a closed-flow tail packet"
+        )
+        XCTAssertEqual(connection.testPath(pathID) { $0.recoveryState.PTOCount }, 1)
+    }
+
+    // `sendPTO` must emit a probe; otherwise the PTO makes no progress. A pending item whose flow was
+    // torn down writes no payload, so ensure the probe only counts once the packet is recorded.
+    func testPTOProbesWhenNewDataProducesNothing() {
+        // A stream queued for service whose flow has since been torn down: it is absent from
+        // `multiplexedFlows`, so writing it produces no payload.
+        let unregisteredFlowID = connection.context.onQueue { () -> MultiplexedFlowIdentifier in
+            var stream = QUICStreamInstance(parent: connection, inbound: true)
+            stream.setup(streamID: QUICStreamID(0), logPrefixer: recoveryTestsLogPrefixer)
+            let flowID = stream.flowIdentifier
+            stream.destroyFromExternalTest()
+            return flowID
+        }
+        XCTAssertFalse(connection.hasFlow(unregisteredFlowID))
+        connection.withPendingItems(for: .initial) { pendingItems in
+            pendingItems.streamsToService.append(unregisteredFlowID)
+            pendingItems.stream = true
+        }
+
+        // Recovery still sees new ack-eliciting data, so the PTO sends that rather than retransmitting.
+        let hasPendingAckEliciting = connection.withPendingItems(for: .initial) {
+            $0.hasAckElicitingPendingItems
+        }
+        XCTAssertTrue(hasPendingAckEliciting)
+
+        // One ack-eliciting packet outstanding, so the PTO is armed and the per-space loop runs.
+        connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .initial, number: 0)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 20 + 96
+            packet.sentPath = connection.currentPathID ?? .none
+
+            sentPacket(packet, connection: connection)
+        }
+
+        connection.recovery.withImmutableInnerState(packetNumberSpace: .initial) { innerState in
+            XCTAssertEqual(innerState.ackElicitingPacketsInFlight, 1)
+        }
+
+        let expectation = XCTestExpectation()
+        self.connection.context.async {
+            self.connection.fromExternal { eventContext in
+                _ = self.connection.withCurrentPath { (path: inout QUICPath) in
+                    self.connection.recovery.sendPTO(
+                        connection: self.connection,
+                        path: &path,
+                        in: &eventContext
+                    )
+                }
+            }
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+
+        // Ensure a probe has been recorded, taking the packets in flight to two.
+        connection.recovery.withImmutableInnerState(packetNumberSpace: .initial) { innerState in
+            XCTAssertEqual(
+                innerState.ackElicitingPacketsInFlight,
+                2,
+                "PTO reported a probe but no packet was sent"
+            )
+        }
+    }
+
+    /// Records an ack-eliciting packet that carries nothing to retransmit, so a PTO has to fall back to a PING.
+    private func recordBareAckElicitingPacket(
+        space: PacketNumberSpace,
+        number: Int64,
+        sentTime: NetworkClock.Instant
+    ) {
+        connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: space, number: PacketNumber(number))
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 20 + 96
+            packet.sentPath = connection.currentPathID ?? .none
+            packet.pacedSendTime = sentTime
+            sentPacket(packet, connection: connection)
+        }
+    }
+
+    private func firePTO() {
+        let expectation = XCTestExpectation()
+        self.connection.context.async {
+            self.connection.fromExternal { eventContext in
+                _ = self.connection.withCurrentPath { (path: inout QUICPath) in
+                    self.connection.recovery.sendPTO(
+                        connection: self.connection,
+                        path: &path,
+                        in: &eventContext
+                    )
+                }
+            }
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    private func pingIsPending(in space: PacketNumberSpace) -> Bool {
+        connection.withPendingItems(for: space) { $0.ping }
+    }
+
+    private func ackElicitingPacketsInFlight(in space: PacketNumberSpace) -> Int {
+        var count = 0
+        connection.recovery.withImmutableInnerState(packetNumberSpace: space) { innerState in
+            count = innerState.ackElicitingPacketsInFlight
+        }
+        return count
+    }
+
+    #if IMPORT_CRYPTO || IMPORT_SWIFTTLS
+    // The tests below depend on key state. The first expects the PING to stay pending because the connection
+    // holds no Handshake keys, and the second installs and drops keys, which needs the real `Protector`.
+    // The stub used without a crypto implementation reports every key as ready and sends the PING.
+
+    // The PTO probe must go in a space that has ack-eliciting packets in flight (RFC 9002 Section 6.2.4);
+    // otherwise a space whose packets were all acknowledged, but which still holds an old send time, takes
+    // the probe and the space that is waiting for an acknowledgment is never probed.
+    func testPTOProbeSkipsSpaceWithNothingInFlight() {
+        let start = connection.now
+        recordBareAckElicitingPacket(space: .initial, number: 0, sentTime: start)
+        recordBareAckElicitingPacket(space: .handshake, number: 0, sentTime: start.advanced(by: .milliseconds(1)))
+
+        connection.context.onQueue {
+            let ackFrame = FrameAck(
+                packetNumberSpace: .initial,
+                largest: 0,
+                delay: 0,
+                ranges: [FrameAckRange(gap: 0, range: 0)]
+            )
+            connection.recovery.receivedAck(
+                ack: ackFrame,
+                ackedPath: connection.currentPathID!,
+                connection: connection,
+                in: &connection.context.eventContext
+            )
+        }
+        XCTAssertEqual(ackElicitingPacketsInFlight(in: .initial), 0)
+        XCTAssertEqual(ackElicitingPacketsInFlight(in: .handshake), 1)
+
+        firePTO()
+
+        // This connection cannot build a Handshake packet, so the PING stays pending in the space that was chosen.
+        XCTAssertTrue(pingIsPending(in: .handshake), "The probe was not queued in Handshake")
+        XCTAssertFalse(pingIsPending(in: .initial), "The probe was queued in Initial")
+    }
+
+    // A client that holds Handshake keys has dropped its Initial keys. With only application data in flight
+    // before the handshake completes, no space is eligible for the probe, so the PING must go in Handshake;
+    // otherwise it is queued in Initial, which can no longer seal it, and the server stays blocked.
+    func testPTOProbeUsesHandshakeWhenOnlyApplicationDataIsInFlightBeforeHandshakeCompletes() {
+        connection.context.onQueue {
+            connection.protector.keyUpdate(
+                for: .handshake,
+                cipherSuite: .aesGCM128SHA256,
+                secret: SymmetricKey(data: Data(repeating: 0x42, count: 32)),
+                isWrite: true
+            )
+            connection.protector.drop(keyState: .initial)
+        }
+        XCTAssertTrue(connection.protector.sealKeyReady(for: .handshake))
+        XCTAssertFalse(connection.protector.sealKeyReady(for: .initial))
+
+        recordBareAckElicitingPacket(space: .applicationData, number: 0, sentTime: connection.now)
+        XCTAssertEqual(ackElicitingPacketsInFlight(in: .applicationData), 1)
+        XCTAssertNotEqual(connection.state, .connected)
+
+        firePTO()
+
+        XCTAssertEqual(ackElicitingPacketsInFlight(in: .handshake), 1, "The probe was not sent in Handshake")
+        XCTAssertEqual(ackElicitingPacketsInFlight(in: .initial), 0)
+        XCTAssertFalse(pingIsPending(in: .initial), "The probe was queued in Initial")
+    }
+
+    // A Handshake PTO also sends a packet for the application data space, which has a pending ping.
+    // That packet must be recorded in the application data space; otherwise its ACK finds nothing and
+    // its data is never acknowledged.
+    func testPTOProbeForAnotherSpaceIsRecordedInThatSpace() {
+        connection.context.onQueue {
+            for keyState in [TLSEncryptionLevel.handshake, TLSEncryptionLevel.earlyData] {
+                connection.protector.keyUpdate(
+                    for: keyState,
+                    cipherSuite: .aesGCM128SHA256,
+                    secret: SymmetricKey(size: .bits256),
+                    isWrite: true
+                )
+            }
+        }
+        recordBareAckElicitingPacket(space: .handshake, number: 0, sentTime: connection.now)
+        connection.withPendingItems(for: .handshake) { $0.ping = true }
+        connection.withPendingItems(for: .applicationData) { $0.ping = true }
+
+        firePTO()
+
+        XCTAssertEqual(
+            ackElicitingPacketsInFlight(in: .handshake),
+            2,
+            "the Handshake space holds the original packet and its own probe only"
+        )
+        XCTAssertEqual(
+            ackElicitingPacketsInFlight(in: .applicationData),
+            1,
+            "the application data probe must be recorded in the application data space"
+        )
+    }
+    #endif
+
+    /// Makes the connection a server, which also gives it a recovery timer registered with the connection's
+    /// timer, and records one ack-eliciting packet in `space` in flight after it has received `receivedBytes`.
+    private func makeServerWithInitialPacketInFlight(
+        receivedBytes: Int = 0,
+        space: PacketNumberSpace = .initial
+    ) {
+        let expectation = XCTestExpectation()
+        self.connection.context.async {
+            var parameters = Parameters(context: .implicitContext)
+            parameters.isServer = true
+            do {
+                try self.connection.setup(remote: nil, local: nil, parameters: parameters, path: nil)
+            } catch {
+                XCTFail("Failed to make the connection a server: \(error)")
+            }
+            self.connection.stats.increment(.rxBytes, by: receivedBytes)
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+        XCTAssertTrue(connection.isServer)
+        XCTAssertFalse(connection.receivedHandshakePacket)
+        XCTAssertEqual(connection.timer.nextDeadline, .zero, "A timer was armed before anything was sent")
+
+        connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: space, number: 0)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 20 + 96
+            packet.sentPath = connection.currentPathID ?? .none
+            sentPacket(packet, connection: connection)
+        }
+        XCTAssertEqual(connection.recovery.totalAckElicitingPacketsInFlight, 1)
+    }
+
+    // A server that has received nothing from an unvalidated client cannot send, and packets sent on PTO
+    // count against that limit; its PTO timer must not be armed (RFC 9002 Section 6.2.2.1). Otherwise
+    // each firing sends nothing yet backs the timer off.
+    func testServerAtAntiAmplificationLimitDoesNotArmTimer() {
+        makeServerWithInitialPacketInFlight()
+
+        XCTAssertTrue(connection.isAtAntiAmplificationLimit(initialPacketsOnly: true))
+        XCTAssertEqual(connection.timer.nextDeadline, .zero, "The timer was armed for a server that cannot send")
+    }
+
+    // Receiving a datagram raises the server's budget; the timer must then be set, otherwise a server that
+    // waits on the client's reply is never woken to probe.
+    func testServerArmsTimerOnceReceivedBytesRaiseTheBudget() {
+        makeServerWithInitialPacketInFlight()
+        XCTAssertEqual(connection.timer.nextDeadline, .zero)
+
+        connection.context.onQueue {
+            guard let pathIdentifier = self.connection.currentPathID else {
+                XCTFail("The server has no path to receive on")
+                return
+            }
+            // The datagram is not a valid packet; the connection counts its bytes before parsing it.
+            self.connection.accessReceivedDatagrams(path: pathIdentifier) { receiveQueue in
+                receiveQueue.add(frame: Frame(copyBuffer: [UInt8](repeating: 0, count: 1200)))
+            }
+            self.connection.fromExternal { eventContext in
+                self.connection.serviceReceivedDatagrams(path: pathIdentifier, in: &eventContext)
+            }
+        }
+
+        XCTAssertFalse(connection.isAtAntiAmplificationLimit(initialPacketsOnly: true))
+        XCTAssertNotEqual(connection.timer.nextDeadline, .zero, "The timer was not armed after the budget rose")
+    }
+
+    // A server with budget left can send a probe, so its timer must be armed; otherwise a lost flight is
+    // never retransmitted.
+    func testServerBelowAntiAmplificationLimitArmsTimer() {
+        makeServerWithInitialPacketInFlight(receivedBytes: 1200)
+
+        XCTAssertFalse(connection.isAtAntiAmplificationLimit(initialPacketsOnly: true))
+        XCTAssertNotEqual(connection.timer.nextDeadline, .zero, "The timer was not armed for a server that can send")
+    }
+
+    // A probe in the Initial space is padded to a full datagram, which the sender refuses unless the budget
+    // covers the path's MSS; a server with less cannot probe, so its timer must not be armed. Otherwise
+    // each firing sends nothing yet backs the timer off.
+    func testServerWithBudgetBelowOneDatagramDoesNotArmTimerForInitialPackets() {
+        makeServerWithInitialPacketInFlight(receivedBytes: 100)
+
+        let budget = connection.antiAmplificationBudget ?? 0
+        let mss = connection.currentPathState.mss
+        XCTAssertGreaterThan(budget, 0)
+        XCTAssertLessThan(budget, mss)
+        XCTAssertTrue(connection.isAtAntiAmplificationLimit(initialPacketsOnly: true))
+        XCTAssertEqual(connection.timer.nextDeadline, .zero, "The timer was armed for a server that cannot probe")
+    }
+
+    // Handshake packets are not padded, so a server with any budget left can probe in that space and must
+    // arm its timer; otherwise a lost Handshake flight is never retransmitted.
+    func testServerWithBudgetBelowOneDatagramArmsTimerForHandshakePackets() {
+        makeServerWithInitialPacketInFlight(receivedBytes: 100, space: .handshake)
+
+        let budget = connection.antiAmplificationBudget ?? 0
+        let mss = connection.currentPathState.mss
+        XCTAssertGreaterThan(budget, 0)
+        XCTAssertLessThan(budget, mss)
+        XCTAssertFalse(connection.isAtAntiAmplificationLimit(initialPacketsOnly: false))
+        XCTAssertNotEqual(connection.timer.nextDeadline, .zero, "The timer was not armed for a server that can probe")
+    }
+
+    // A server with Initial and Handshake packets in flight can send an unpadded Handshake probe with any
+    // budget left, so its timer must be armed even when the budget cannot cover a padded Initial probe;
+    // otherwise a lost Handshake flight is never retransmitted.
+    func testServerWithBudgetBelowOneDatagramArmsTimerForInitialAndHandshakePackets() {
+        makeServerWithInitialPacketInFlight(receivedBytes: 100)
+        XCTAssertEqual(
+            connection.timer.nextDeadline,
+            .zero,
+            "The timer was armed for an Initial probe that cannot be sent"
+        )
+
+        connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .handshake, number: 0)
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 20 + 96
+            packet.sentPath = connection.currentPathID ?? .none
+            sentPacket(packet, connection: connection)
+        }
+
+        let budget = connection.antiAmplificationBudget ?? 0
+        let mss = connection.currentPathState.mss
+        XCTAssertGreaterThan(budget, 0)
+        XCTAssertLessThan(budget, mss)
+        XCTAssertFalse(connection.recovery.hasOnlyInitialAckElicitingPacketsInFlight)
+        XCTAssertNotEqual(connection.timer.nextDeadline, .zero, "The timer was not armed for a server that can probe")
+    }
+
+    // Received bytes that lift the budget from below one datagram to one datagram must set the timer;
+    // otherwise a server that waited for the client is never woken to probe.
+    func testServerArmsTimerOnceReceivedBytesLiftBudgetToOneDatagram() {
+        makeServerWithInitialPacketInFlight(receivedBytes: 100)
+        XCTAssertEqual(connection.timer.nextDeadline, .zero)
+
+        connection.context.onQueue {
+            guard let pathIdentifier = self.connection.currentPathID else {
+                XCTFail("The server has no path to receive on")
+                return
+            }
+            self.connection.accessReceivedDatagrams(path: pathIdentifier) { receiveQueue in
+                receiveQueue.add(frame: Frame(copyBuffer: [UInt8](repeating: 0, count: 1200)))
+            }
+            self.connection.fromExternal { eventContext in
+                self.connection.serviceReceivedDatagrams(path: pathIdentifier, in: &eventContext)
+            }
+        }
+
+        XCTAssertFalse(connection.isAtAntiAmplificationLimit(initialPacketsOnly: true))
+        XCTAssertNotEqual(connection.timer.nextDeadline, .zero, "The timer was not armed after the budget rose")
+    }
+
+    // The PTO duration limit bounds how long consecutive PTOs keep expiring (RFC 9002 Section 6.2.1). Time
+    // a server spends waiting at the anti-amplification limit is not PTO time; otherwise the first PTO
+    // after the client's datagrams arrive would close the connection.
+    func testServerBlockedPastPTODurationDoesNotReachPTOLimit() {
+        makeServerWithInitialPacketInFlight(receivedBytes: 1200)
+
+        let start = NetworkClock.Instant.systemNow
+        let blockedUntil = start.advanced(by: connection.maxPTODuration + .minutes(1))
+        connection.context.onQueue {
+            connection.fromExternal { eventContext in
+                // A PTO with budget left starts the PTO episode.
+                connection.pinnedClock = .init(continuous: start, absolute: start)
+                connection.recovery.timerFired(at: start, in: &eventContext)
+                XCTAssertEqual(connection.recovery.firstPTOTimestamp, start)
+
+                // The server then sends everything it is allowed to and waits for the client.
+                let remainingBudget = connection.antiAmplificationBudget ?? 0
+                connection.stats.increment(.txBytes, by: remainingBudget)
+                XCTAssertTrue(connection.isAtAntiAmplificationLimit(initialPacketsOnly: true))
+                connection.recovery.resetTimer(now: start, connection: connection, in: &eventContext)
+                XCTAssertEqual(connection.timer.nextDeadline, .zero, "The timer was armed at the limit")
+            }
+        }
+
+        connection.context.onQueue {
+            guard let pathIdentifier = connection.currentPathID else {
+                XCTFail("The server has no path to receive on")
+                return
+            }
+            connection.pinnedClock = .init(continuous: blockedUntil, absolute: blockedUntil)
+            connection.accessReceivedDatagrams(path: pathIdentifier) { receiveQueue in
+                receiveQueue.add(frame: Frame(copyBuffer: [UInt8](repeating: 0, count: 1200)))
+            }
+            connection.fromExternal { eventContext in
+                connection.serviceReceivedDatagrams(path: pathIdentifier, in: &eventContext)
+            }
+        }
+        defer { connection.pinnedClock = nil }
+
+        let deadline = connection.timer.nextDeadline
+        XCTAssertNotEqual(deadline, .zero, "The timer was not armed after the budget rose")
+        XCTAssertGreaterThan(
+            blockedUntil.duration(to: deadline),
+            Recovery.timerGranularity,
+            "The timer was armed to fire at once"
+        )
+
+        connection.context.onQueue {
+            connection.fromExternal { eventContext in
+                connection.recovery.timerFired(at: deadline, in: &eventContext)
+            }
+        }
+        XCTAssertFalse(connection.recovery.ptoLimitReached, "Time spent at the limit counted towards the PTO limit")
+    }
+
+    // MARK: - Packet index hints
+
+    /// Records a sparse ascending run of packets in the application data space.
+    private func recordSparsePackets(_ packetNumbers: [Int64]) {
+        for number in packetNumbers {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .applicationData, number: PacketNumber(number))
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 100
+            packet.sentPath = connection.currentPathID ?? .none
+            sentPacket(packet, connection: connection)
+        }
+    }
+
+    /// Removes an outstanding packet, asserting it was present. `removeSentPacket`
+    /// returns a non-copyable entry, so the result is reduced to a `Bool` here.
+    private func removeOutstanding(
+        _ innerState: inout Recovery.InnerState,
+        _ number: Int64,
+        _ message: String
+    ) {
+        let removed = innerState.removeSentPacket(PacketNumber(number)) != nil
+        XCTAssertTrue(removed, message)
+    }
+
+    /// Every recorded packet must be findable, and absent numbers must not be
+    /// reported as present, regardless of the hints accumulated along the way.
+    func testIndexOfPacketNumberFindsSparseEntries() {
+        let numbers: [Int64] = [4, 5, 9, 10, 11, 20, 21, 40, 41, 42, 100]
+        connection.context.onQueue {
+            recordSparsePackets(numbers)
+        }
+
+        connection.recovery.withImmutableInnerState(packetNumberSpace: .applicationData) {
+            innerState in
+            for (expectedIndex, number) in numbers.enumerated() {
+                XCTAssertEqual(
+                    innerState.indexOfPacketNumber(PacketNumber(number)),
+                    expectedIndex,
+                    "Packet \(number) should be at index \(expectedIndex)"
+                )
+            }
+            // Numbers in the gaps, and outside the range entirely, are absent.
+            for absent: Int64 in [0, 3, 6, 8, 12, 19, 30, 43, 99, 101, 1000] {
+                XCTAssertNil(
+                    innerState.indexOfPacketNumber(PacketNumber(absent)),
+                    "Packet \(absent) was never recorded"
+                )
+            }
+        }
+    }
+
+    /// Removing from the front — the common in-order acknowledgement case — must
+    /// keep the remaining lookups correct as cached indices shift down.
+    func testIndexOfPacketNumberAfterFrontRemovals() {
+        var remaining: [Int64] = [4, 5, 9, 10, 11, 20, 21, 40, 41, 42, 100]
+        connection.context.onQueue {
+            recordSparsePackets(remaining)
+        }
+
+        while !remaining.isEmpty {
+            let removed = remaining.removeFirst()
+            connection.recovery.withMutableInnerState(packetNumberSpace: .applicationData) {
+                innerState in
+                removeOutstanding(
+                    &innerState,
+                    removed,
+                    "Packet \(removed) should still be outstanding"
+                )
+                XCTAssertNil(
+                    innerState.indexOfPacketNumber(PacketNumber(removed)),
+                    "Packet \(removed) was just removed"
+                )
+                for (expectedIndex, number) in remaining.enumerated() {
+                    XCTAssertEqual(
+                        innerState.indexOfPacketNumber(PacketNumber(number)),
+                        expectedIndex,
+                        "After removing \(removed), packet \(number) should be at \(expectedIndex)"
+                    )
+                }
+            }
+        }
+    }
+
+    /// Removing from the middle exercises hint invalidation: pairs above the
+    /// removed index shift down, and the pair naming it must be dropped.
+    func testIndexOfPacketNumberAfterInteriorRemovals() {
+        var remaining: [Int64] = [1, 2, 3, 7, 8, 15, 16, 17, 30, 31, 60, 61, 62]
+        connection.context.onQueue {
+            recordSparsePackets(remaining)
+        }
+
+        // Prime the hints with lookups spread across the deque, then remove from
+        // the middle so the cached indices must be adjusted.
+        for removed: Int64 in [15, 8, 31, 60, 2, 17] {
+            connection.recovery.withMutableInnerState(packetNumberSpace: .applicationData) {
+                innerState in
+                for number in remaining {
+                    _ = innerState.indexOfPacketNumber(PacketNumber(number))
+                }
+                removeOutstanding(
+                    &innerState,
+                    removed,
+                    "Packet \(removed) should still be outstanding"
+                )
+                remaining.removeAll { $0 == removed }
+                for (expectedIndex, number) in remaining.enumerated() {
+                    XCTAssertEqual(
+                        innerState.indexOfPacketNumber(PacketNumber(number)),
+                        expectedIndex,
+                        "After removing \(removed), packet \(number) should be at \(expectedIndex)"
+                    )
+                }
+                XCTAssertNil(innerState.indexOfPacketNumber(PacketNumber(removed)))
+            }
+        }
+    }
+
+    /// Appending after removals must not leave stale hints behind: the deque can
+    /// drain to empty and refill with much larger packet numbers.
+    func testIndexOfPacketNumberAcrossDrainAndRefill() {
+        connection.context.onQueue {
+            recordSparsePackets([1, 2, 3])
+        }
+        connection.recovery.withMutableInnerState(packetNumberSpace: .applicationData) {
+            innerState in
+            for number: Int64 in [1, 2, 3] {
+                removeOutstanding(&innerState, number, "Packet \(number) should be outstanding")
+            }
+            XCTAssertTrue(innerState.outstandingPackets.isEmpty)
+        }
+
+        let refilled: [Int64] = [500, 501, 700]
+        connection.context.onQueue {
+            recordSparsePackets(refilled)
+        }
+        connection.recovery.withImmutableInnerState(packetNumberSpace: .applicationData) {
+            innerState in
+            for (expectedIndex, number) in refilled.enumerated() {
+                XCTAssertEqual(
+                    innerState.indexOfPacketNumber(PacketNumber(number)),
+                    expectedIndex
+                )
+            }
+            // The drained packet numbers must not resolve to the refilled entries.
+            for absent: Int64 in [1, 2, 3] {
+                XCTAssertNil(innerState.indexOfPacketNumber(PacketNumber(absent)))
+            }
+        }
+    }
+
 }
 
 #endif

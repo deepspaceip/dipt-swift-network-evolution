@@ -21,11 +21,30 @@ public struct NetworkEventDomain: Sendable, Hashable, CustomStringConvertible {
 
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
+public struct LinkCongestionInfo: Sendable, Equatable {
+    public var congestionCount: Int
+    public var congestionExperiencedCount: Int
+    public var packetCount: Int
+
+    public init(congestionCount: Int, congestionExperiencedCount: Int, packetCount: Int) {
+        self.congestionCount = congestionCount
+        self.congestionExperiencedCount = congestionExperiencedCount
+        self.packetCount = packetCount
+    }
+}
+
+@_spi(ProtocolProvider)
+@available(Network 0.1.0, *)
 /// An extensible event that a lower protocol reports to upper protocols.
 public struct NetworkProtocolEvent: Sendable, Equatable, CustomStringConvertible {
     enum InternalEvent: Equatable {
         case viabilityChanged(viable: Bool)
         case pathPrimaryChanged(primary: Bool)
+        case flowControlChanged(controlled: Bool)
+        case linkCongestion(info: LinkCongestionInfo)
+        case handshakeComplete(report: ProtocolEstablishmentReport)
+        case doNotReuse
+        case delayStartChildFlow(delay: Bool)
         case quic(event: QUICEvent)
         #if !NETWORK_EMBEDDED
         case custom(event: any DomainSpecificNetworkProtocolEvent)
@@ -33,12 +52,22 @@ public struct NetworkProtocolEvent: Sendable, Equatable, CustomStringConvertible
 
         static func == (lhs: NetworkProtocolEvent.InternalEvent, rhs: NetworkProtocolEvent.InternalEvent) -> Bool {
             switch (lhs, rhs) {
+            case (.flowControlChanged(let lEvent), .flowControlChanged(let rEvent)):
+                return lEvent == rEvent
+            case (.linkCongestion(let lInfo), .linkCongestion(let rInfo)):
+                return lInfo == rInfo
             case (.viabilityChanged(let lEvent), .viabilityChanged(let rEvent)):
                 return lEvent == rEvent
             case (.quic(let lEvent), .quic(let rEvent)):
                 return lEvent == rEvent
             case (.pathPrimaryChanged(let lEvent), .pathPrimaryChanged(let rEvent)):
                 return lEvent == rEvent
+            case (.doNotReuse, .doNotReuse):
+                return true
+            case (.handshakeComplete(let lReport), .handshakeComplete(let rReport)):
+                return lReport == rReport
+            case (.delayStartChildFlow(let lDelay), .delayStartChildFlow(let rDelay)):
+                return lDelay == rDelay
             default:
                 return false
             }
@@ -76,6 +105,49 @@ public struct NetworkProtocolEvent: Sendable, Equatable, CustomStringConvertible
         .init(internalEvent: .pathPrimaryChanged(primary: false))
     }
 
+    static public var flowControlled: NetworkProtocolEvent {
+        .init(internalEvent: .flowControlChanged(controlled: true))
+    }
+
+    static public var flowAllowed: NetworkProtocolEvent {
+        .init(internalEvent: .flowControlChanged(controlled: false))
+    }
+
+    static public func linkCongestion(_ info: LinkCongestionInfo) -> NetworkProtocolEvent {
+        .init(internalEvent: .linkCongestion(info: info))
+    }
+
+    /// A protocol finished its handshake, and describes it.
+    ///
+    /// Protocols send this by delivering their connected event; the report says which protocol it came from, so the
+    /// flow at the top of the stack can tell the transport's from a proxy's.
+    static func handshakeComplete(_ report: ProtocolEstablishmentReport) -> NetworkProtocolEvent {
+        .init(internalEvent: .handshakeComplete(report: report))
+    }
+
+    /// The report of the handshake this event announces, if it announces one.
+    public var handshakeReport: ProtocolEstablishmentReport? {
+        if case .handshakeComplete(let report) = internalEvent { return report }
+        return nil
+    }
+
+    /// The connection should not be used for anything new, such as another request, though what it carries can
+    /// finish.
+    static public var doNotReuse: NetworkProtocolEvent {
+        .init(internalEvent: .doNotReuse)
+    }
+
+    /// Whether the endpoint's child, which the stack is waiting on, should wait before it starts.
+    static public func delayStartChildFlow(_ delay: Bool) -> NetworkProtocolEvent {
+        .init(internalEvent: .delayStartChildFlow(delay: delay))
+    }
+
+    /// Whether this is a flow control event, and if so whether the flow is controlled.
+    public var flowControlState: Bool? {
+        if case .flowControlChanged(let controlled) = internalEvent { return controlled }
+        return nil
+    }
+
     #if !NETWORK_EMBEDDED
     public init(custom: (any DomainSpecificNetworkProtocolEvent)) {
         self.internalEvent = .custom(event: custom)
@@ -85,6 +157,14 @@ public struct NetworkProtocolEvent: Sendable, Equatable, CustomStringConvertible
     public var description: String {
         switch internalEvent {
         case .quic(let event): return event.description
+        case .flowControlChanged(let controlled):
+            return controlled ? "Flow Controlled" : "Flow Allowed"
+        case .linkCongestion(let info):
+            return
+                "Link Congestion (congestion: \(info.congestionCount), CE: \(info.congestionExperiencedCount), packets: \(info.packetCount))"
+        case .handshakeComplete(let report): return "Handshake Complete (\(report.protocolIdentifier.name))"
+        case .doNotReuse: return "Do Not Reuse"
+        case .delayStartChildFlow(let delay): return delay ? "Delay Start Child Flow" : "Start Child Flow"
         case .viabilityChanged(let viable):
             if viable {
                 return "Viable"
@@ -111,6 +191,7 @@ public struct ApplicationEvent: Sendable, Equatable, CustomStringConvertible {
     enum InternalEvent: Equatable {
         case dataStall
         case connectionIdle(idle: Bool)
+        case outboundDataPending(pending: Bool)
         case quic(event: QUICApplicationEvent)
         #if !NETWORK_EMBEDDED
         case custom(event: any DomainSpecificApplicationEvent)
@@ -120,6 +201,7 @@ public struct ApplicationEvent: Sendable, Equatable, CustomStringConvertible {
             switch (lhs, rhs) {
             case (.dataStall, .dataStall): return true
             case (.connectionIdle(let lState), .connectionIdle(let rState)): return lState == rState
+            case (.outboundDataPending(let lState), .outboundDataPending(let rState)): return lState == rState
             default:
                 return false
             }
@@ -131,6 +213,7 @@ public struct ApplicationEvent: Sendable, Equatable, CustomStringConvertible {
         switch internalEvent {
         case .dataStall: return nil
         case .connectionIdle: return nil
+        case .outboundDataPending: return nil
         case .quic(let event): return event.domain
         #if !NETWORK_EMBEDDED
         case .custom(let event): return event.domain
@@ -154,6 +237,14 @@ public struct ApplicationEvent: Sendable, Equatable, CustomStringConvertible {
         .init(internalEvent: .connectionIdle(idle: false))
     }
 
+    static public var outboundDataBatchStart: ApplicationEvent {
+        .init(internalEvent: .outboundDataPending(pending: true))
+    }
+
+    static public var outboundDataBatchEnd: ApplicationEvent {
+        .init(internalEvent: .outboundDataPending(pending: false))
+    }
+
     public init(quicEvent: QUICApplicationEvent) {
         self.internalEvent = .quic(event: quicEvent)
     }
@@ -172,6 +263,12 @@ public struct ApplicationEvent: Sendable, Equatable, CustomStringConvertible {
                 return "Connection Idle"
             } else {
                 return "Connection Reused"
+            }
+        case .outboundDataPending(let pending):
+            if pending {
+                return "Outbound Data Pending"
+            } else {
+                return "Outbound Data No Longer Pending"
             }
         case .quic(let event): return event.description
         #if !NETWORK_EMBEDDED
@@ -208,52 +305,6 @@ public protocol DomainSpecificApplicationEvent: Sendable, Equatable {
     var domain: NetworkEventDomain { get }
 }
 #endif
-
-@_spi(ProtocolProvider)
-@available(Network 0.1.0, *)
-public enum QUICEvent: DomainSpecificNetworkProtocolEvent {
-    public var domain: NetworkEventDomain { .init(domain: "QUIC") }
-
-    #if !NETWORK_NO_SWIFT_QUIC
-    case newInboundConnectionID(_ connectionID: QUICConnectionID)
-    case retiredInboundConnectionID(_ connectionID: QUICConnectionID)
-    case newOutboundConnectionID(_ connectionID: QUICConnectionID)
-    case retiredOutboundConnectionID(_ connectionID: QUICConnectionID)
-    #endif
-    case remoteBidirectionalStreamsBlocked(maximumStreams: Int)
-    case remoteUnidirectionalStreamsBlocked(maximumStreams: Int)
-    case maxStreamsLimitBidirectionalUpdated(maximumStreams: Int)
-    case maxStreamsLimitUnidirectionalUpdated(maximumStreams: Int)
-    case earlyDataRejected
-    case receivedRemoteTransportParameters(transportParameters: [UInt8])
-
-    public var description: String {
-        switch self {
-        #if !NETWORK_NO_SWIFT_QUIC
-        case .newInboundConnectionID(let connectionID):
-            return "QUIC: New inbound connection ID: \(connectionID)"
-        case .retiredInboundConnectionID(let connectionID):
-            return "QUIC: Retired inbound connection ID: \(connectionID)"
-        case .newOutboundConnectionID(let connectionID):
-            return "QUIC: New outbound connection ID: \(connectionID)"
-        case .retiredOutboundConnectionID(let connectionID):
-            return "QUIC: Retired outbound connection ID: \(connectionID)"
-        #endif
-        case .remoteBidirectionalStreamsBlocked(let maximumStreams):
-            return "QUIC: Remote bidirectional streams blocked: \(maximumStreams)"
-        case .remoteUnidirectionalStreamsBlocked(let maximumStreams):
-            return "QUIC: Remote unidirectional streams blocked: \(maximumStreams)"
-        case .maxStreamsLimitBidirectionalUpdated(let maximumStreams):
-            return "QUIC: Remote bidirectional stream limit updated to: \(maximumStreams)"
-        case .maxStreamsLimitUnidirectionalUpdated(let maximumStreams):
-            return "QUIC: Remote unidirectional stream limit updated to: \(maximumStreams)"
-        case .earlyDataRejected:
-            return "QUIC: Early data rejected"
-        case .receivedRemoteTransportParameters:
-            return "QUIC: Received remote transport parameters"
-        }
-    }
-}
 
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)

@@ -19,7 +19,11 @@ import XCTest
 #if canImport(SwiftNetwork)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import SwiftNetwork
 #elseif canImport(Network)
-@_spi(Essentials) @_spi(ProtocolProvider) import Network
+@_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
+#endif
+
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
 #endif
 
 @available(Network 0.1.0, *)
@@ -79,7 +83,8 @@ final class SwiftNetworkUDPTests: NetTestCase {
         outputPacket: [UInt8],
         inputPacket: [UInt8],
         secondaryInputPacket: [UInt8]? = nil,
-        expectBadInput: Bool = false
+        expectBadInput: Bool = false,
+        validateMetrics: Bool = false
     ) {
         let parameters = Parameters()
 
@@ -88,36 +93,42 @@ final class SwiftNetworkUDPTests: NetTestCase {
         context.async {
             defer { expectation.fulfill() }
             let path = PathProperties(parameters: parameters)
+            let storage = TestNetworkProtocolStorage(context: context)
 
-            let reference = UDPProtocol.instance(context: context)
+            let (udpUpper, udpLower) = storage.createTestUDPInstance()
             let udpOptions = UDPProtocol.options()
             udpOptions.noMetadata = true
             udpOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 1)
-            udpOptions.setProtocolInstance(reference)
+            udpOptions.setProtocolInstance(udpUpper.identifier)
             parameters.defaultStack.transport = .udp(udpOptions)
 
-            let udpLinkage = OutboundDatagramLinkage(reference: reference)
-            let upperHarness = DatagramUpperHarness(
+            let (upperHarness, upperHarnessLinkage) = storage.createDatagramUpperHarness(
                 identifier: "Client",
                 local: localEndpoint,
                 remote: remoteEndpoint,
                 parameters: parameters,
                 path: path,
-                context: context,
-                lowerProtocol: udpLinkage
+                context: context
             )
-            XCTAssertNotNil(upperHarness, "Failed to attach UDP to upper harness")
-            guard let upperHarness else {
-                return
+            do {
+                try upperHarnessLinkage.invokeAttachLowerProtocol(
+                    udpLower,
+                    remote: remoteEndpoint,
+                    local: localEndpoint,
+                    parameters: parameters,
+                    path: path
+                )
+            } catch {
+                XCTAssertTrue(false, "Failed to attach UDP to upper harness")
             }
 
-            let lowerHarness = DatagramLowerHarness(
+            let (lowerHarness, lowerHarnessLinkage) = storage.createDatagramLowerHarness(
                 identifier: "Client",
                 context: context
             )
             do {
-                try reference.attachLowerDatagramProtocol(
-                    lowerHarness.reference,
+                try udpUpper.invokeAttachLowerProtocol(
+                    lowerHarnessLinkage,
                     remote: remoteEndpoint,
                     local: localEndpoint,
                     parameters: parameters,
@@ -169,6 +180,28 @@ final class SwiftNetworkUDPTests: NetTestCase {
 
                 XCTAssertEqual(expectedInputData, readApplicationData, "Failed to read expected UDP input data")
             }
+            if validateMetrics {
+                let metrics = upperHarness.getMetrics(requestedNetworkMetric: .dataTransferSnapshot)
+                XCTAssertNotNil(metrics)
+                switch metrics {
+                case .dataTransferSnapshot(let snapshot):
+                    XCTAssertEqual(
+                        snapshot.receivedTransportByteCount,
+                        UInt64(inputPacket.count - UDPProtocol.headerLength)
+                    )
+                    XCTAssertEqual(
+                        snapshot.sentTransportByteCount,
+                        UInt64(outputPacket.count - UDPProtocol.headerLength)
+                    )
+                    // UDP only fills in the transport byte counts; everything else stays at its default
+                    var expectedSnapshot = DataTransferSnapshot()
+                    expectedSnapshot.receivedTransportByteCount = snapshot.receivedTransportByteCount
+                    expectedSnapshot.sentTransportByteCount = snapshot.sentTransportByteCount
+                    XCTAssertEqual(snapshot, expectedSnapshot)
+                default:
+                    XCTFail("Failed to get UDP harness metrics")
+                }
+            }
 
             upperHarness.stop()
             upperHarness.teardown()
@@ -186,6 +219,16 @@ final class SwiftNetworkUDPTests: NetTestCase {
         )
     }
 
+    func testUDPIPv4WithMetrics() {
+        internalTestUDP(
+            localEndpoint: Endpoint(address: IPv4Address(SwiftNetworkUDPTests.localIPv4Address)!, port: 1234),
+            remoteEndpoint: Endpoint(address: IPv4Address(SwiftNetworkUDPTests.remoteIPv4Address)!, port: 2345),
+            outputPacket: SwiftNetworkUDPTests.outputIPv4Packet,
+            inputPacket: SwiftNetworkUDPTests.inputIPv4Packet,
+            validateMetrics: true
+        )
+    }
+
     func testUDPIPv6() {
         internalTestUDP(
             localEndpoint: Endpoint(address: IPv6Address(SwiftNetworkUDPTests.localIPv6Address)!, port: 1234),
@@ -193,6 +236,125 @@ final class SwiftNetworkUDPTests: NetTestCase {
             outputPacket: SwiftNetworkUDPTests.outputIPv6Packet,
             inputPacket: SwiftNetworkUDPTests.inputIPv6Packet
         )
+    }
+
+    func internalTestUDPChecksumFlags(
+        localEndpoint: Endpoint,
+        remoteEndpoint: Endpoint,
+        fullChecksumOffload: Bool,
+        preferNoChecksum: Bool = false,
+        validateOutbound: @escaping (DatagramLowerHarness<TestDatagramLinkageFamily>) -> Void
+    ) {
+        let parameters = Parameters()
+        let expectation = XCTestExpectation()
+        let context = parameters.context
+        context.async {
+            defer { expectation.fulfill() }
+            let path = PathProperties(parameters: parameters)
+            let storage = TestNetworkProtocolStorage(context: context)
+
+            let (udpUpper, udpLower) = storage.createTestUDPInstance()
+            let udpOptions = UDPProtocol.options()
+            udpOptions.fullChecksumOffload = fullChecksumOffload
+            udpOptions.preferNoChecksum = preferNoChecksum
+            udpOptions.noMetadata = true
+            udpOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 1)
+            udpOptions.setProtocolInstance(udpUpper.identifier)
+            parameters.defaultStack.transport = .udp(udpOptions)
+
+            let (upperHarness, upperHarnessLinkage) = storage.createDatagramUpperHarness(
+                identifier: "Client",
+                local: localEndpoint,
+                remote: remoteEndpoint,
+                parameters: parameters,
+                path: path,
+                context: context
+            )
+            do {
+                try upperHarnessLinkage.invokeAttachLowerProtocol(
+                    udpLower,
+                    remote: remoteEndpoint,
+                    local: localEndpoint,
+                    parameters: parameters,
+                    path: path
+                )
+            } catch {
+                XCTFail("Failed to attach UDP to upper harness")
+                return
+            }
+
+            let (lowerHarness, lowerHarnessLinkage) = storage.createDatagramLowerHarness(
+                identifier: "Client",
+                context: context
+            )
+            do {
+                try udpUpper.invokeAttachLowerProtocol(
+                    lowerHarnessLinkage,
+                    remote: remoteEndpoint,
+                    local: localEndpoint,
+                    parameters: parameters,
+                    path: path
+                )
+            } catch {
+                XCTFail("Failed to attach UDP to lower harness")
+                return
+            }
+
+            upperHarness.start { connected in
+                XCTAssertTrue(connected, "UDP failed to become connected")
+            }
+
+            var message = SwiftNetworkUDPTests.outputMessage
+            XCTAssertTrue(message.withUTF8 { upperHarness.write($0.map { $0 }) }, "Failed to write")
+
+            validateOutbound(lowerHarness)
+
+            upperHarness.stop()
+            upperHarness.teardown()
+        }
+        wait(for: [expectation], timeout: 10.0)
+    }
+
+    func testUDPIPv4FullChecksumOffload() {
+        internalTestUDPChecksumFlags(
+            localEndpoint: Endpoint(address: IPv4Address(SwiftNetworkUDPTests.localIPv4Address)!, port: 1234),
+            remoteEndpoint: Endpoint(address: IPv4Address(SwiftNetworkUDPTests.remoteIPv4Address)!, port: 2345),
+            fullChecksumOffload: true
+        ) { lowerHarness in
+            let flags = lowerHarness.pendingOutboundPackets.peekFirstFrame { $0.checksumOffloadFlags }
+            // udpv4 = 0x10, zeroInvert = 0x02 → 0x12
+            XCTAssertEqual(flags, 0x10 | 0x02, "Expected fullChecksumOffload flags for IPv4 UDP")
+        }
+    }
+
+    func testUDPIPv6FullChecksumOffload() {
+        internalTestUDPChecksumFlags(
+            localEndpoint: Endpoint(address: IPv6Address(SwiftNetworkUDPTests.localIPv6Address)!, port: 1234),
+            remoteEndpoint: Endpoint(address: IPv6Address(SwiftNetworkUDPTests.remoteIPv6Address)!, port: 2345),
+            fullChecksumOffload: true
+        ) { lowerHarness in
+            let flags = lowerHarness.pendingOutboundPackets.peekFirstFrame { $0.checksumOffloadFlags }
+            // udpv6 = 0x40, zeroInvert = 0x02 → 0x42
+            XCTAssertEqual(flags, 0x40 | 0x02, "Expected fullChecksumOffload flags for IPv6 UDP")
+        }
+    }
+
+    func testUDPIPv4NoChecksum() {
+        internalTestUDPChecksumFlags(
+            localEndpoint: Endpoint(address: IPv4Address(SwiftNetworkUDPTests.localIPv4Address)!, port: 1234),
+            remoteEndpoint: Endpoint(address: IPv4Address(SwiftNetworkUDPTests.remoteIPv4Address)!, port: 2345),
+            fullChecksumOffload: false,
+            preferNoChecksum: true
+        ) { lowerHarness in
+            guard let packet = lowerHarness.extractLastOutboundPacket() else {
+                XCTFail("No outbound packet")
+                return
+            }
+            // Everything should be zero here
+            XCTAssertTrue(packet.count >= 8, "Packet too short")
+            XCTAssertEqual(packet[6], 0x00, "Checksum high byte should be zero")
+            XCTAssertEqual(packet[7], 0x00, "Checksum low byte should be zero")
+        }
     }
 
     func testBadChecksumUDPIPv4() {
@@ -243,79 +405,97 @@ final class SwiftNetworkUDPTests: NetTestCase {
         context.async {
             defer { expectation.fulfill() }
 
+            let storage = TestNetworkProtocolStorage(context: context)
+
             let clientPath = PathProperties(parameters: clientParameters)
-            let clientReference = UDPProtocol.instance(context: clientParameters.context)
+            let (clientUDPUpper, clientUDPLower) = storage.createTestUDPInstance()
             let clientOptions = UDPProtocol.options()
             clientOptions.noMetadata = true
             clientOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 1)
-            clientOptions.setProtocolInstance(clientReference)
+            clientOptions.setProtocolInstance(clientUDPUpper.identifier)
             clientParameters.defaultStack.transport = .udp(clientOptions)
 
-            let clientUDPLinkage = OutboundDatagramLinkage(reference: clientReference)
-            let clientUpperHarness = DatagramUpperHarness(
+            let (clientUpperHarness, clientUpperHarnessLinkage) = storage.createDatagramUpperHarness(
                 identifier: "Client",
                 local: clientEndpoint,
                 remote: serverEndpoint,
                 parameters: clientParameters,
                 path: clientPath,
-                context: clientParameters.context,
-                lowerProtocol: clientUDPLinkage
+                context: clientParameters.context
             )
-            XCTAssertNotNil(clientUpperHarness, "Failed to attach UDP to client input harness")
-            guard let clientUpperHarness else {
-                return
-            }
-
-            let clientLowerHarness = DatagramLowerHarness(identifier: "Client", context: clientParameters.context)
-            clientLowerHarness.maximumOutputSize = 9000
             do {
-                try clientReference.attachLowerDatagramProtocol(
-                    clientLowerHarness.reference,
+                try clientUpperHarnessLinkage.invokeAttachLowerProtocol(
+                    clientUDPLower,
                     remote: serverEndpoint,
                     local: clientEndpoint,
                     parameters: clientParameters,
                     path: clientPath
                 )
             } catch {
-                XCTAssertTrue(false, "Failed to attach UDP to lower harness")
+                XCTAssertTrue(false, "Failed to attach UDP to client upper harness")
+            }
+
+            let (clientLowerHarness, clientLowerHarnessLinkage) = storage.createDatagramLowerHarness(
+                identifier: "Client",
+                context: clientParameters.context
+            )
+            clientLowerHarness.maximumOutputSize = 9000
+            do {
+                try clientUDPUpper.invokeAttachLowerProtocol(
+                    clientLowerHarnessLinkage,
+                    remote: serverEndpoint,
+                    local: clientEndpoint,
+                    parameters: clientParameters,
+                    path: clientPath
+                )
+            } catch {
+                XCTAssertTrue(false, "Failed to attach UDP to client lower harness")
             }
 
             let serverParameters = Parameters()
             let serverPath = PathProperties(parameters: serverParameters)
-            let serverReference = UDPProtocol.instance(context: serverParameters.context)
+            let (serverUDPUpper, serverUDPLower) = storage.createTestUDPInstance()
             let serverOptions = UDPProtocol.options()
             serverOptions.noMetadata = true
             serverOptions.setLogID(prefix: "L", parent: "1", protocolLogIDNumber: 1)
-            serverOptions.setProtocolInstance(serverReference)
+            serverOptions.setProtocolInstance(serverUDPUpper.identifier)
             serverParameters.defaultStack.transport = .udp(serverOptions)
 
-            let serverUDPLinkage = OutboundDatagramLinkage(reference: serverReference)
-            let serverUpperHarness = DatagramUpperHarness(
+            let (serverUpperHarness, serverUpperHarnessLinkage) = storage.createDatagramUpperHarness(
                 identifier: "Server",
                 local: serverEndpoint,
                 remote: clientEndpoint,
                 parameters: serverParameters,
                 path: serverPath,
-                context: serverParameters.context,
-                lowerProtocol: serverUDPLinkage
+                context: serverParameters.context
             )
-            XCTAssertNotNil(serverUpperHarness, "Failed to attach UDP to server input harness")
-            guard let serverUpperHarness else {
-                return
-            }
-
-            let serverLowerHarness = DatagramLowerHarness(identifier: "Server", context: serverParameters.context)
-            serverLowerHarness.maximumOutputSize = 9000
             do {
-                try serverReference.attachLowerDatagramProtocol(
-                    serverLowerHarness.reference,
+                try serverUpperHarnessLinkage.invokeAttachLowerProtocol(
+                    serverUDPLower,
                     remote: clientEndpoint,
                     local: serverEndpoint,
                     parameters: serverParameters,
                     path: serverPath
                 )
             } catch {
-                XCTAssertTrue(false, "Failed to attach UDP server to lower harness")
+                XCTAssertTrue(false, "Failed to attach UDP to server upper harness")
+            }
+
+            let (serverLowerHarness, serverLowerHarnessLinkage) = storage.createDatagramLowerHarness(
+                identifier: "Server",
+                context: serverParameters.context
+            )
+            serverLowerHarness.maximumOutputSize = 9000
+            do {
+                try serverUDPUpper.invokeAttachLowerProtocol(
+                    serverLowerHarnessLinkage,
+                    remote: clientEndpoint,
+                    local: serverEndpoint,
+                    parameters: serverParameters,
+                    path: serverPath
+                )
+            } catch {
+                XCTAssertTrue(false, "Failed to attach UDP to server lower harness")
             }
 
             clientUpperHarness.start { connected in

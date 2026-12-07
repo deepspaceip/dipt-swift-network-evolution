@@ -22,6 +22,12 @@ internal import DequeModule
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -41,7 +47,7 @@ struct QUICStreamIDState: ~Copyable {
     var remoteMaxStreamID: QUICStreamID?
     var localMaxStreamID: QUICStreamID?
     private(set) var activeStreams: Int = 0
-    private(set) var pendingStartStreams: [QUICStreamInstance] = []
+    private(set) var pendingStartStreams: [MultiplexedFlowIdentifier] = []
 
     init(_ type: QUICStreamType) {
         self.streamType = type
@@ -60,28 +66,29 @@ struct QUICStreamIDState: ~Copyable {
         activeStreams
     }
 
-    mutating func addPending(_ stream: QUICStreamInstance) {
+    mutating func addPending(_ stream: inout QUICStreamInstance) {
         guard !stream.pendingStart else {
             stream.log.error("Stream is already marked pendingStart \(logContext)")
             return
         }
         // streamID's will be nil if pending so check by identifier
-        guard !pendingStartStreams.contains(where: { $0.identifier == stream.identifier }) else {
+        let flowID = stream.flowIdentifier
+        guard !pendingStartStreams.contains(flowID) else {
             stream.log.error("Stream is already on pending list \(logContext)")
             return
         }
-        pendingStartStreams.append(stream)
+        pendingStartStreams.append(flowID)
         stream.pendingStart = true
         let logContext = self.logContext
         stream.log.debug("Is pending \(logContext)")
     }
 
-    mutating func removePending(_ stream: QUICStreamInstance) {
+    mutating func removePending(_ stream: inout QUICStreamInstance) {
         guard stream.pendingStart else {
             stream.log.error("Stream is not marked pendingStart \(logContext)")
             return
         }
-        guard let index = pendingStartStreams.firstIndex(where: { $0.identifier == stream.identifier })
+        guard let index = pendingStartStreams.firstIndex(of: stream.flowIdentifier)
         else {
             stream.log.error("Stream is not on pending list \(logContext)")
             return
@@ -92,17 +99,12 @@ struct QUICStreamIDState: ~Copyable {
         stream.log.debug("Is no longer pending \(logContext)")
     }
 
-    mutating func removeAllPending() {
-        while !pendingStartStreams.isEmpty {
-            let stream = pendingStartStreams.popLast()!
-            guard stream.pendingStart else {
-                stream.log.error(
-                    "Stream is not marked pendingStart \(logContext)"
-                )
-                return
-            }
-            stream.pendingStart = false
-        }
+    // Empties the pending list, handing back the streams that were on it. The caller clears each
+    // stream's `pendingStart` flag, since streams are only reachable through the connection.
+    mutating func removeAllPending() -> [MultiplexedFlowIdentifier] {
+        let removed = pendingStartStreams
+        pendingStartStreams.removeAll()
+        return removed
     }
 
     mutating func allocateNewOutboundStreamID(
@@ -141,12 +143,13 @@ struct QUICStreamIDState: ~Copyable {
     func checkInboundStreamID(
         _ streamID: QUICStreamID,
         server isServer: Bool,
-        connection: QUICConnection
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
     ) -> (valid: Bool, checkZombie: Bool) {
 
         guard let nextInboundStreamID else {
             connection.log.fault("nextInboundStreamID is invalid")
-            connection.close(with: .internalError, "inconsistent next inbound stream ID")
+            connection.close(with: .internalError, "inconsistent next inbound stream ID", in: &eventContext)
             return (valid: false, checkZombie: false)
         }
 
@@ -164,7 +167,7 @@ struct QUICStreamIDState: ~Copyable {
                 connection.log.error(
                     "Peer is attempting to open an invalid stream (\(streamID)); our role is \(isServer ? "server" : "client") (last \(logContext) \(largestOutboundStreamID?.description ?? "nil"))"
                 )
-                connection.close(with: .streamStateError, "invalid stream ID")
+                connection.close(with: .streamStateError, "invalid stream ID", in: &eventContext)
 
                 return (valid: false, checkZombie: false)
             }
@@ -174,7 +177,7 @@ struct QUICStreamIDState: ~Copyable {
             connection.log.error(
                 "Stream ID \(streamID) exceeded the maximum allowed"
             )
-            connection.close(with: .streamLimitError, "exceeded maximum stream ID")
+            connection.close(with: .streamLimitError, "exceeded maximum stream ID", in: &eventContext)
 
             return (valid: false, checkZombie: false)
         }
@@ -270,7 +273,7 @@ struct QUICStreamIDState: ~Copyable {
         let logContext = self.logContext
         let remoteMaxStreamID = self.remoteMaxStreamID
         Logger.proto.debug(
-            "\(logIDString) \(logContext) got newMaxStreams=\(newMaxStreams) which gives remoteMaxStreamID=\(remoteMaxStreamID?.description ?? "unknown")"
+            "\(logIDString) \(logContext) Got newMaxStreams=\(newMaxStreams) which gives remoteMaxStreamID=\(remoteMaxStreamID?.description ?? "unknown")"
         )
         #endif
     }
@@ -292,7 +295,7 @@ struct QUICStreamIDState: ~Copyable {
         let logContext = self.logContext
         let localMaxStreamID = self.localMaxStreamID
         Logger.proto.debug(
-            "\(logIDString) \(logContext) got newMaxStreams=\(newMaxStreams) which gives localMaxStreamID=\(localMaxStreamID?.description ?? "unknown")"
+            "\(logIDString) \(logContext) Got newMaxStreams=\(newMaxStreams) which gives localMaxStreamID=\(localMaxStreamID?.description ?? "unknown")"
         )
         #endif
     }
@@ -307,25 +310,36 @@ struct StreamListMembership: OptionSet {
     static let pendingReassemblyDequeue = StreamListMembership(rawValue: 1 << 1)
     static let sendable = StreamListMembership(rawValue: 1 << 2)
     static let unblockedSend = StreamListMembership(rawValue: 1 << 3)
+    static let awaitingOutboundRoom = StreamListMembership(rawValue: 1 << 4)
+    static let reopenedOutboundRoom = StreamListMembership(rawValue: 1 << 5)
 
     var description: String {
         switch self {
         case .none: return "none"
         case .pendingReassemblyDequeue: return "pendingReassemblyDequeue"
+        case .sendable: return "sendable"
         case .unblockedSend: return "unblockedSend"
+        case .awaitingOutboundRoom: return "awaitingOutboundRoom"
+        case .reopenedOutboundRoom: return "reopenedOutboundRoom"
         default: return "none"
         }
     }
 }
+
+// MARK: QUIC Stream
 
 // QUICStreamList is designed to hold a list of flow identifiers that fit different list types.
 // For example, pendingReassemblyDequeue, sendable, and unblockedSend lists.
 // Note that QUICStreamList only holds the flow identifiers that are used to lookup
 // the actual streams held in the multiplexedFlows dictionary already.
 // Also note that a flow identifier can exist in multiple lists at one time.
+//
+// Because the list stores only identifiers, it does not depend on the connection's linkage
+// families; the operations that need to resolve an identifier back to a stream are generic
+// over the families instead.
 @available(Network 0.1.0, *)
 struct QUICStreamList: ~Copyable {
-    private var list: [MultiplexedFlowIdentifier] = []
+    private var list = Deque<MultiplexedFlowIdentifier>(minimumCapacity: 4)
     private let name: StaticString
     private let listType: StreamListMembership
 
@@ -338,6 +352,13 @@ struct QUICStreamList: ~Copyable {
     static func unblockedSendStreamList() -> QUICStreamList {
         QUICStreamList(
             listType: .unblockedSend,
+            name: #function
+        )
+    }
+
+    static func awaitingOutboundRoomList() -> QUICStreamList {
+        QUICStreamList(
+            listType: .awaitingOutboundRoom,
             name: #function
         )
     }
@@ -355,33 +376,28 @@ struct QUICStreamList: ~Copyable {
         list.count
     }
 
-    mutating func append(_ stream: QUICStreamInstance) {
+    mutating func append(_ stream: inout QUICStreamInstance) {
         guard !stream.listMembership.contains(listType) else {
-            stream.log.error("Stream is already in list: \(name)")
             return
         }
-        let identifier = stream.identifier
-        guard !list.contains(where: { $0 == identifier }) else {
-            stream.log.error("Stream is already on list")
-            return
-        }
-        list.append(identifier)
+        list.append(stream.flowIdentifier)
         stream.listMembership.insert(listType)
     }
 
-    mutating func removeFirst(connection: QUICConnection) -> QUICStreamInstance? {
+    // The kind of list this is, so a caller that resolves an identifier popped from the list can
+    // clear the matching membership on the stream.
+    var membership: StreamListMembership { listType }
+
+    // Pops the next stream identifier. The stream is only reachable through the connection, so the
+    // caller removes `membership` from it.
+    mutating func removeFirstIdentifier() -> MultiplexedFlowIdentifier? {
         guard !list.isEmpty else {
             return nil
         }
-        let streamIdentifier = list.removeFirst()
-        guard let stream = connection.flow(for: streamIdentifier) else {
-            return nil
-        }
-        stream.listMembership.remove(listType)
-        return stream
+        return list.removeFirst()
     }
 
-    mutating func remove(_ stream: QUICStreamInstance) {
+    mutating func remove(_ stream: inout QUICStreamInstance) {
         let name = self.name
         guard stream.listMembership.contains(listType) else {
             stream.log.error(
@@ -390,7 +406,7 @@ struct QUICStreamList: ~Copyable {
             return
         }
 
-        let identifier = stream.identifier
+        let identifier = stream.flowIdentifier
         guard let index = list.firstIndex(of: identifier) else {
             stream.log.error("Stream is not on \(name)")
             return
@@ -400,75 +416,34 @@ struct QUICStreamList: ~Copyable {
         stream.log.debug("Removed from \(name)")
     }
 
-    mutating func removeAll(connection: QUICConnection) {
-        while !list.isEmpty {
-            guard let identifier = list.popLast() else {
-                break
-            }
-            if let stream = connection.flow(for: identifier) {
-                guard stream.listMembership.contains(listType) else {
-                    let name = self.name
-                    connection.log.error("Stream is not marked in \(name)")
-                    return
-                }
-                stream.listMembership.remove(listType)
-            }
+    // Empties the list, handing back the identifiers that were on it. The caller removes
+    // `membership` from each of the streams.
+    mutating func removeAllIdentifiers() -> [MultiplexedFlowIdentifier] {
+        var removed: [MultiplexedFlowIdentifier] = []
+        removed.reserveCapacity(list.count)
+        while let identifier = list.popLast() {
+            removed.append(identifier)
         }
-    }
-
-    func streamList(
-        continueAfterStreamID: QUICStreamID?,
-        connection: QUICConnection
-    ) -> [QUICStreamInstance] {
-        var result: [QUICStreamInstance] = []
-        var foundStart = continueAfterStreamID == nil
-        for identifier in list {
-            guard let stream = connection.flow(for: identifier) else {
-                continue
-            }
-            if !foundStart {
-                if stream.streamID == continueAfterStreamID {
-                    foundStart = true
-                }
-                continue
-            }
-            result.append(stream)
-        }
-        return result
+        return removed
     }
 }
 
-// MARK: QUIC Stream
-
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
-public final class QUICStreamInstance: MultiplexedStreamFlow<QUICConnection>,
-    UnidirectionalAbortingStreamFlow, EarlyDataStreamFlow
+public struct QUICStreamInstance: ~Copyable, AutomaticUpperStreamProcessing, UnidirectionalAbortingStreamFlow,
+    EarlyDataStreamFlow
 {
-    private(set) var streamID: QUICStreamID?
-    var logPrefix: String = ""
-    var streamMetadata = QUICStreamProtocol.QUICStreamMetadata()
+    public typealias ParentProtocol = QUICConnection
+    public typealias UpperProtocol = BaseInboundStreamLinkage
 
-    @_optimize(speed)
-    override public var reference: ProtocolInstanceReference {
-        var reference = ProtocolInstanceReference(quicStream: self)
-        reference.parentReference = parentProtocol.reference
-        return reference
-    }
+    // The generic stream flow: identity, upper linkage and the queues shared with the application.
+    // A QUIC stream lives inline in its connection's flow table, so nothing here is reference counted.
+    @usableFromInline
+    var base: MultiplexedStreamFlow<QUICConnection, BaseInboundStreamLinkage>
 
-    var flowControlState = FlowControlState(isStream: true)
-    var flowControlStreamState = FlowControlStreamState()
-
-    var finalSize: UInt64?
-    // Bytes dequeued and delivered to the application
-    private var bytesDequeued: UInt64 = 0
-
-    var sendBuffer = StreamSendBuffer()
-    var reassemblyQueue = ReassemblyQueue()
+    // Field ordering for QUICStreamInstance is important because it makes sure we are not taking
+    // extra hits for padding.
     var listMembership: StreamListMembership = .none
-
-    var sendState = QUICSendStreamState()
-    var receiveState = QUICReceiveStreamState()
 
     struct Flags: OptionSet {
         init(rawValue: Self.RawValue) {
@@ -493,6 +468,162 @@ public final class QUICStreamInstance: MultiplexedStreamFlow<QUICConnection>,
         static let applicationMarkedIdle = Flags(rawValue: 1 << 15)
     }
     private var flags = Flags()
+
+    // The metadata is made when something asks for it: most streams are never asked, and it is
+    // shared with whoever asked, so a stream's later changes (ID, application error) reach them.
+    // QUICStreamMetadata cannot be copied, so the shared ProtocolMetadata holds it.
+    private var streamMetadataStorage: ProtocolMetadata<QUICStreamProtocol>?
+
+    // Returns the cached streamMetadataStorage if available
+    mutating func streamMetadata(
+        messageIdentifier: @autoclosure () -> SystemUUID = SystemUUID()
+    ) -> ProtocolMetadata<QUICStreamProtocol> {
+        if let made = self.streamMetadataStorage { return made }
+        let made = ProtocolMetadata<QUICStreamProtocol>(
+            protocolIdentifier: QUICStreamProtocol.identifier,
+            perProtocolMetadata: QUICStreamProtocol.QUICStreamMetadata(),
+            messageIdentifier: messageIdentifier()
+        )
+        made.mutablePerProtocolMetadata { $0?.replaceConnectionMetadata(self.parentProtocol.connectionMetadata) }
+        self.fillStreamMetadataID(made)
+        // Errors recorded before anyone asked for the metadata are still reported through it.
+        if let applicationError = self.inboundApplicationError ?? self.outboundApplicationError {
+            made.mutablePerProtocolMetadata { $0?.applicationError = applicationError }
+        }
+        self.streamMetadataStorage = made
+        return made
+    }
+
+    /// Updates the metadata's application error if one was made. The error is also kept in
+    /// `inboundApplicationError` / `outboundApplicationError`, which `streamMetadata()` reads when it
+    /// makes the metadata, so a stream nobody asked about does not pay for it.
+    mutating func updateStreamMetadataApplicationError(_ code: UInt64) {
+        guard let made = self.streamMetadataStorage else { return }
+        made.mutablePerProtocolMetadata { $0?.applicationError = code }
+    }
+
+    /// Brings the metadata, if one was made, up to date with the stream's ID.
+    mutating func updateStreamMetadataID() {
+        guard let made = self.streamMetadataStorage else { return }
+        self.fillStreamMetadataID(made)
+    }
+
+    /// A stream without an ID yet (one waiting to start) reports 0 and the type it will have.
+    private func fillStreamMetadataID(_ metadata: ProtocolMetadata<QUICStreamProtocol>) {
+        let streamID = self.streamID?.value ?? 0
+        let streamType = self.streamID?.quicStreamType ?? (self.unidirectional ? .unidirectional : .bidirectional)
+        metadata.mutablePerProtocolMetadata {
+            $0?.streamID = streamID
+            $0?.streamType = streamType
+        }
+    }
+
+    var flowControlState = FlowControlState(isStream: true)
+    var flowControlStreamState = FlowControlStreamState()
+
+    var receive = QUICReceiveState()
+
+    // Using optional values here throws the padding off so use .max and vend back optional values
+    private var finalSizeStorage: UInt64 = .max
+    private var inboundApplicationErrorStorage: UInt64 = .max
+    private var outboundApplicationErrorStorage: UInt64 = .max
+    // QUICStreamID.maxValid is 2^62-1 and will reject anything above it so we use this to denote nil
+    private var streamIDStorage: UInt64 = .max
+    @inline(always)
+    var finalSize: UInt64? {
+        get { finalSizeStorage == .max ? nil : finalSizeStorage }
+        set { finalSizeStorage = newValue ?? .max }
+    }
+
+    /// The application error code for the inbound (receive) direction.
+    ///
+    /// Used for the `STOP_SENDING` frame.
+    @inline(always)
+    var inboundApplicationError: UInt64? {
+        get { inboundApplicationErrorStorage == .max ? nil : inboundApplicationErrorStorage }
+        set { inboundApplicationErrorStorage = newValue ?? .max }
+    }
+    /// The application error code for the outbound (send) direction.
+    ///
+    /// Used for the `RESET_STREAM` frame.
+    @inline(always)
+    var outboundApplicationError: UInt64? {
+        get { outboundApplicationErrorStorage == .max ? nil : outboundApplicationErrorStorage }
+        set { outboundApplicationErrorStorage = newValue ?? .max }
+    }
+    @inline(always)
+    private(set) var streamID: QUICStreamID? {
+        get { streamIDStorage == .max ? nil : QUICStreamID(streamIDStorage)! }
+        set { streamIDStorage = newValue?.value ?? .max }
+    }
+
+    var send = QUICSendState()
+
+    public init(parent: QUICConnection, inbound: Bool) {
+        base = MultiplexedStreamFlow(parent: parent, inbound: inbound)
+    }
+
+    public init(parent: QUICConnection, inbound: Bool, in eventContext: inout NetworkContext.EventContext) {
+        base = MultiplexedStreamFlow(parent: parent, inbound: inbound, in: &eventContext)
+    }
+
+    // MARK: Forwarded flow state
+
+    public var parentProtocol: QUICConnection {
+        @inline(always) get { base.parentProtocol }
+        @inline(always) set { base.parentProtocol = newValue }
+    }
+    public var upper: BaseInboundStreamLinkage {
+        @inline(always) get { base.upper }
+        @inline(always) set { base.upper = newValue }
+    }
+    public var eventManager: ProtocolEventManager {
+        @inline(always) _read { yield base.eventManager }
+        @inline(always) _modify { yield &base.eventManager }
+    }
+    public var log: NetworkLoggerState {
+        @inline(always) _read { yield base.log }
+        @inline(always) _modify { yield &base.log }
+    }
+    public var upperSendQueue: FrameArray {
+        @inline(always) _read { yield base.upperSendQueue }
+        @inline(always) _modify { yield &base.upperSendQueue }
+    }
+    public var upperReceiveQueue: FrameArray {
+        @inline(always) _read { yield base.upperReceiveQueue }
+        @inline(always) _modify { yield &base.upperReceiveQueue }
+    }
+    public var maximumStreamDataSize: Int {
+        @inline(always) get { base.maximumStreamDataSize }
+        @inline(always) set { base.maximumStreamDataSize = newValue }
+    }
+    public var blockUpperSendQueue: Bool {
+        @inline(always) get { base.blockUpperSendQueue }
+        @inline(always) set { base.blockUpperSendQueue = newValue }
+    }
+    public var flowIdentifier: MultiplexedFlowIdentifier {
+        @inline(always) get { base.flowIdentifier }
+    }
+    public var identifier: InstanceIdentifier {
+        @inline(always) get { base.identifier }
+        @inline(always) set { base.identifier = newValue }
+    }
+
+    public func drainQueuedEventsForUpperProtocol(in eventContext: inout NetworkContext.EventContext) {
+        base.drainQueuedEventsForUpperProtocol(in: &eventContext)
+    }
+
+    public mutating func serviceUpperSendQueue(in eventContext: inout NetworkContext.EventContext) {
+        parentProtocol.serviceStreamDataToSend(stream: &self, in: &eventContext)
+    }
+
+    public func asLowerLinkage() -> UpperProtocol.PairedLowerLinkage {
+        BaseOutboundStreamLinkage(
+            quicConnection: parentProtocol,
+            flow: flowIdentifier,
+            identifier: identifier
+        )
+    }
 
     // Have sent DATA_BLOCKED for the stream without an increase
     var hasSentDataBlocked: Bool {
@@ -520,6 +651,14 @@ public final class QUICStreamInstance: MultiplexedStreamFlow<QUICConnection>,
     var closed: Bool {
         get { flags.contains(.closed) }
         set { if newValue { flags.insert(.closed) } else { flags.remove(.closed) } }
+    }
+    /// The error to report when the stream closes after both directions are done. A reset in either
+    /// direction is reported as `ECONNRESET`, so the app sees the same result regardless of whether
+    /// the RESET_STREAM ACK or the final read closes the stream.
+    var closeError: NetworkError? {
+        let wasReset =
+            sendState == .resetReceived || receiveState == .resetReceived || receiveState == .resetRead
+        return wasReset ? NetworkError.posix(ECONNRESET) : nil
     }
     var unidirectional: Bool {
         get { flags.contains(.unidirectional) }
@@ -596,32 +735,29 @@ public final class QUICStreamInstance: MultiplexedStreamFlow<QUICConnection>,
         set { if newValue { flags.insert(.applicationMarkedIdle) } else { flags.remove(.applicationMarkedIdle) } }
     }
 
-    func setup(
+    mutating func setup(
         streamID: QUICStreamID?,
         logPrefixer: LogPrefixer
     ) {
         self.streamID = streamID
         #if !DisableDebugLogging
         let streamIDString = if let streamID { streamID.description } else { "?" }
-        self.logPrefix = "[S\(streamIDString)]"
+        self.log.logPrefix = "[S\(streamIDString)]"
         #endif
-        if let _streamID = self.streamID {
-            self.streamMetadata.streamID = _streamID.value
-            self.streamMetadata.streamType = _streamID.quicStreamType
-        }
-        self.reassemblyQueue.log = NetworkLoggerState(logPrefixer.logIDString)
+        self.updateStreamMetadataID()
+        self.receive.reassemblyQueue.log = NetworkLoggerState(logPrefixer.logIDString)
     }
 
-    func resetStreamID(streamID: QUICStreamID) {
+    mutating func resetStreamID(streamID: QUICStreamID) {
         self.streamID = streamID
-        self.logPrefix = "[S\(streamID.description)]"
-
+        #if !DisableDebugLogging
+        self.log.logPrefix = "[S\(streamID.description)]"
+        #endif
         if streamID.isUnidirectional {
             self.unidirectional = true
         }
 
-        self.streamMetadata.streamID = streamID.value
-        self.streamMetadata.streamType = streamID.quicStreamType
+        self.updateStreamMetadataID()
     }
 
     deinit {
@@ -630,52 +766,61 @@ public final class QUICStreamInstance: MultiplexedStreamFlow<QUICConnection>,
         } else {
             log.debug("Deallocating unassigned stream")
         }
-        reassemblyQueue.dequeueAll()
-        // If handleStreamClose has already been called just return
-        guard !self.closed else {
-            return
+    }
+
+    // A struct's `deinit` cannot change its own state, so whatever must be given back before the
+    // stream goes away is done here. Whoever removes a stream from the flow table calls this first.
+    mutating func releaseResources() {
+        receive.reassemblyQueue.dequeueAll()
+        send.buffer.empty()
+    }
+
+    public mutating func teardown(in eventContext: inout NetworkContext.EventContext) {
+        receive.reassemblyQueue.dequeueAll()
+        guard !self.closed else { return }
+        self.send.buffer.empty()
+        parentProtocol.handleStreamClose(stream: &self, error: nil, in: &eventContext)
+    }
+
+    mutating func close(errorCode: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
+        self.send.buffer.empty()
+        parentProtocol.handleStreamClose(stream: &self, error: errorCode, in: &eventContext)
+    }
+
+    /// Releases this stream's event state from outside the protocol stack, for tests only.
+    mutating func destroyFromExternalTest() {
+        let streamIdentifier = identifier
+        let context = parentProtocol.context
+        streamIdentifier.fromExternal(in: &context.eventContext) { eventContext in
+            unregisterEventManager(in: &eventContext)
         }
-        self.sendBuffer.empty()
-        parentProtocol.handleStreamClose(stream: self, error: nil)
     }
 
-    func close(errorCode: NetworkError?) {
-        self.sendBuffer.empty()
-        parentProtocol.handleStreamClose(stream: self, error: errorCode)
-    }
-
-    /// The application error code for the inbound (receive) direction.
-    ///
-    /// Used for the `STOP_SENDING` frame.
-    var inboundApplicationError: UInt64?
-    /// The application error code for the outbound (send) direction.
-    ///
-    /// Used for the `RESET_STREAM` frame.
-    var outboundApplicationError: UInt64?
-
-    public func abortOutbound(error: NetworkError?) {
+    public mutating func abortOutbound(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
         self.outboundApplicationError = UInt64(error?.quicApplicationError ?? 0)
-        _ = parentProtocol.handleStopWrite(for: self)
-        parentProtocol.sendFrames()  // Send frames since this is an "external" call
+        let parent = parentProtocol
+        _ = parent.handleStopWrite(for: &self)
+        parent.sendFrames(in: &eventContext)
     }
 
-    public func abortInbound(error: NetworkError?) {
+    public mutating func abortInbound(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
         self.inboundApplicationError = UInt64(error?.quicApplicationError ?? 0)
-        parentProtocol.handleStopRead(for: self)
-        parentProtocol.sendFrames()  // Send frames since this is an "external" call
+        let parent = parentProtocol
+        parent.handleStopRead(for: &self)
+        parent.sendFrames(in: &eventContext)
     }
 
-    func emptyPendingData(connection: QUICConnection) {
+    mutating func emptyPendingData(connection: QUICConnection) {
         removePendingOutboundBytesFromFlowControl(connection: connection)
-        sendBuffer.empty()
+        send.buffer.empty()
     }
 
     // This processes an incoming STREAM frame belonging to a QUICStream
-    func processIncomingStream(
+    mutating func processIncomingStream(
         connection: QUICConnection,
-        frame: consuming FrameStreamReceived
+        frame: consuming FrameStreamReceived,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
-        log.datapath("processing")
         if self.pendingReportReady {
             self.flags.remove(.pendingReportReady)
         }
@@ -688,117 +833,112 @@ public final class QUICStreamInstance: MultiplexedStreamFlow<QUICConnection>,
 
         var result = true
         if self.receiveState.isReceivingData {
-            result = processIncomingStreamData(connection: connection, frame: frame)
+            result = processIncomingStreamData(connection: connection, frame: frame, in: &eventContext)
         } else {
             frame.frame.finalize(success: false)
         }
-        log.datapath("received bytes up to \(self.flowControlState.totalInOrderInboundBytesRead)")
+        log.datapath("Received bytes up to \(self.flowControlState.totalInOrderInboundBytesRead)")
         return result
     }
 
-    private func processIncomingStreamData(
+    private mutating func processIncomingStreamData(
         connection: QUICConnection,
-        frame: consuming FrameStreamReceived
+        frame: consuming FrameStreamReceived,
+        in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
         startTrackingInboundFlowControlInterval(connection: connection)
 
+        let maximumUnreadInboundBytesAllowed = flowControlState.maximumUnreadInboundBytesAllowed
         // NOTE: This won't work with retransmissions if we don't
         // have enough space to take the stream data
-        if frame.length > flowControlState.maximumUnreadInboundBytesAllowed {
+        if frame.length > maximumUnreadInboundBytesAllowed {
             log.error(
-                "Not enough receive buffer space \(frame.length) > \(flowControlState.maximumUnreadInboundBytesAllowed)"
+                "Not enough receive buffer space \(frame.length) > \(maximumUnreadInboundBytesAllowed)"
             )
             frame.frame.finalize(success: false)
             return false
         }
 
-        let canAppendResult = reassemblyQueue.canAppendItemsForByteLimit(
-            flowControlState.maximumUnreadInboundBytesAllowed
-        )
-        guard canAppendResult.acceptable else {
-            connection.log.error(
-                "Stream reassembly queue has too many items, closing"
-            )
-            frame.frame.finalize(success: false)
-            connection.close(with: .internalError, "exceeded stream reassembly queue limits")
-            return false
-        }
+        var closeReason: String?
 
-        if canAppendResult == .warning {
-            // If we have a concerning number of reassembly queue items, check to see if we're at a connection-wide limit.
-            // This is a more expensive check so should be avoided in normal cases where reassembly queues aren't being
-            // potentially abused.
-            var connectionReassemblyItemCount = 0
-            connection.applyToAllFlows { otherStream in
-                connectionReassemblyItemCount += otherStream.reassemblyQueue.items.count
-            }
+        processing: repeat {
+            // Offset is from a VLE so should not be bigger than a 62bit value
+            // so does not represent a problem in 64bit systems.
             guard
-                ReassemblyQueue.canAppendItemsForByteLimit(
-                    itemCount: connectionReassemblyItemCount,
-                    byteLimit: connection.flowControlState.maximumUnreadInboundBytesAllowed
-                ).acceptable
+                let appendResult = receive.tryAppend(
+                    frame: frame.frame,
+                    offset: Int(frame.offset),
+                    fin: frame.isFinal,
+                    maximumUnreadInboundBytesAllowed: maximumUnreadInboundBytesAllowed
+                )
             else {
                 connection.log.error(
-                    "Connection stream reassembly queues have too many items, closing"
+                    "Stream reassembly queue has too many items, closing"
                 )
-                frame.frame.finalize(success: false)
-                connection.close(with: .internalError, "exceeded connection reassembly queue limits")
-                return false
+                closeReason = "exceeded stream reassembly queue limits"
+                break processing
             }
-        }
+            let dataAdded = appendResult.sizeAdded != 0
 
-        // Offset is from a VLE so should not be bigger than a 62bit value
-        // so does not represent a problem in 64bit systems.
-        let sizeAdded = reassemblyQueue.append(
-            frame: frame.frame,
-            offset: Int(frame.offset),
-            fin: frame.isFinal
-        )
-        let dataAdded = sizeAdded != 0
+            let frameFinalSize = frame.isFinal ? frame.offset &+ UInt64(frame.length) : nil
 
-        let frameFinalSize = frame.isFinal ? frame.offset + UInt64(frame.length) : nil
+            guard
+                let _ = self.updateLastOffset(
+                    connection: connection,
+                    newLastOffset: UInt64(appendResult.lastOffset),
+                    newFinalSize: frameFinalSize,
+                    in: &eventContext
+                )
+            else {
+                log.error("final_size invariants violated")
+                closeReason = "final_size invariants violated"
+                break processing
+            }
 
-        let lastOffsetDelta = self.updateLastOffset(
-            connection: connection,
-            newLastOffset: UInt64(reassemblyQueue.lastOffset),
-            newFinalSize: frameFinalSize
-        )
-        guard let _ = lastOffsetDelta else {
-            log.error("final_size invariants violated")
-            connection.close(with: .internalError, "final_size invariants violated")
+            if frameFinalSize != nil, receiveState != .sizeKnown {
+                receiveState = .sizeKnown
+            }
+
+            if dataAdded || appendResult.hasFin {
+                #if SignpostOutput
+                if let streamID {
+                    QUICSignpost.dataReceived(
+                        id: connection.signpostID,
+                        streamID: streamID.value,
+                        nbytes: appendResult.sizeAdded
+                    )
+                }
+                #endif
+
+                updateInboundFlowControlCredit(
+                    dataLengthAdded: UInt64(appendResult.sizeAdded),
+                    connection: connection,
+                    connectionOnly: false
+                )
+                let finOffset = appendResult.finOffset
+                let newOffset = appendResult.currentOffset &+ appendResult.availableToDequeue
+
+                if newOffset == finOffset {
+                    receiveState = .dataReceived
+                }
+                // Past the FIN offset is a protocol violation, which closes the stream.
+                if newOffset > finOffset {
+                    log.error(
+                        "Bytes received \(newOffset) > fin offset \(finOffset)"
+                    )
+                    closeReason = "bytes received larger than FIN offset"
+                    break processing
+                }
+
+                if !self.listMembership.contains(.pendingReassemblyDequeue) {
+                    connection.pendingReassemblyDequeue.append(&self)
+                }
+            }
+        } while false
+
+        if let closeReason {
+            connection.close(with: .internalError, closeReason, in: &eventContext)
             return false
-        }
-
-        if let _ = frameFinalSize, receiveState != .sizeKnown {
-            self.receiveState.change(logIDString: logPrefix, to: .sizeKnown)
-        }
-
-        if dataAdded || reassemblyQueue.hasFin {
-            if let streamID {
-                QUICSignpost.dataReceived(id: connection.signpostID, streamID: streamID.value, nbytes: sizeAdded)
-            }
-
-            updateInboundFlowControlCredit(
-                dataLengthAdded: UInt64(sizeAdded),
-                connection: connection,
-                connectionOnly: false
-            )
-
-            let newOffset = reassemblyQueue.currentOffset + reassemblyQueue.availableToDequeue
-            if newOffset == reassemblyQueue.finOffset {
-                receiveState.change(logIDString: logPrefix, to: .dataReceived)
-            }
-            if newOffset > reassemblyQueue.finOffset {
-                log.error(
-                    "Bytes received \(newOffset) > fin offset \(reassemblyQueue.finOffset)"
-                )
-                connection.close(with: .internalError, "bytes received larger than FIN offset")
-                return false
-            }
-
-            if !self.listMembership.contains(.pendingReassemblyDequeue) {
-                connection.pendingReassemblyDequeue.append(self)
-            }
         }
         return true
     }
@@ -835,59 +975,65 @@ public final class QUICStreamInstance: MultiplexedStreamFlow<QUICConnection>,
     //
     // Otherwise, the function will return the amount by which
     // the `lastOffset` was incremented.
-    func updateLastOffset(
+    @_optimize(speed)
+    mutating func updateLastOffset(
         connection: QUICConnection,
         newLastOffset: UInt64,
-        newFinalSize: UInt64?
+        newFinalSize: UInt64?,
+        in eventContext: inout NetworkContext.EventContext
     ) -> UInt64? {
+        var closeReason: String?
 
-        // (1) Endpoint received data that exceeds the value of previously
-        // established final size.
-        if let finalSize, newFinalSize == nil, finalSize < newLastOffset {
-            log.error(
-                "[true:\(self.receiveState)] endpoint received stream offset \(newLastOffset) that exceeds final size \(finalSize)"
-            )
-            connection.close(with: .finalSizeError, "stream offset exceeded its final size")
-            return nil
-        }
+        validation: repeat {
+            // (1) Endpoint received data that exceeds the value of previously
+            // established final size.
+            if let finalSize = self.finalSize, newFinalSize == nil, finalSize < newLastOffset {
+                log.error(
+                    "[true:\(self.receiveState)] endpoint received stream offset \(newLastOffset) that exceeds final size \(finalSize)"
+                )
+                closeReason = "stream offset exceeded its final size"
+                break validation
+            }
 
-        // (2) Endpoint received data with final size that's lower
-        // than the size of the stream data that was already established
-        if finalSize == nil, newFinalSize != nil, newLastOffset < self.lastReceivedOffset {
-            log.error(
-                "[false:\(self.receiveState)] endpoint received size \(newLastOffset) that's lower than size of the stream \(self.lastReceivedOffset)"
-            )
-            connection.close(
-                with:
-                    .finalSizeError,
-                "received final size lower than already received size"
-            )
-            return nil
-        }
+            // (2) Endpoint received data with final size that's lower
+            // than the size of the stream data that was already established
+            if self.finalSize == nil, newFinalSize != nil, newLastOffset < self.lastReceivedOffset {
+                log.error(
+                    "[false:\(self.receiveState)] endpoint received size \(newLastOffset) that's lower than size of the stream \(self.lastReceivedOffset)"
+                )
+                closeReason = "received final size lower than already received size"
+                break validation
+            }
 
-        // (3) Endpoint received frame containing a different final size
-        // to the one already established
-        if let finalSize, let newFinalSize, finalSize != newFinalSize {
-            log.error(
-                "[true:\(self.receiveState)] endpoint received final size \(newFinalSize) different from already established \(finalSize)"
-            )
-            connection.close(
-                with:
-                    .finalSizeError,
-                "received final size different to already established final size"
-            )
+            // (3) Endpoint received frame containing a different final size
+            // to the one already established
+            if let finalSize = self.finalSize, let newFinalSize, finalSize != newFinalSize {
+                log.error(
+                    "[true:\(self.receiveState)] Endpoint received final size \(newFinalSize) different from already established \(finalSize)"
+                )
+                closeReason = "received final size different to already established final size"
+                break validation
+            }
+        } while false
+
+        if let closeReason {
+            connection.close(with: .finalSizeError, closeReason, in: &eventContext)
             return nil
         }
 
         if self.finalSize == nil, let newFinalSize {
             self.finalSize = newFinalSize
-            log.datapath("final size set to \(newFinalSize)")
+            log.datapath("Final size set to \(newFinalSize)")
         }
 
-        let lastOffsetDelta = updateLastReceivedOffset(to: newLastOffset, connection: connection)
+        let lastOffsetDelta = updateLastReceivedOffset(
+            to: newLastOffset,
+            connection: connection,
+            in: &eventContext
+        )
         if lastOffsetDelta != nil {
             log.datapath(
-                "[\(self.finalSize != nil ? "true" : "false"):\(self.receiveState)] adjusted last offset (conn \(connection.lastReceivedOffset), stream \(self.lastReceivedOffset))"
+                "[\(self.finalSize != nil ? "true" : "false"):\(self.receiveState)] Adjusted last offset (conn \(connection.lastReceivedOffset), stream \(self.lastReceivedOffset))"
             )
         }
 
@@ -895,14 +1041,14 @@ public final class QUICStreamInstance: MultiplexedStreamFlow<QUICConnection>,
     }
 
     // Called when read data has left stream and being delivered to application
-    func deliveredInboundBytes(consumedLength: Int, connection: QUICConnection) {
+    mutating func deliveredInboundBytes(consumedLength: Int, connection: QUICConnection) {
         updateFlowControlWithInboundBytesDelivered(UInt64(consumedLength), connection: connection)
 
         // If a RESET_STREAM has been received, the flow control state
         // has already been updated
         if !resetReceived {
             // Update flow control state for total in-order bytes received
-            let reassemblyQueueInOrderOffset = UInt64(reassemblyQueue.currentOffset)
+            let reassemblyQueueInOrderOffset = UInt64(receive.reassemblyQueue.currentOffset)
             updateFlowControlWithTotalInOrderInboundBytesRead(
                 reassemblyQueueInOrderOffset,
                 connection: connection
@@ -912,85 +1058,90 @@ public final class QUICStreamInstance: MultiplexedStreamFlow<QUICConnection>,
         self.sendInboundFlowControlCreditIfNeeded(connection: connection)
     }
 
-    @_optimize(speed)
-    func dequeueReassembledData(connection: QUICConnection) -> FrameArray? {
-        let totalLength = reassemblyQueue.availableToDequeue
-        log.datapath("total available reassembled data \(totalLength)")
-        guard totalLength >= 0 else {
-            log.error("Reassembled data length cannot be negative")
-            return nil
-        }
-        if totalLength == 0 {
-            // If there are no bytes, but the FIN has been reached,
-            // deliver a 0-length Frame with the FIN bit set.
-            // Otherwise, return no frame
-            guard reassemblyQueue.finOffset == self.bytesDequeued && receiveState != .dataRead
-            else {
-                return nil
-            }
-        }
-        var frameArray = FrameArray()
-        var writtenCount: Int = 0
-        while let item = reassemblyQueue.dequeue() {
-            if writtenCount + item.length > totalLength {
-                // This is a ReassemblyQueue bug, hopefully retransmission will recover
-                // Therefore `deliveredInboundBytes` is called below, so all the accounting is
-                // kept correct.
-                log.error("Reassembled dequeued data length > available length, dropping data")
-                break
-            }
+    // Discards every inbound byte still buffered for this stream and returns the
+    // flow control credit those bytes consumed.
+    //
+    // Called when the stream is closed with data the application never read,
+    // either still sitting in the reassembly queue or already dequeued into the
+    // upper receive queue awaiting a read. Those bytes counted against the
+    // connection's receive window when they arrived; without this the credit is
+    // never given back and the usable window shrinks permanently.
+    mutating func discardUnreadInboundBytes(connection: QUICConnection) {
+        // Bytes handed to the upper layer but not yet read by the application.
+        // Dequeuing already advanced the reassembly queue's `currentOffset` past
+        // these, but flow control only counts them once the application reads,
+        // so they are still missing from the in-order total.
+        let pendingDelivery = UInt64(upperReceiveQueue.unclaimedLength)
+        // Contiguous bytes reassembled but not yet dequeued.
+        let pendingDequeue = UInt64(max(receive.reassemblyQueue.availableToDequeue, 0))
 
-            let itemLength = item.length
-            writtenCount += itemLength
-            log.datapath("dequeued length \(itemLength)")
+        // Anything the reassembly queue holds beyond the contiguous run is not
+        // yet part of the in-order total, so it has no credit to return here;
+        // the RESET_STREAM and zombie final-size paths cover those gaps.
+        let discardedBytes = pendingDelivery + pendingDequeue
+        guard discardedBytes > 0 else { return }
 
-            var frame = item.frame
+        log.datapath(
+            "Discarding \(discardedBytes) unread inbound bytes on close "
+                + "(\(pendingDelivery) awaiting read, \(pendingDequeue) awaiting dequeue)"
+        )
 
-            // When we receive the FIN bit in a separate frame
-            // and the reassembly queue is empty, we create a
-            // zero-length entry in the reassembly queue.
-            // Later on, we may fill the gap in the reassembly
-            // queue and deliver the FIN bit along with the data
-            // but the "fake" item in the reassembly queue still
-            // needs to be dequeued and that's the reason why
-            // we check that we're in the right state before
-            // delivering the FIN bit.
-            if item.fin && !markedInboundFINOnFrame {
-                log.datapath("Marking FIN on received frame")
-                markedInboundFINOnFrame = true
-                frame.metadataComplete = true
-                frame.connectionComplete = true
-            }
+        // Release the frames themselves before crediting, so the buffers are
+        // freed even if the connection is already tearing down.
+        upperReceiveQueue.finalizeAllFramesAsFailed()
 
-            frameArray.add(frame: frame)
+        // Advance the in-order total to cover everything the queue holds
+        // contiguously, which is what the application could have read. This adds
+        // the same delta to the connection-wide total.
+        let newInOrderTotal = UInt64(receive.reassemblyQueue.currentOffset) + pendingDequeue
+        receive.reassemblyQueue.dequeueAll()
+        updateFlowControlWithTotalInOrderInboundBytesRead(
+            newInOrderTotal,
+            connection: connection
+        )
 
-            self.bytesDequeued += UInt64(itemLength)
-        }
-        if writtenCount < totalLength {
-            // This is a ReassemblyQueue bug, but should be recoverable
-            log.error(
-                "Reassembled dequeued data length \(writtenCount) < available length \(totalLength)"
-            )
-        }
-
-        return frameArray
+        // Both components are now part of the in-order total, so credit them as
+        // consumed to move the MAX_DATA anchor past them.
+        connection.creditDiscardedInboundBytes(discardedBytes)
     }
 
-    override public func upperReceiveQueueDrainedBytes(_ bytes: Int) {
+    @_optimize(speed)
+    mutating func dequeueReassembledData(connection: QUICConnection) -> FrameArray? {
+        var markedFIN = markedInboundFINOnFrame
+        let result = receive.dequeueReassembled(markedFIN: &markedFIN, log: base.log)
+        if markedFIN {
+            markedInboundFINOnFrame = true
+        }
+        return result
+    }
+
+    public mutating func upperReceiveQueueDrainedBytes(_ bytes: Int, in eventContext: inout NetworkContext.EventContext)
+    {
+
+        let parent = parentProtocol
 
         // Record with flow control that bytes have been delivered, and update flow credits.
-        deliveredInboundBytes(consumedLength: bytes, connection: parentProtocol)
+        deliveredInboundBytes(consumedLength: bytes, connection: parent)
+
+        // This notification is delivered from the application's read, which runs after the
+        // inbound batch has already been serviced and flushed. If the read opened up the
+        // receive window, we should send the credit here.
+        if parent.applicationPendingItems.maxData
+            || parent.applicationPendingItems.maxStreamData
+        {
+            parent.sendFrames(in: &eventContext)
+        }
 
         if let streamID {
-            QUICSignpost.dataDelivered(id: parentProtocol.signpostID, streamID: streamID.value, nbytes: bytes)
+            QUICSignpost.dataDelivered(id: parent.signpostID, streamID: streamID.value, nbytes: bytes)
         }
 
         // If all data has now been read, move to the data read state
         if receiveState != .dataRead, upperReceiveQueue.isEmpty, markedInboundFINOnFrame {
-            receiveState.change(logIDString: logPrefix, to: .dataRead)
-            if !self.closed, self.sendState == .dataReceived {
+            receiveState = .dataRead
+            if !self.closed, (self.unidirectional && self.sendState == .invalid) || self.sendState.isTerminal {
                 // If both directions are closed, and all data is read, close the stream
-                self.close(errorCode: nil)
+                self.close(errorCode: self.closeError, in: &eventContext)
             }
         }
     }
@@ -1029,21 +1180,25 @@ public final class QUICStreamInstance: MultiplexedStreamFlow<QUICConnection>,
         return newValue
     }
 
-    func inboundStreamReady() {
-        receiveState.change(logIDString: logPrefix, to: .receive)
+    mutating func inboundStreamReady() {
+        receiveState = .receive
         if !unidirectional {
-            sendState.change(logIDString: logPrefix, to: .ready)
+            sendState = .ready
         }
     }
 
-    func outboundStreamReady() {
+    mutating func outboundStreamReady() {
         if !self.unidirectional {
-            self.receiveState.change(logIDString: logPrefix, to: .receive)
+            self.receiveState = .receive
         }
-        self.sendState.change(logIDString: logPrefix, to: .ready)
+        self.sendState = .ready
     }
 
-    func outboundStreamPending(connected: Bool, connection: QUICConnection) {
+    func outboundStreamPending(
+        connected: Bool,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         if connected {
             if self.unidirectional {
                 if connection.unidirectionalStreams.remoteMaxStreams == 0 {
@@ -1077,54 +1232,63 @@ public final class QUICStreamInstance: MultiplexedStreamFlow<QUICConnection>,
                 connection.bidirectionalStreams.previousRemoteMaxStreams =
                     connection.bidirectionalStreams.remoteMaxStreams
                 connection.sendStreamsBlockedBidirectional()
-                connection.sendFrames()
+                connection.sendFrames(in: &eventContext)
             }
         }
         // Don't send this frame during 0-RTT as we'll revisit once connected.
     }
 
-    func addStreamData(frame: consuming Frame, isLast: Bool, connection: QUICConnection) {
-        if sendState == .ready {
-            sendState.change(logIDString: logPrefix, to: .send)
-        }
-
+    mutating func addStreamData(frame: consuming Frame, isLast: Bool, connection: QUICConnection) {
         let dataLength = UInt64(frame.unclaimedLength)
         updateFlowControlWithEnqueuedBytesToSend(dataLength, connection: connection)
-        sendBuffer.addSendData(frame, isLast: isLast)
+        if send.enqueue(frame, isLast: isLast) {
+            startSending()
+        }
+    }
+
+    // Only the first write on a stream gets here. It is kept out of line so the state transition
+    // logging does not become part of every addStreamData call.
+    @inline(never)
+    private mutating func startSending() {
+        sendState = .send
     }
 
     // To be called when 0-RTT sending is rejected
-    func resetSendStreamData() {
+    mutating func resetSendStreamData() {
+        // The send side starts over from a new one, ready again.
+        send.buffer.empty()
+        send = QUICSendState()
         sendState = .ready
         flowControlState.resetSentBytes()
-        sendBuffer.empty()
-        sendBuffer = StreamSendBuffer()
     }
 
     var hasMoreSendDataToService: Bool {
-        sendBuffer.hasMoreSendDataToService(currentSendOffset: sendOffset)
+        send.buffer.hasMoreSendDataToService(currentSendOffset: sendOffset)
     }
 
-    @inline(__always)
-    var remainingSendDataToService: UInt64 {
-        sendBuffer.remainingDataLengthToService(currentSendOffset: sendOffset)
+    // Available view into the send buffer for building outbound stream frames
+    func availableSendData() -> (offset: UInt64, remaining: UInt64, hasLast: Bool) {
+        let offset = sendOffset
+        let (remaining, hasLast) = send.buffer.sendServiceState(currentSendOffset: offset)
+        return (offset, remaining, hasLast)
     }
 
-    func recordStreamDataSending(
+    // NOTE: hasMoreDataToService is a signal that the send buffer contains the `hasLast` already
+    // so no need to determine if data is blocked.
+    mutating func recordStreamDataSending(
         writtenLength: UInt64,
         isFinal: Bool,
+        hasMoreDataToService: Bool,
         pendingItems: inout PendingItems,
         connection: QUICConnection
     ) {
-        if isFinal {
-            if self.sendState == .send {
-                self.sendState.change(logIDString: logPrefix, to: .dataSent)
-            }
+        if isFinal, sendState == .send {
+            sendState = .dataSent
         }
 
         updateFlowControlWithSentBytes(writtenLength, connection: connection)
 
-        if hasMoreSendDataToService {
+        if hasMoreDataToService {
             self.reportDataBlockedIfNecessary(on: &pendingItems)
             connection.reportDataBlockedIfNecessary(on: &pendingItems)
         }
@@ -1135,6 +1299,8 @@ public final class QUICStreamInstance: MultiplexedStreamFlow<QUICConnection>,
 
 @available(Network 0.1.0, *)
 extension QUICStreamInstance {
+    public var parentAnnouncesHandshake: Bool { true }
+
     static func isValid(isServer: Bool, streamID: QUICStreamID) -> Bool {
         if !isServer && streamID.isClientInitiated {
             // Note that this is client reasoning about a peer streamID
@@ -1152,7 +1318,7 @@ extension QUICStreamInstance {
 @available(Network 0.1.0, *)
 extension QUICStreamInstance {
 
-    func setupMaxStreamData(
+    mutating func setupMaxStreamData(
         isServer: Bool,
         remoteTransportParameters: TransportParameters?,
         localTransportParameters: TransportParameters
@@ -1177,8 +1343,11 @@ extension QUICStreamInstance {
         updateOutboundFlowControlCredit(connection: parentProtocol)
     }
 
-    func processIncomingMaxStreamData(remoteMaxStreamData: UInt64) {
-        log.datapath("process MAX_STREAM_DATA")
+    mutating func processIncomingMaxStreamData(
+        remoteMaxStreamData: UInt64,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        log.datapath("Process MAX_STREAM_DATA")
 
         // Ignore MAX_STREAM_DATA when all stream data has been sent
         if sendState.dataHasAlreadyBeenSent {
@@ -1190,7 +1359,7 @@ extension QUICStreamInstance {
             return
         }
 
-        log.datapath("new maxStreamData \(remoteMaxStreamData), was \(previousRemoteMaxData)")
+        log.datapath("New maxStreamData \(remoteMaxStreamData), was \(previousRemoteMaxData)")
 
         guard flowControlState.outboundMaxData > self.sendOffset else {
             // If the new value is smaller, error. Otherwise just return since it didn't increase
@@ -1198,13 +1367,13 @@ extension QUICStreamInstance {
                 log.error(
                     "Remote max data \(remoteMaxStreamData) is less than the send offset \(self.sendOffset)"
                 )
-                parentProtocol.close(with: .internalError, "Invalid remote max stream data")
+                parentProtocol.close(with: .internalError, "Invalid remote max stream data", in: &eventContext)
             }
             return
         }
 
         if hasSentDataBlocked {
-            log.datapath("unblocked")
+            log.datapath("Unblocked")
             hasSentDataBlocked = false
         }
     }

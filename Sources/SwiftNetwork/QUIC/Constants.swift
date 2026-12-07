@@ -17,6 +17,8 @@
 @available(Network 0.1.0, *)
 enum Constants {
     static let initialMSS = 1200
+    // RFC 9000, Section 14.1: the smallest UDP payload that may carry a client's Initial packet.
+    static let minimumInitialDatagramSize = 1200
     static let streamIDDatagramMask: UInt64 = 0x8000_0000_0000_0000
     static let pathIdentifierTypeThisPath: UInt64 = 2
     static let highMemorySystem: UInt64 = 3 * 1024 * 1024 * 1024
@@ -24,17 +26,32 @@ enum Constants {
     static let maxStreamLimit: UInt64 = (UInt64.max >> 4) + 1  // UINT60_MAX
     static let minimumPayloadLength = 3
     static let activeCIDLimit: UInt64 = 64
-    static let maxDatagramFrameSize = 65535
     static let minimumPacketSize = 21
+    static let maximumAllowedAckDelay = UInt32.max
+    static let antiAmplificationFactor = 3
+    static let quicIPv4HeaderSize = (UDPProtocol.headerLength + IPProtocol.ipv4HeaderLength)
+    static let quicIPv6HeaderSize = (UDPProtocol.headerLength + IPProtocol.ipv6HeaderLength)
 
+    #if NETWORK_EMBEDDED
+    // Check burst every 40 packets
+    static let packetBurstCount = 40
+    #else
     // Check burst every 10 packets
     static let packetBurstCount = 10
+    #endif
 
     // Don't burst more than 40 packets at a time
     static let maxPacketBurstCount = 40
 
+    // A PTO sends one or two probe datagrams (RFC 9002 Section 6.2.4); each packet here is its own datagram.
+    static let maxProbeBurstCount = 2
+
+    #if NETWORK_EMBEDDED
+    static let maxPacketBurstDuration = NetworkDuration.milliseconds(5)
+    #else
     // Don't burst for more than 1 millisecond at a time
     static let maxPacketBurstDuration = NetworkDuration.milliseconds(1)
+    #endif
 
     static let packetReorderThreshold = PacketNumber(3)
     static let timeReorderThreshold = 3
@@ -50,6 +67,8 @@ enum Constants {
     static let statelessResetTokenSize: Int = 16
     static let preferredAddressCIDSequenceNumber: UInt64 = 1
     static let defaultIdleTimeout: NetworkDuration = .seconds(30)
+    static let defaultMaxPTODuration: NetworkDuration = .seconds(20)
+    static let defaultPathRecoveryTimeout: NetworkDuration = .seconds(20)
     static let defaultMaxConnectionIDs = 8
     // Don't delay more than 10ms between two bursts
     static let maxBurstIntervalKernelPacing: NetworkDuration = .milliseconds(10)

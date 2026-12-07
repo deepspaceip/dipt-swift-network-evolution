@@ -36,41 +36,88 @@ public struct FrameArray: ~Copyable {
     }
 
     public init() {
-        self.frames = NetworkUniqueDeque<Frame>(minimumCapacity: 1)
+        self.frames = NetworkUniqueDeque<Frame>()
     }
 
     public init(capacity: Int) {
         self.frames = NetworkUniqueDeque<Frame>(minimumCapacity: capacity)
     }
 
+    @_optimize(speed)
     public mutating func add(frame: consuming Frame) {
         self.frames.append(frame)
     }
 
+    @_optimize(speed)
     public mutating func add(frames: consuming FrameArray) {
-        if self.frames.isEmpty {
+        // Taking the incoming storage is only a win when this side would have to grow to hold
+        // the incoming frames. A drained queue that kept its capacity has room already, and
+        // adopting a smaller buffer would throw that capacity away.
+        if self.frames.isEmpty, self.frames.capacity < frames.count {
             self.frames = frames.frames
         } else {
-            while let first = frames.frames.popFirst() {
-                self.frames.append(first)
+            // removeFirst avoids transferring the frame as an optional which has overhead
+            while !frames.frames.isEmpty {
+                self.frames.append(frames.frames.removeFirst())
             }
         }
+    }
+
+    public mutating func prepend(frame: consuming Frame) {
+        self.frames.prepend(frame)
     }
 
     public var count: Int {
         frames.count
     }
 
+    /// The number of frames the array can hold before its storage has to grow.
+    var capacity: Int {
+        frames.capacity
+    }
+
     #if !NETWORK_EMBEDDED
+    #if compiler(<6.5)
+    @_lifetime(borrow self)
+    func bytes(at index: Int) -> RawSpan? {
+        // The Lifetimes feature can't propagate dependence out of UniqueDeque's borrow
+        // subscript, so extract the frame's heap pointer inside a single borrow expression
+        // and rebuild the span unchecked. The frame storage is heap-allocated and owned by
+        // self, so the pointer stays valid for the borrow of self.
+        var buffer: UnsafeRawBufferPointer?
+        peekFrame(at: index) { frame in
+            frame.span?.withUnsafeBufferPointer { bytes in
+                buffer = UnsafeRawBufferPointer(bytes)
+            }
+        }
+        if let buffer {
+            return _overrideLifetime(unsafe RawSpan(_unsafeBytes: buffer), borrowing: self)
+        }
+        return nil
+    }
+    #else
     @_lifetime(borrow self)
     func bytes(at index: Int) -> RawSpan? {
         frames[index].bytes
     }
     #endif
+    #endif
+
+    func peekFrame<R>(at index: Int, _ access: (borrowing Frame) -> R) -> R {
+        access(frames[index])
+    }
 
     @_optimize(speed)
     public mutating func popFirst() -> Frame? {
         frames.popFirst()
+    }
+
+    /// Removes and returns the first frame. The array must not be empty.
+    ///
+    /// Unlike `popFirst()` this never wraps the large `Frame` in an `Optional`, which saves the
+    /// outlined enum tag stores and loads.
+    public mutating func removeFirst() -> Frame {
+        frames.removeFirst()
     }
 
     public func peekFirstFrame<R>(_ access: (borrowing Frame) -> R) -> R {
@@ -83,19 +130,33 @@ public struct FrameArray: ~Copyable {
     }
 
     @_optimize(speed)
-    public mutating func iterateMutableFrames(_ enumerator: (inout Frame) -> Bool) {
+    public mutating func iterateMutableFrames(startingAt startIndex: Int = 0, _ enumerator: (inout Frame) -> Bool) {
         let count = frames.count
-        for index in 0..<count {
+        var index = startIndex
+        while index < count {
             if !enumerator(&frames[index]) {
                 return
             }
+            index &+= 1
         }
     }
 
-    public enum FrameIterationResult {
+    /// Finalizes the frames from `startIndex` to the end as failed, and removes them.
+    mutating func finalizeFramesAsFailed(startingAt startIndex: Int) {
+        let count = frames.count
+        var index = startIndex
+        while index < count {
+            frames[index].finalize(success: false)
+            index &+= 1
+        }
+        frames.removeLast(count - startIndex)
+    }
+
+    public enum FrameIterationResult: ~Copyable {
         case continueIterating
         case stopIterating
         case removeFrameAndContinue
+        case replaceWithFramesAndContinue(FrameArray)
     }
 
     @_optimize(speed)
@@ -104,16 +165,27 @@ public struct FrameArray: ~Copyable {
         var index = 0
         while index < count {
             let result = enumerator(&frames[index])
-            switch result {
+            switch consume result {
             case .continueIterating:
                 index += 1
                 continue
             case .stopIterating:
                 return
             case .removeFrameAndContinue:
-                frames.remove(at: index)
+                frames.fastRemove(at: index)
                 count -= 1
             // Don't increment index
+            case .replaceWithFramesAndContinue(var newFrames):
+                frames.fastRemove(at: index)
+                count -= 1
+                let insertCount = newFrames.count
+                var insertIndex = index
+                while let newFrame = newFrames.popFirst() {
+                    frames.insert(newFrame, at: insertIndex)
+                    insertIndex += 1
+                }
+                index += insertCount
+                count += insertCount
             }
         }
     }
@@ -125,6 +197,52 @@ public struct FrameArray: ~Copyable {
                 return
             }
         }
+    }
+
+    // Start iterating from a known index
+    public func iterateImmutableFrames(startingAt startIndex: Int, _ enumerator: (Int, borrowing Frame) -> Bool) {
+        let count = frames.count
+        var index = startIndex
+        while index < count {
+            if !enumerator(index, frames[index]) {
+                return
+            }
+            index &+= 1
+        }
+    }
+
+    public mutating func drainArrayKeepingCapacity() -> FrameArray {
+        let count = self.count
+        let returnArray = self
+        self = FrameArray(capacity: count)
+        return returnArray
+    }
+
+    /// Removes and returns every frame. This array takes over the storage of `spareStorage`, which is left without
+    /// storage, so a drain allocates nothing. A `spareStorage` that holds frames, or cannot hold as many frames as
+    /// were drained, is left untouched and this array allocates storage of the drained size instead, as
+    /// `drainArrayKeepingCapacity()` does; adopting it would drop its frames unfinalized, or make the next drain of
+    /// that size grow this array.
+    public mutating func drainArray(adoptingStorageOf spareStorage: inout FrameArray) -> FrameArray {
+        if !spareStorage.isEmpty || spareStorage.capacity < self.count {
+            return drainArrayKeepingCapacity()
+        }
+
+        var returnArray = FrameArray()
+        swap(&returnArray, &self)
+        swap(&self, &spareStorage)
+        return returnArray
+    }
+
+    /// Returns this array's storage if it is empty and holds at least `minimumCapacity` frames, leaving this array
+    /// without storage. Otherwise returns a new array with room for `minimumCapacity` frames.
+    mutating func takeEmptyStorage(minimumCapacity: Int) -> FrameArray {
+        if self.isEmpty, self.capacity >= minimumCapacity {
+            var storage = FrameArray()
+            swap(&storage, &self)
+            return storage
+        }
+        return FrameArray(capacity: minimumCapacity)
     }
 
     public mutating func drainArray(maximumFrameCount: Int? = nil) -> FrameArray {
@@ -235,6 +353,8 @@ public struct FrameArray: ~Copyable {
     }
 
     public mutating func finalizeAllFramesAsFailed() {
+        // An empty array has nothing to finalize, and whatever storage it kept goes with its owner.
+        guard !frames.isEmpty else { return }
         let count = frames.count
         for index in 0..<count {
             frames[index].finalize(success: false)
@@ -261,5 +381,18 @@ public struct FrameArray: ~Copyable {
             return true
         }
         return connectionComplete
+    }
+}
+
+@_spi(ProtocolProvider)
+@available(Network 0.1.0, *)
+extension NetworkUniqueDeque where Element: ~Copyable {
+    @discardableResult
+    @inline(always)
+    mutating func fastRemove(at index: Int) -> Element {
+        if index == 0 {
+            return removeFirst()
+        }
+        return remove(at: index)
     }
 }

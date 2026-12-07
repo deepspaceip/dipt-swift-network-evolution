@@ -15,60 +15,109 @@
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
 
+/// Events the stack has delivered to a flow but the flow has not yet consumed.
 @available(Network 0.1.0, *)
-protocol AbstractEndpointFlowProtocol: InboundDataHandler, LoggableProtocol {
-    func teardown()
+struct EndpointFlowPendingEvents {
+    /// `.some(nil)` when the connect succeeded, `.some(error)` when it failed.
+    var connected: NetworkError?? = nil
+
+    /// `true` when inbound data is available, `false` when the peer disconnected.
+    var inboundDataAvailable: Bool? = nil
+
+    /// Set when the lower layer has room for more outbound data.
+    var outputRoomAvailable = false
+
+    /// Set when the remote peer disconnects.
+    var disconnected: NetworkError? = nil
+
+    /// Flows the peer opened on a multiplexing connection, oldest first.
+    ///
+    /// Only inbound flow handlers record these; see `InboundEndpointFlowProtocol`.
+    var inboundFlows: [PendingInboundFlow] = []
+
+    var stackSignals: EndpointFlowStackSignals = []
+
+    var handshakeReports: [ProtocolEstablishmentReport] = []
+
+    var delayStartChildFlow: Bool? = nil
+
+    var isEmpty: Bool {
+        self.connected == nil && self.inboundDataAvailable == nil && !self.outputRoomAvailable
+            && self.disconnected == nil && self.inboundFlows.isEmpty && self.stackSignals.isEmpty
+            && self.handshakeReports.isEmpty && self.delayStartChildFlow == nil
+    }
+
+    mutating func record(stackEvent event: NetworkProtocolEvent) -> Bool {
+        switch event.internalEvent {
+        case .handshakeComplete(let report): self.handshakeReports.append(report)
+        case .doNotReuse: self.stackSignals.insert(.doNotReuse)
+        case .delayStartChildFlow(let delay): self.delayStartChildFlow = delay
+        default: return false
+        }
+        return true
+    }
 }
 
 @available(Network 0.1.0, *)
-class EndpointFlowProtocol<LinkageType: InboundDataLinkage>: ProtocolInstanceContainer, AbstractEndpointFlowProtocol {
-    typealias LowerProtocol = LinkageType.PairedLinkage
+struct EndpointFlowStackSignals: OptionSet, Sendable {
+    let rawValue: UInt8
 
-    #if !NETWORK_EMBEDDED
-    func accessUpper<R, E: Error>(
-        at index: Int?,
-        _ body: (inout any UpperProtocolHandler) throws(E) -> R
-    ) throws(E) -> R {
-        var selfAccess: (any UpperProtocolHandler) = self
-        return try body(&selfAccess)
+    static let doNotReuse = EndpointFlowStackSignals(rawValue: 1 << 0)
+}
+
+/// A flow the peer opened, waiting for the connection to hand it to the application.
+@available(Network 0.1.0, *)
+struct PendingInboundFlow {
+    /// The lower-layer instance to attach to, rather than creating a new flow.
+    let instance: InstanceIdentifier
+    let metadata: AbstractProtocolMetadata?
+}
+
+@available(Network 0.1.0, *)
+class EndpointFlowProtocol<LinkageFamily: DataLinkageFamily>: TopDatapathProtocol {
+    typealias LinkageType = LinkageFamily.Upper
+    typealias LowerProtocol = LinkageFamily.Lower
+
+    // Events recorded for the owning flow, and the hook that nudges it to consume them.
+    var pending = EndpointFlowPendingEvents()
+
+    /// Asks the owning flow to drain `pending`, threading in the event context the delivering
+    /// event already holds.
+    ///
+    /// This is a no-op when a flow call is already in progress; that call drains on its way out.
+    var wakeFlow: ((inout NetworkContext.EventContext) -> Void)? = nil
+
+    /// Records an event and asks the flow to consume it.
+    private func recordEvent(
+        in eventContext: inout NetworkContext.EventContext,
+        _ record: (inout EndpointFlowPendingEvents) -> Void
+    ) {
+        record(&self.pending)
+        self.wakeFlow?(&eventContext)
     }
-    func accessInboundDataHandler<R, E: Error>(
-        at index: Int?,
-        _ body: (inout any InboundDataHandler) throws(E) -> R
-    ) throws(E) -> R {
-        var selfAccess: (any InboundDataHandler) = self
-        return try body(&selfAccess)
+
+    private func recordStackEvent(_ event: NetworkProtocolEvent, in eventContext: inout NetworkContext.EventContext) {
+        guard self.pending.record(stackEvent: event) else { return }
+        log.debug("Received stack event: \(event)")
+        self.wakeFlow?(&eventContext)
     }
-    #endif
-
-    // Completions: called once!
-    struct Completions {
-        public var connected: ((NetworkError?) -> Void)?
-        public var outputRoomAvailable: (() -> Void)?
-
-        // true when inbound data is available, false when disconnected
-        public var inboundDataAvailable: ((Bool) -> Void)?
-
-        // invoked when error detected
-        public var error: ((NetworkError) -> Void)?
-
-        // invoked when remote peer disconnects
-        public var disconnected: ((NetworkError) -> Void)?
-        public init() {}
-    }
-    var completions = Completions()
 
     var log = NetworkLoggerState()
 
     fileprivate(set) var context: NetworkContext
 
-    var reference: ProtocolInstanceReference { ProtocolInstanceReference(custom: self) }
-    var lower = LowerProtocol(reference: .init())
-    var asUpper: LinkageType { .init(reference: reference) }
+    var identifier: InstanceIdentifier
+    var lower = LowerProtocol()
 
     var eventManager = ProtocolEventManager()
 
@@ -77,31 +126,13 @@ class EndpointFlowProtocol<LinkageType: InboundDataLinkage>: ProtocolInstanceCon
     var parameters: Parameters
     var path: PathProperties
 
-    fileprivate init(
-        identifier: String = "",
-        local: Endpoint?,
-        remote: Endpoint,
-        parameters: Parameters,
-        path: PathProperties,
-        context: NetworkContext
-    ) {
-        log.logPrefix = "[EndpointFlowProtocol:\(identifier)]"
-        self.context = context
-        self.local = local
-        self.remote = remote
-        self.parameters = parameters
-        self.path = path
-    }
-
-    #if !NETWORK_EMBEDDED
     init(
         identifier: String = "",
         local: Endpoint?,
         remote: Endpoint,
         parameters: Parameters,
         path: PathProperties,
-        context: NetworkContext,
-        lowerProtocol: LinkageType.PairedLinkage
+        context: NetworkContext
     ) throws(NetworkError) {
         log.logPrefix = "[EndpointFlowProtocol:\(identifier)]"
         self.context = context
@@ -109,426 +140,1020 @@ class EndpointFlowProtocol<LinkageType: InboundDataLinkage>: ProtocolInstanceCon
         self.remote = remote
         self.parameters = parameters
         self.path = path
-        self.lower = try lowerProtocol.invokeAttachUpperProtocol(
-            reference,
-            remote: remote,
-            local: local,
-            parameters: parameters,
-            path: path
-        )
-    }
-    #endif
-
-    func attachLowerProtocol(
-        _ lowerProtocol: ProtocolInstanceReference,
-        remote: Endpoint?,
-        local: Endpoint?,
-        parameters: Parameters?,
-        path: PathProperties?
-    ) throws(NetworkError) {
-        throw NetworkError.posix(EINVAL)
+        self.identifier = .init(context: context, eventManager: &self.eventManager)
     }
 
-    func handleConnectedEvent(_ from: ProtocolInstanceReference) {
-        log.debug("Received connected event")
-        if let completion = completions.connected {
-            completion(nil)
-            self.completions.connected = nil
+    /// The data transfer counters of the protocols beneath this flow, or nil when the stack reports none. This is an
+    /// external entry point; see `dataTransferSnapshot(in:)`.
+    func dataTransferSnapshot() -> DataTransferSnapshot? {
+        fromExternal { eventContext in
+            dataTransferSnapshot(in: &eventContext)
         }
     }
 
-    func handleDisconnectedEvent(_ from: ProtocolInstanceReference, error: NetworkError?) {
+    func dataTransferSnapshot(
+        in eventContext: inout NetworkContext.EventContext
+    ) -> DataTransferSnapshot? {
+        guard
+            case .dataTransferSnapshot(let snapshot)? = lower.invokeGetMetrics(
+                requestedNetworkMetric: .dataTransferSnapshot,
+                for: identifier,
+                in: &eventContext
+            )
+        else { return nil }
+        return snapshot
+    }
+
+    func handleConnectedEvent(in eventContext: inout NetworkContext.EventContext) {
+        log.debug("Received connected event")
+        recordEvent(in: &eventContext) { $0.connected = .some(nil) }
+    }
+
+    func handleDisconnectedEvent(
+        error: NetworkError?,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         log.debug("Received disconnected event")
         let disconnectError = error ?? .posix(ENOTCONN)
-        if let completion = completions.connected {
-            completion(disconnectError)
-            self.completions.connected = nil
-        }
-        if let error, let errorCompletion = self.completions.error {
-            errorCompletion(error)
-            self.completions.error = nil
-        }
-
-        if let inboundDataAvailableCompletion = self.completions.inboundDataAvailable {
-            inboundDataAvailableCompletion(false)
-            self.completions.inboundDataAvailable = nil
-        }
-
-        if let disconnectedCompletion = self.completions.disconnected {
-            disconnectedCompletion(disconnectError)
-            self.completions.disconnected = nil
+        recordEvent(in: &eventContext) {
+            // A disconnect before the connect completed is reported as a failed connect, and it
+            // also wakes any outstanding read.
+            $0.connected = .some(disconnectError)
+            $0.inboundDataAvailable = false
+            $0.disconnected = disconnectError
         }
     }
 
-    func handleInboundDataAvailableEvent(_ from: ProtocolInstanceReference) {
+    func handleInboundDataAvailableEvent(in eventContext: inout NetworkContext.EventContext) {
         log.debug("Received inbound data available event")
-        if let inboundDataAvailableCompletion = self.completions.inboundDataAvailable {
-            inboundDataAvailableCompletion(true)
-            self.completions.inboundDataAvailable = nil
-        }
+        recordEvent(in: &eventContext) { $0.inboundDataAvailable = true }
     }
 
-    public func handleOutboundRoomAvailableEvent(_ from: ProtocolInstanceReference) {
+    public func handleOutboundRoomAvailableEvent(
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         log.debug("Received outbound room available event")
-        if let completion = self.completions.outputRoomAvailable {
-            completion()
-            self.completions.outputRoomAvailable = nil
-        }
+        recordEvent(in: &eventContext) { $0.outputRoomAvailable = true }
     }
 
-    public func handleNetworkProtocolEvent(_ from: ProtocolInstanceReference, event: NetworkProtocolEvent) {
-        log.debug("Received network protocol event: \(event)")
+    func handleNetworkProtocolEvent(
+        _ event: NetworkProtocolEvent,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        recordStackEvent(event, in: &eventContext)
     }
 
     public func start() {
-        fromExternal {
-            lower.invokeConnect(reference)
-        }
-    }
-
-    public func invokeApplicationEvent(_ event: ApplicationEvent) {
-        fromExternal {
-            lower.invokeApplicationEvent(reference, event: event)
-        }
-    }
-
-    public func start(_ completion: @escaping (NetworkError?) -> Void) {
-        self.completions.connected = completion
-        start()
+        log.debug("Starting flow")
+        invokeConnect()
     }
 
     public func stop() {
-        fromExternal {
-            lower.invokeDisconnect(reference)
-        }
+        log.debug("Stopping flow")
+        invokeDisconnect(error: nil)
     }
 
     public func teardown() {
-        fromExternal {
-            do throws(NetworkError) {
-                try lower.invokeDetach(reference)
-                lower = .init(reference: .init())
-            } catch {
-                log.error("Failed to detach lower protocol: \(error)")
-            }
+        log.debug("Tearing down flow")
+        fromExternal { eventContext in
+            teardown(in: &eventContext)
         }
     }
 
-    public func waitForOutputRoomAvailable(_ completion: @escaping () -> Void) {
-        completions.outputRoomAvailable = completion
-    }
-
-    public func waitForInboundDataAvailable(completion: @escaping (Bool) -> Void) {
-        completions.inboundDataAvailable = completion
-    }
-
-    public func waitForError(completion: @escaping (NetworkError?) -> Void) {
-        completions.error = completion
-    }
-
-    public func waitForDisconnected(completion: @escaping (NetworkError) -> Void) {
-        completions.disconnected = completion
-    }
-
-    final public func getMetadata<P: NetworkProtocol>() -> ProtocolMetadata<P>? {
-        fromExternal {
-            guard let metadata = lower.invokeGetMetadata(reference) as? ProtocolMetadata<P> else {
-                return nil
-            }
-            return metadata
+    /// Tears down using an event context the caller already holds.
+    ///
+    /// Completions run inline while the delivering event holds the state, so they have to use
+    /// this rather than `teardown()`.
+    public func teardown(in eventContext: inout NetworkContext.EventContext) {
+        self.wakeFlow = nil
+        do throws(NetworkError) {
+            var mutatingSelf = self
+            try mutatingSelf.invokeDetach(in: &eventContext)
+        } catch {
+            log.error("Failed to detach lower protocol: \(error)")
         }
+        // Nothing sits above a top protocol, so no lower linkage hands this instance's event
+        // state back. Release it here; the retirement is deferred to whichever call still holds
+        // the state, so this is safe even when reached from inside this instance's own call.
+        unregisterEventManager(in: &eventContext)
     }
 
-    public func setApplicationError(_ applicationError: UInt64, applicationErrorReason: String) {
-        if let metadata: ProtocolMetadata<QUICProtocol> = self.getMetadata() {
-            metadata.perProtocolMetadata?.quicConnectionMetadata?.applicationError = applicationError
-            metadata.perProtocolMetadata?.quicConnectionMetadata?.applicationErrorReason = applicationErrorReason
-        }
+    public func abort(error: NetworkError? = nil) {
+        log.debug("Aborting flow")
+        invokeDisconnect(error: error)
     }
 }
 
 @available(Network 0.1.0, *)
-final class DatagramEndpointFlowProtocol: EndpointFlowProtocol<InboundDatagramLinkage>, InboundDatagramHandler {
-
-    override var reference: ProtocolInstanceReference { ProtocolInstanceReference(datagramEndpointFlow: self) }
-
-    convenience init(
-        identifier: String = "",
-        local: Endpoint?,
-        remote: Endpoint,
-        parameters: Parameters,
-        path: PathProperties,
-        context: NetworkContext,
-        lowerDatagramProtocol: OutboundDatagramLinkage
-    ) throws(NetworkError) {
-        self.init(
-            identifier: identifier,
-            local: local,
-            remote: remote,
-            parameters: parameters,
-            path: path,
-            context: context
-        )
-        self.lower = try lowerDatagramProtocol.invokeAttachUpperDatagramProtocol(
-            reference,
-            remote: remote,
-            local: local,
-            parameters: parameters,
-            path: path
-        )
-    }
-
-    func attachLowerDatagramProtocol(
-        _ lowerProtocol: ProtocolInstanceReference,
-        remote: Endpoint?,
-        local: Endpoint?,
-        parameters: Parameters?,
-        path: PathProperties?
-    ) throws(NetworkError) {
-        throw NetworkError.posix(EINVAL)
-    }
-
-    convenience init(
-        identifier: String = "",
-        local: Endpoint?,
-        remote: Endpoint,
-        parameters: Parameters,
-        path: PathProperties,
-        context: NetworkContext,
-        listenerProtocol: DatagramListenerLinkage
-    ) throws(NetworkError) {
-        self.init(
-            identifier: identifier,
-            local: local,
-            remote: remote,
-            parameters: parameters,
-            path: path,
-            context: context
-        )
-        self.lower = try listenerProtocol.invokeAttachUpperDatagramProtocolToNewFlow(
-            reference,
-            remote: remote,
-            local: local,
-            parameters: parameters,
-            path: path
-        )
-    }
-
+final class DatagramEndpointFlowProtocol: EndpointFlowProtocol<BaseDatagramLinkageFamily>,
+    TopDatagramProtocol
+{
     func write(_ datagram: consuming Frame) -> Bool {
-        fromExternal {
-            do throws(NetworkError) {
-                let length = datagram.unclaimedLength
-                let frames = try lower.invokeGetDatagramsToSend(
-                    reference,
-                    maximumDatagramCount: 1,
-                    minimumDatagramSize: length
-                )
-                guard var frames = frames else {
-                    log.error("Failed to get datagram to send")
-                    return false
-                }
-                frames.iterateMutableFrames { frame in
-                    let copiedLength = datagram.copyInto(&frame, length: length)
-                    if copiedLength < length {
-                        log.error("Failed to copy \(length) bytes, only copied \(copiedLength)")
-                    }
-                    let frameLength = frame.unclaimedLength
-                    if frameLength > copiedLength {
-                        _ = frame.collapse(to: copiedLength)
-                    }
-                    datagram.finalize(success: true)
-                    return false
-                }
-                try lower.invokeSendDatagrams(reference, datagrams: frames)
-                return true
-            } catch {
+        fromExternal(datagram) { eventContext, datagram in
+            write(datagram, in: &eventContext)
+        }
+    }
+
+    /// Writes using an event context the caller already holds.
+    ///
+    /// Completions run inline while the delivering event holds the state, so they have to use
+    /// this rather than `write(_:)`.
+    func write(_ datagram: consuming Frame, in eventContext: inout NetworkContext.EventContext) -> Bool {
+        do throws(NetworkError) {
+            let length = datagram.unclaimedLength
+            let frames = try lower.invokeGetDatagramsToSend(
+                maximumDatagramCount: 1,
+                minimumDatagramSize: length,
+                for: identifier,
+                in: &eventContext
+            )
+            guard var frames = frames else {
+                datagram.finalize(success: false)
+                log.error("Failed to get datagram to send")
                 return false
             }
+            frames.iterateMutableFrames { frame in
+                let copiedLength = datagram.copyInto(&frame, length: length)
+                if copiedLength < length {
+                    log.error("Failed to copy \(length) bytes, only copied \(copiedLength)")
+                }
+                let frameLength = frame.unclaimedLength
+                if frameLength > copiedLength {
+                    _ = frame.collapse(to: copiedLength)
+                }
+                datagram.finalize(success: true)
+                return false
+            }
+            try lower.invokeSendDatagrams(frames, from: identifier, in: &eventContext)
+            return true
+        } catch {
+            datagram.finalize(success: false)
+            return false
+        }
+    }
+
+    func readFrames(maximumFrames: Int) -> FrameArray? {
+        fromExternal { eventContext in
+            readFrames(maximumFrames: maximumFrames, in: &eventContext)
+        }
+    }
+
+    /// Reads frames using an event context the caller already holds.
+    func readFrames(maximumFrames: Int, in eventContext: inout NetworkContext.EventContext) -> FrameArray? {
+        do throws(NetworkError) {
+            return try lower.invokeReceiveDatagrams(
+                maximumDatagramCount: maximumFrames,
+                for: identifier,
+                in: &eventContext
+            )
+        } catch {
+            return nil
         }
     }
 
     func read() -> [UInt8]? {
-        fromExternal {
-            do throws(NetworkError) {
-                let frames = try lower.invokeReceiveDatagrams(reference, maximumDatagramCount: 1)
-                guard var frames = frames else {
-                    log.debug("Failed to receive datagrams")
-                    return nil
-                }
-                var returnBuffer: [UInt8]? = nil
-                frames.iterateMutableFrames { frame in
-                    var buffer = [UInt8]()
-                    let length = frame.unclaimedLength
-                    if length > 0 {
-                        _ = Deserializer.deserialize(&frame, claim: false) { read throws(DeserializationError) in
-                            try read.buffer(&buffer, length: length)
-                        }
-                    }
-                    returnBuffer = buffer
-                    frame.finalize(success: true)
-                    return true
-                }
-                return returnBuffer
-            } catch {
+        fromExternal { eventContext in
+            read(in: &eventContext)
+        }
+    }
+
+    /// Reads using an event context the caller already holds.
+    func read(in eventContext: inout NetworkContext.EventContext) -> [UInt8]? {
+        do throws(NetworkError) {
+            let frames = try lower.invokeReceiveDatagrams(
+                maximumDatagramCount: 1,
+                for: identifier,
+                in: &eventContext
+            )
+            guard var frames = frames else {
+                log.debug("Failed to receive datagrams")
                 return nil
             }
+            var returnBuffer: [UInt8]? = nil
+            frames.iterateMutableFrames { frame in
+                var buffer = [UInt8]()
+                let length = frame.unclaimedLength
+                if length > 0 {
+                    _ = Deserializer.deserialize(&frame, claim: false) { read throws(DeserializationError) in
+                        try read.buffer(&buffer, length: length)
+                    }
+                }
+                returnBuffer = buffer
+                frame.finalize(success: true)
+                return true
+            }
+            return returnBuffer
+        } catch {
+            return nil
         }
     }
 }
 
 @available(Network 0.1.0, *)
-final class StreamEndpointFlowProtocol: EndpointFlowProtocol<InboundStreamLinkage>, InboundStreamHandler {
+final class StreamEndpointFlowProtocol: EndpointFlowProtocol<BaseStreamLinkageFamily>,
+    TopStreamProtocol
+{
 
-    override var reference: ProtocolInstanceReference { ProtocolInstanceReference(streamEndpointFlow: self) }
-
-    func handleInboundAbortedEvent(_ from: ProtocolInstanceReference, error: NetworkError?) {}
-    func handleOutboundAbortedEvent(_ from: ProtocolInstanceReference, error: NetworkError?) {}
-
-    convenience init(
-        identifier: String = "",
-        local: Endpoint?,
-        remote: Endpoint,
-        parameters: Parameters,
-        path: PathProperties,
-        context: NetworkContext,
-        lowerStreamProtocol: OutboundStreamLinkage
-    ) throws(NetworkError) {
-        self.init(
-            identifier: identifier,
-            local: local,
-            remote: remote,
-            parameters: parameters,
-            path: path,
-            context: context
-        )
-        self.lower = try lowerStreamProtocol.invokeAttachUpperStreamProtocol(
-            reference,
-            remote: remote,
-            local: local,
-            parameters: parameters,
-            path: path
-        )
-    }
-
-    func attachLowerStreamProtocol(
-        _ lowerProtocol: ProtocolInstanceReference,
-        remote: Endpoint?,
-        local: Endpoint?,
-        parameters: Parameters?,
-        path: PathProperties?
-    ) throws(NetworkError) {
-        throw NetworkError.posix(EINVAL)
-    }
-
-    convenience init(
-        identifier: String = "",
-        local: Endpoint?,
-        remote: Endpoint,
-        parameters: Parameters,
-        path: PathProperties,
-        context: NetworkContext,
-        listenerProtocol: StreamListenerLinkage
-    ) throws(NetworkError) {
-        self.init(
-            identifier: identifier,
-            local: local,
-            remote: remote,
-            parameters: parameters,
-            path: path,
-            context: context
-        )
-        self.lower = try listenerProtocol.invokeAttachUpperStreamProtocolToNewFlow(
-            reference,
-            remote: remote,
-            local: local,
-            parameters: parameters,
-            path: path
-        )
-    }
-
-    convenience init(
-        identifier: String = "",
-        local: Endpoint?,
-        remote: Endpoint,
-        parameters: Parameters,
-        path: PathProperties,
-        context: NetworkContext,
-        listenerProtocol: StreamListenerLinkage,
-        existingFlowReference: ProtocolInstanceReference
-    ) throws(NetworkError) {
-        self.init(
-            identifier: identifier,
-            local: local,
-            remote: remote,
-            parameters: parameters,
-            path: path,
-            context: context
-        )
-        self.lower = try listenerProtocol.invokeAttachUpperStreamProtocolToExistingFlow(
-            reference,
-            flowReference: existingFlowReference
-        )
-    }
-
-    private func invokeSendStreamData(_ streamData: consuming FrameArray) throws(NetworkError) {
-        try fromExternal(streamData) { streamData throws(NetworkError) in
-            try lower.invokeSendStreamData(self.reference, streamData: streamData)
+    override public func abort(error: NetworkError? = nil) {
+        log.debug("Aborting flow")
+        fromExternal { eventContext in
+            abort(error: error, in: &eventContext)
         }
+    }
+
+    /// Aborts using an event context the caller already holds.
+    func abort(error: NetworkError? = nil, in eventContext: inout NetworkContext.EventContext) {
+        do throws(NetworkError) {
+            try lower.invokeAbortOutbound(error: error, for: identifier, in: &eventContext)
+            try lower.invokeAbortInbound(error: error, for: identifier, in: &eventContext)
+        } catch {
+            log.error("Failed to abort stream: \(error)")
+        }
+        lower.invokeDisconnect(error: error, for: identifier, in: &eventContext)
     }
 
     func getOutboundStreamDataRoomAvailable() throws(NetworkError) -> Int {
-        try fromExternal { () throws(NetworkError) in
-            try lower.invokeGetOutboundStreamDataRoomAvailable(self.reference)
+        try fromExternal { eventContext throws(NetworkError) in
+            try getOutboundStreamDataRoomAvailable(in: &eventContext)
         }
     }
 
+    /// Queries outbound room using an event context the caller already holds.
+    func getOutboundStreamDataRoomAvailable(
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> Int {
+        try lower.invokeGetOutboundStreamDataRoomAvailable(for: self.identifier, in: &eventContext)
+    }
+
     func write(_ frame: consuming Frame) -> Bool {
+        fromExternal(frame) { eventContext, frame in
+            write(frame, in: &eventContext)
+        }
+    }
+
+    /// Writes using an event context the caller already holds.
+    ///
+    /// Completions run inline while the delivering event holds the state, so they have to use
+    /// this rather than `write(_:)`.
+    func write(_ frame: consuming Frame, in eventContext: inout NetworkContext.EventContext) -> Bool {
+        write(FrameArray(frame: frame), in: &eventContext)
+    }
+
+    /// Hands several frames to the stack in one call, so it does its per-call work once for all
+    /// of them. The frames succeed or fail together.
+    func write(_ frames: consuming FrameArray, in eventContext: inout NetworkContext.EventContext) -> Bool {
         do throws(NetworkError) {
-            try invokeSendStreamData(.init(frame: frame))
+            try lower.invokeSendStreamData(frames, from: self.identifier, in: &eventContext)
             return true
         } catch {
             return false
         }
     }
 
+    func readFrames(minimumBytes: Int, maximumBytes: Int) -> FrameArray? {
+        fromExternal { eventContext in
+            readFrames(minimumBytes: minimumBytes, maximumBytes: maximumBytes, in: &eventContext)
+        }
+    }
+
+    /// Reads frames using an event context the caller already holds.
+    func readFrames(
+        minimumBytes: Int,
+        maximumBytes: Int,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> FrameArray? {
+        do throws(NetworkError) {
+            return try lower.invokeReceiveStreamData(
+                minimumBytes: minimumBytes,
+                maximumBytes: maximumBytes,
+                for: identifier,
+                in: &eventContext
+            )
+        } catch {
+            return nil
+        }
+    }
+
     func read(minimumBytes: Int, maximumBytes: Int) -> (content: [UInt8], isComplete: Bool)? {
-        fromExternal {
-            do throws(NetworkError) {
-                guard
-                    var frames = try lower.invokeReceiveStreamData(
-                        reference,
-                        minimumBytes: minimumBytes,
-                        maximumBytes: maximumBytes
-                    )
-                else {
-                    log.debug("No more stream data available")
-                    return nil
-                }
-                // Capture the end-of-stream marker (the peer's FIN) before the
-                // frames are finalized, so it can be surfaced to the reader.
-                // Otherwise the application never learns the stream completed.
-                let isComplete = frames.connectionComplete
-                var returnBuffer: [UInt8]? = nil
-                frames.iterateMutableFrames { frame in
-                    var buffer = [UInt8]()
-                    let length = frame.unclaimedLength
-                    if length > 0 {
-                        _ = Deserializer.deserialize(&frame, claim: false) { read throws(DeserializationError) in
-                            try read.buffer(&buffer, length: length)
-                        }
-                    }
-                    if returnBuffer == nil {
-                        returnBuffer = buffer
-                    } else {
-                        returnBuffer?.append(contentsOf: buffer)
-                    }
-                    frame.finalize(success: true)
-                    return true
-                }
-                return (returnBuffer ?? [], isComplete)
-            } catch {
+        fromExternal { eventContext in
+            read(minimumBytes: minimumBytes, maximumBytes: maximumBytes, in: &eventContext)
+        }
+    }
+
+    /// Reads using an event context the caller already holds.
+    func read(
+        minimumBytes: Int,
+        maximumBytes: Int,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> (content: [UInt8], isComplete: Bool)? {
+        do throws(NetworkError) {
+            guard
+                var frames = try lower.invokeReceiveStreamData(
+                    minimumBytes: minimumBytes,
+                    maximumBytes: maximumBytes,
+                    for: identifier,
+                    in: &eventContext
+                )
+            else {
+                log.debug("No more stream data available")
                 return nil
             }
+            // Capture the end-of-stream marker (the peer's FIN) before the
+            // frames are finalized, so it can be surfaced to the reader.
+            // Otherwise the application never learns the stream completed.
+            let isComplete = frames.connectionComplete
+            var returnBuffer: [UInt8]? = nil
+            frames.iterateMutableFrames { frame in
+                var buffer = [UInt8]()
+                let length = frame.unclaimedLength
+                if length > 0 {
+                    _ = Deserializer.deserialize(&frame, claim: false) { read throws(DeserializationError) in
+                        try read.buffer(&buffer, length: length)
+                    }
+                }
+                if returnBuffer == nil {
+                    returnBuffer = buffer
+                } else {
+                    returnBuffer?.append(contentsOf: buffer)
+                }
+                frame.finalize(success: true)
+                return true
+            }
+            return (returnBuffer ?? [], isComplete)
+        } catch {
+            return nil
         }
     }
 }
+
+// MARK: - Passthrough flows
+
+// A flow with a parent above it. Where the top flows above serve the application's requests, these are
+// the end of a stack that something else will sit on: a leaf, or a flow between a parent and a leaf. The
+// flow's owner drives the stack while nothing is above it -- connecting it, and waiting for it to be
+// ready -- and when the parent's connection is made by this one, the parent's stack attaches above and
+// the flow passes data and events through. Passthrough flows hold no read or write requests of their own.
+
+@available(Network 0.1.0, *)
+final class PassthroughStreamEndpointFlowProtocol: OneToOneStreamProtocol {
+    typealias UpperProtocol = BaseInboundStreamLinkage
+    typealias LowerProtocol = BaseOutboundStreamLinkage
+
+    var upper = UpperProtocol()
+    var lower = LowerProtocol()
+
+    /// Events recorded for the owning flow, and the hook that nudges it to consume them.
+    var pending = EndpointFlowPendingEvents()
+    var wakeFlow: ((inout NetworkContext.EventContext) -> Void)? = nil
+
+    var log = NetworkLoggerState()
+    private(set) var context: NetworkContext
+    var identifier: InstanceIdentifier
+    var eventManager = ProtocolEventManager()
+    var passthroughEvents = false
+
+    #if !NETWORK_EMBEDDED
+    var metadata: AbstractProtocolMetadata? { nil }
+    #endif
+
+    /// Whether the stack below connected while nothing was above to tell.
+    private var lowerConnected = false
+
+    init(identifier: String = "", context: NetworkContext) {
+        log.logPrefix = "[PassthroughStreamFlow:\(identifier)]"
+        self.context = context
+        self.identifier = .init(context: context, eventManager: &self.eventManager)
+    }
+
+    private func recordEvent(
+        in eventContext: inout NetworkContext.EventContext,
+        _ record: (inout EndpointFlowPendingEvents) -> Void
+    ) {
+        record(&self.pending)
+        self.wakeFlow?(&eventContext)
+    }
+
+    private func recordStackEvent(_ event: NetworkProtocolEvent, in eventContext: inout NetworkContext.EventContext) {
+        guard self.pending.record(stackEvent: event) else { return }
+        log.debug("Received stack event: \(event)")
+        self.wakeFlow?(&eventContext)
+    }
+
+    // MARK: Driven by the owning flow
+
+    func start() {
+        log.debug("Starting passthrough flow")
+        fromExternal { eventContext in
+            connectRequested(in: &eventContext)
+            invokeConnect(in: &eventContext)
+        }
+    }
+
+    func stop() {
+        log.debug("Stopping passthrough flow")
+        fromExternal { eventContext in
+            guard !lower.isDetached else { return }
+            invokeDisconnect(error: nil, in: &eventContext)
+        }
+    }
+
+    func abort(error: NetworkError? = nil) {
+        log.debug("Aborting passthrough flow")
+        fromExternal { eventContext in
+            guard !lower.isDetached else { return }
+            do throws(NetworkError) {
+                try lower.invokeAbortOutbound(error: error, for: identifier, in: &eventContext)
+                try lower.invokeAbortInbound(error: error, for: identifier, in: &eventContext)
+            } catch {
+                log.error("Failed to abort stream: \(error)")
+            }
+            invokeDisconnect(error: error, in: &eventContext)
+        }
+    }
+
+    func invokeApplicationEvent(_ event: ApplicationEvent, in eventContext: inout NetworkContext.EventContext) {
+        lower.invokeApplicationEvent(event: event, for: identifier, in: &eventContext)
+    }
+
+    func invokeGetMetadata<P: NetworkProtocol>() -> ProtocolMetadata<P>? {
+        fromExternal { eventContext in
+            lower.invokeGetMetadata(for: identifier, in: &eventContext)
+        }
+    }
+
+    /// The data transfer counters of the protocols beneath this flow, or nil when the stack reports none. This is an
+    /// external entry point; see `dataTransferSnapshot(in:)`.
+    func dataTransferSnapshot() -> DataTransferSnapshot? {
+        fromExternal { eventContext in
+            dataTransferSnapshot(in: &eventContext)
+        }
+    }
+
+    func dataTransferSnapshot(
+        in eventContext: inout NetworkContext.EventContext
+    ) -> DataTransferSnapshot? {
+        guard
+            case .dataTransferSnapshot(let snapshot)? = lower.invokeGetMetrics(
+                requestedNetworkMetric: .dataTransferSnapshot,
+                for: identifier,
+                in: &eventContext
+            )
+        else { return nil }
+        return snapshot
+    }
+
+    /// Detaches from the stack below, and hands this instance's event state back.
+    func teardown(in eventContext: inout NetworkContext.EventContext) {
+        guard !identifier.isNone else { return }
+        wakeFlow = nil
+        upper = .init()
+        if !lower.isDetached {
+            do throws(NetworkError) {
+                try lower.invokeDetach(for: identifier, in: &eventContext)
+            } catch {
+                log.error("Failed to detach lower protocol: \(error)")
+            }
+            lower = .init()
+        }
+        unregisterEventManager(in: &eventContext)
+    }
+
+    // MARK: Events from below
+
+    func connect(in eventContext: inout NetworkContext.EventContext) {
+        lowerConnected = true
+        if upper.isDetached {
+            log.debug("Received connected event")
+            recordEvent(in: &eventContext) { $0.connected = .some(nil) }
+        } else {
+            deliverConnectedEvent(in: &eventContext)
+        }
+    }
+
+    /// The parent's stack asks to connect once it is attached. This stack may have connected already.
+    func connect(for instance: InstanceIdentifier, in eventContext: inout NetworkContext.EventContext) {
+        if lowerConnected {
+            deliverConnectedEvent(in: &eventContext)
+        } else if lower.protocolIsConnected(in: &eventContext) {
+            if canCallConnect(requested: true, in: &eventContext) {
+                connect(in: &eventContext)
+            }
+        } else {
+            connectRequested(in: &eventContext)
+            invokeConnect(in: &eventContext)
+        }
+    }
+
+    func handleDisconnectedEvent(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
+        log.debug("Received disconnected event")
+        let disconnectError = error ?? .posix(ENOTCONN)
+        recordEvent(in: &eventContext) {
+            // A disconnect before the connect completed is reported as a failed connect, and it
+            // also wakes any outstanding read.
+            $0.connected = .some(disconnectError)
+            $0.inboundDataAvailable = false
+            $0.disconnected = disconnectError
+        }
+        if !upper.isDetached {
+            deliverDisconnectedEvent(error: error, in: &eventContext)
+        }
+    }
+
+    func handleInboundDataAvailableEvent(in eventContext: inout NetworkContext.EventContext) {
+        recordEvent(in: &eventContext) { $0.inboundDataAvailable = true }
+        if !upper.isDetached {
+            deliverInboundDataAvailableEvent(in: &eventContext)
+        }
+    }
+
+    func handleOutboundRoomAvailableEvent(in eventContext: inout NetworkContext.EventContext) {
+        recordEvent(in: &eventContext) { $0.outputRoomAvailable = true }
+        if !upper.isDetached {
+            deliverOutboundRoomAvailableEvent(in: &eventContext)
+        }
+    }
+
+    func handleInboundAbortedEvent(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
+        if !upper.isDetached {
+            upper.deliverInboundAbortedEvent(error: error, from: identifier, in: &eventContext)
+        }
+    }
+
+    func handleOutboundAbortedEvent(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
+        if !upper.isDetached {
+            upper.deliverOutboundAbortedEvent(error: error, from: identifier, in: &eventContext)
+        }
+    }
+
+    func handleNetworkProtocolEvent(
+        _ event: NetworkProtocolEvent,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> HandleNetworkEventResult {
+        recordStackEvent(event, in: &eventContext)
+        if case .delayStartChildFlow = event.internalEvent { return .consumed }
+        return upper.isDetached ? .consumed : .unconsumed
+    }
+
+    // MARK: Data from above, passed down
+
+    func receiveStreamData(
+        minimumBytes: Int,
+        maximumBytes: Int,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> FrameArray? {
+        try lower.invokeReceiveStreamData(
+            minimumBytes: minimumBytes,
+            maximumBytes: maximumBytes,
+            for: identifier,
+            in: &eventContext
+        )
+    }
+
+    func getOutboundStreamDataRoomAvailable(
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> Int {
+        try lower.invokeGetOutboundStreamDataRoomAvailable(for: identifier, in: &eventContext)
+    }
+
+    func sendStreamData(
+        _ streamData: consuming FrameArray,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) {
+        try lower.invokeSendStreamData(streamData, from: identifier, in: &eventContext)
+    }
+}
+
+@available(Network 0.1.0, *)
+extension PassthroughStreamEndpointFlowProtocol {
+    /// The linkage the protocol below holds in order to reach this one.
+    var asUpper: BaseInboundStreamLinkage {
+        .init(identifier: identifier, storage: nil, protocolType: .endpointFlowPassthrough(.init(self)))
+    }
+
+    /// The linkage the protocol above holds in order to reach this one.
+    var asLower: BaseOutboundStreamLinkage {
+        .init(identifier: identifier, storage: nil, protocolType: .endpointFlowPassthrough(.init(self)))
+    }
+
+    /// Attaches the stack below, in both directions.
+    func attachLower(
+        _ lowerProtocol: BaseOutboundStreamLinkage,
+        remote: Endpoint?,
+        local: Endpoint?,
+        parameters: Parameters?,
+        path: PathProperties?
+    ) throws(NetworkError) {
+        var mutableSelf = self
+        let overrideUpperLinkage = try mutableSelf.attachLowerProtocol(lowerProtocol)
+        try lowerProtocol.invokeAttachUpperProtocol(
+            overrideUpperLinkage ?? asUpper,
+            remote: remote,
+            local: local,
+            parameters: parameters,
+            path: path
+        )
+    }
+}
+
+@available(Network 0.1.0, *)
+final class PassthroughDatagramEndpointFlowProtocol: OneToOneDatagramProtocol {
+    typealias UpperProtocol = BaseInboundDatagramLinkage
+    typealias LowerProtocol = BaseOutboundDatagramLinkage
+
+    var upper = UpperProtocol()
+    var lower = LowerProtocol()
+
+    /// Events recorded for the owning flow, and the hook that nudges it to consume them.
+    var pending = EndpointFlowPendingEvents()
+    var wakeFlow: ((inout NetworkContext.EventContext) -> Void)? = nil
+
+    var log = NetworkLoggerState()
+    private(set) var context: NetworkContext
+    var identifier: InstanceIdentifier
+    var eventManager = ProtocolEventManager()
+    var passthroughEvents = false
+
+    #if !NETWORK_EMBEDDED
+    var metadata: AbstractProtocolMetadata? { nil }
+    #endif
+
+    /// Whether the stack below connected while nothing was above to tell.
+    private var lowerConnected = false
+
+    init(identifier: String = "", context: NetworkContext) {
+        log.logPrefix = "[PassthroughDatagramFlow:\(identifier)]"
+        self.context = context
+        self.identifier = .init(context: context, eventManager: &self.eventManager)
+    }
+
+    private func recordEvent(
+        in eventContext: inout NetworkContext.EventContext,
+        _ record: (inout EndpointFlowPendingEvents) -> Void
+    ) {
+        record(&self.pending)
+        self.wakeFlow?(&eventContext)
+    }
+
+    private func recordStackEvent(_ event: NetworkProtocolEvent, in eventContext: inout NetworkContext.EventContext) {
+        guard self.pending.record(stackEvent: event) else { return }
+        log.debug("Received stack event: \(event)")
+        self.wakeFlow?(&eventContext)
+    }
+
+    // MARK: Driven by the owning flow
+
+    func start() {
+        log.debug("Starting passthrough flow")
+        fromExternal { eventContext in
+            connectRequested(in: &eventContext)
+            invokeConnect(in: &eventContext)
+        }
+    }
+
+    func stop() {
+        log.debug("Stopping passthrough flow")
+        fromExternal { eventContext in
+            guard !lower.isDetached else { return }
+            invokeDisconnect(error: nil, in: &eventContext)
+        }
+    }
+
+    func abort(error: NetworkError? = nil) {
+        log.debug("Aborting passthrough flow")
+        fromExternal { eventContext in
+            invokeDisconnect(error: error, in: &eventContext)
+        }
+    }
+
+    func invokeApplicationEvent(_ event: ApplicationEvent, in eventContext: inout NetworkContext.EventContext) {
+        lower.invokeApplicationEvent(event: event, for: identifier, in: &eventContext)
+    }
+
+    func invokeGetMetadata<P: NetworkProtocol>() -> ProtocolMetadata<P>? {
+        fromExternal { eventContext in
+            lower.invokeGetMetadata(for: identifier, in: &eventContext)
+        }
+    }
+
+    /// The data transfer counters of the protocols beneath this flow, or nil when the stack reports none. This is an
+    /// external entry point; see `dataTransferSnapshot(in:)`.
+    func dataTransferSnapshot() -> DataTransferSnapshot? {
+        fromExternal { eventContext in
+            dataTransferSnapshot(in: &eventContext)
+        }
+    }
+
+    func dataTransferSnapshot(
+        in eventContext: inout NetworkContext.EventContext
+    ) -> DataTransferSnapshot? {
+        guard
+            case .dataTransferSnapshot(let snapshot)? = lower.invokeGetMetrics(
+                requestedNetworkMetric: .dataTransferSnapshot,
+                for: identifier,
+                in: &eventContext
+            )
+        else { return nil }
+        return snapshot
+    }
+
+    /// Detaches from the stack below, and hands this instance's event state back.
+    func teardown(in eventContext: inout NetworkContext.EventContext) {
+        guard !identifier.isNone else { return }
+        wakeFlow = nil
+        upper = .init()
+        if !lower.isDetached {
+            do throws(NetworkError) {
+                try lower.invokeDetach(for: identifier, in: &eventContext)
+            } catch {
+                log.error("Failed to detach lower protocol: \(error)")
+            }
+            lower = .init()
+        }
+        unregisterEventManager(in: &eventContext)
+    }
+
+    // MARK: Events from below
+
+    func connect(in eventContext: inout NetworkContext.EventContext) {
+        lowerConnected = true
+        if upper.isDetached {
+            log.debug("Received connected event")
+            recordEvent(in: &eventContext) { $0.connected = .some(nil) }
+        } else {
+            deliverConnectedEvent(in: &eventContext)
+        }
+    }
+
+    /// The parent's stack asks to connect once it is attached. This stack may have connected already.
+    func connect(for instance: InstanceIdentifier, in eventContext: inout NetworkContext.EventContext) {
+        if lowerConnected {
+            deliverConnectedEvent(in: &eventContext)
+        } else if lower.protocolIsConnected(in: &eventContext) {
+            if canCallConnect(requested: true, in: &eventContext) {
+                connect(in: &eventContext)
+            }
+        } else {
+            connectRequested(in: &eventContext)
+            invokeConnect(in: &eventContext)
+        }
+    }
+
+    func handleDisconnectedEvent(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
+        log.debug("Received disconnected event")
+        let disconnectError = error ?? .posix(ENOTCONN)
+        recordEvent(in: &eventContext) {
+            // A disconnect before the connect completed is reported as a failed connect, and it
+            // also wakes any outstanding read.
+            $0.connected = .some(disconnectError)
+            $0.inboundDataAvailable = false
+            $0.disconnected = disconnectError
+        }
+        if !upper.isDetached {
+            deliverDisconnectedEvent(error: error, in: &eventContext)
+        }
+    }
+
+    func handleInboundDataAvailableEvent(in eventContext: inout NetworkContext.EventContext) {
+        recordEvent(in: &eventContext) { $0.inboundDataAvailable = true }
+        if !upper.isDetached {
+            deliverInboundDataAvailableEvent(in: &eventContext)
+        }
+    }
+
+    func handleOutboundRoomAvailableEvent(in eventContext: inout NetworkContext.EventContext) {
+        recordEvent(in: &eventContext) { $0.outputRoomAvailable = true }
+        if !upper.isDetached {
+            deliverOutboundRoomAvailableEvent(in: &eventContext)
+        }
+    }
+
+    func handleNetworkProtocolEvent(
+        _ event: NetworkProtocolEvent,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> HandleNetworkEventResult {
+        recordStackEvent(event, in: &eventContext)
+        if case .delayStartChildFlow = event.internalEvent { return .consumed }
+        return upper.isDetached ? .consumed : .unconsumed
+    }
+
+    // MARK: Data from above, passed down
+
+    func receiveDatagrams(
+        maximumDatagramCount: Int,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> FrameArray? {
+        try invokeReceiveDatagrams(maximumDatagramCount: maximumDatagramCount, in: &eventContext)
+    }
+
+    func getDatagramsToSend(
+        maximumDatagramCount: Int,
+        minimumDatagramSize: Int,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> FrameArray? {
+        try invokeGetDatagramsToSend(
+            maximumDatagramCount: maximumDatagramCount,
+            minimumDatagramSize: minimumDatagramSize,
+            in: &eventContext
+        )
+    }
+
+    func sendDatagrams(
+        _ datagrams: consuming FrameArray,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) {
+        try invokeSendDatagrams(datagrams, in: &eventContext)
+    }
+}
+
+@available(Network 0.1.0, *)
+extension PassthroughDatagramEndpointFlowProtocol {
+    /// The linkage the protocol below holds in order to reach this one.
+    var asUpper: BaseInboundDatagramLinkage {
+        .init(identifier: identifier, storage: nil, protocolType: .endpointFlowPassthrough(.init(self)))
+    }
+
+    /// The linkage the protocol above holds in order to reach this one.
+    var asLower: BaseOutboundDatagramLinkage {
+        .init(identifier: identifier, storage: nil, protocolType: .endpointFlowPassthrough(.init(self)))
+    }
+
+    /// Attaches the stack below, in both directions.
+    func attachLower(
+        _ lowerProtocol: BaseOutboundDatagramLinkage,
+        remote: Endpoint?,
+        local: Endpoint?,
+        parameters: Parameters?,
+        path: PathProperties?
+    ) throws(NetworkError) {
+        var mutableSelf = self
+        let overrideUpperLinkage = try mutableSelf.attachLowerProtocol(lowerProtocol)
+        try lowerProtocol.invokeAttachUpperProtocol(
+            overrideUpperLinkage ?? asUpper,
+            remote: remote,
+            local: local,
+            parameters: parameters,
+            path: path
+        )
+    }
+}
+
+// MARK: - Inbound flow handlers
+
+/// The top of a multiplexing connection's own stack, as opposed to one of its flows.
+@available(Network 0.1.0, *)
+class InboundEndpointFlowProtocol<LinkageFamily: DataLinkageFamily>: InboundFlowHandler, LoggableProtocol
+where LinkageFamily.Listener.PairedUpperLinkage == LinkageFamily.InboundFlow {
+    typealias LowerProtocol = LinkageFamily.Listener
+
+    // Recorded for the owning flow and consumed by its drain; see `EndpointFlowPendingEvents`.
+    var pending = EndpointFlowPendingEvents()
+    var wakeFlow: ((inout NetworkContext.EventContext) -> Void)? = nil
+
+    var log = NetworkLoggerState()
+    private(set) var context: NetworkContext
+    var identifier: InstanceIdentifier
+    var eventManager = ProtocolEventManager()
+    var lower = LowerProtocol()
+
+    init(identifier: String = "", context: NetworkContext) {
+        log.logPrefix = "[InboundEndpointFlowProtocol:\(identifier)]"
+        self.context = context
+        self.identifier = .init(context: context, eventManager: &self.eventManager)
+    }
+
+    /// Records an event and asks the flow to consume it.
+    private func recordEvent(
+        in eventContext: inout NetworkContext.EventContext,
+        _ record: (inout EndpointFlowPendingEvents) -> Void
+    ) {
+        record(&self.pending)
+        self.wakeFlow?(&eventContext)
+    }
+
+    private func recordStackEvent(_ event: NetworkProtocolEvent, in eventContext: inout NetworkContext.EventContext) {
+        guard self.pending.record(stackEvent: event) else { return }
+        log.debug("Received stack event: \(event)")
+        self.wakeFlow?(&eventContext)
+    }
+
+    func attachLowerProtocol(
+        _ lowerProtocol: LowerProtocol
+    ) throws(NetworkError) -> LowerProtocol.PairedUpperLinkage? {
+        guard lower.isDetached else {
+            throw NetworkError.posix(EALREADY)
+        }
+        lower = lowerProtocol
+        return nil
+    }
+
+    func handleConnectedEvent(
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        log.debug("Received connected event")
+        recordEvent(in: &eventContext) { $0.connected = .some(nil) }
+    }
+
+    func handleDisconnectedEvent(
+        error: NetworkError?,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        log.debug("Received disconnected event")
+        let disconnectError = error ?? .posix(ENOTCONN)
+        recordEvent(in: &eventContext) {
+            // A disconnect before the handshake completed is reported as a failed connect.
+            $0.connected = .some(disconnectError)
+            $0.disconnected = disconnectError
+        }
+    }
+
+    func handleNetworkProtocolEvent(
+        event: NetworkProtocolEvent,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        log.debug("Received network protocol event: \(event)")
+        recordStackEvent(event, in: &eventContext)
+    }
+
+    func handleNewInboundFlowEvent(
+        flowInstance: InstanceIdentifier,
+        flowMetadata: AbstractProtocolMetadata?,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        log.debug("Received new inbound flow event for instance \(flowInstance)")
+        // The flow is only recorded here. Building something for the application to use means
+        // creating another channel, which borrows this one's flow, so it has to happen once the
+        // drain has let go of it.
+        recordEvent(in: &eventContext) {
+            $0.inboundFlows.append(PendingInboundFlow(instance: flowInstance, metadata: flowMetadata))
+        }
+    }
+
+    /// Brings the connection up.
+    public func start() {
+        log.debug("Starting connection flow")
+        fromExternal { eventContext in
+            lower.invokeConnect(for: identifier, in: &eventContext)
+        }
+    }
+
+    /// Closes the connection gracefully.
+    public func stop() {
+        log.debug("Stopping connection flow")
+        fromExternal { eventContext in
+            lower.invokeDisconnect(error: nil, for: identifier, in: &eventContext)
+        }
+    }
+
+    /// Closes the connection without waiting for it to drain.
+    public func abort(error: NetworkError? = nil) {
+        log.debug("Aborting connection flow")
+        fromExternal { eventContext in
+            lower.invokeDisconnect(error: error, for: identifier, in: &eventContext)
+        }
+    }
+
+    public func invokeApplicationEvent(_ event: ApplicationEvent, in eventContext: inout NetworkContext.EventContext) {
+        lower.invokeApplicationEvent(event: event, for: identifier, in: &eventContext)
+    }
+
+    /// Detaches from the connection and hands this instance's event state back.
+    ///
+    /// Nothing sits above this, so no lower linkage releases the state on its behalf; see
+    /// `TopProtocolHandler.teardown(in:)`, which this mirrors for a listener-backed instance.
+    public func teardown(in eventContext: inout NetworkContext.EventContext) {
+        guard !identifier.isNone else { return }
+        self.wakeFlow = nil
+        do throws(NetworkError) {
+            try lower.invokeDetach(for: identifier, in: &eventContext)
+            lower = .init()
+        } catch {
+            log.error("Failed to detach lower protocol: \(error)")
+        }
+        unregisterEventManager(in: &eventContext)
+    }
+}
+
+@available(Network 0.1.0, *)
+extension InboundEndpointFlowProtocol {
+    /// The metadata published by a protocol below this flow, or `nil` if that protocol is not
+    /// present or has published nothing yet.
+    ///
+    /// Mirrors `TopProtocol.invokeGetMetadata()`. This type is not a `TopProtocol`, having no data
+    /// path of its own, but it does have a lower linkage to walk -- and for a QUIC connection that
+    /// linkage is where the connection's metadata lives.
+    func invokeGetMetadata<P: NetworkProtocol>() -> ProtocolMetadata<P>? {
+        identifier.fromExternal(in: &context.eventContext) { eventContext in
+            lower.invokeGetMetadata(for: self.identifier, in: &eventContext)
+        }
+    }
+}
+
+@available(Network 0.1.0, *)
+final class InboundStreamEndpointFlowProtocol: InboundEndpointFlowProtocol<BaseStreamLinkageFamily> {}
+
+@available(Network 0.1.0, *)
+final class InboundDatagramEndpointFlowProtocol: InboundEndpointFlowProtocol<BaseDatagramLinkageFamily> {}

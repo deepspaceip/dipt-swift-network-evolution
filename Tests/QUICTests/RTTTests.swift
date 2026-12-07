@@ -22,6 +22,10 @@ import XCTest
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
 #endif
 
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
+#endif
+
 @available(Network 0.1.0, *)
 final class RTTTests: XCTestCase {
     var rtt: RTT!
@@ -343,7 +347,8 @@ final class RTTTests: XCTestCase {
             rtt: rtt
         )
 
-        // 10 mins have passed, we should get rid of first minute.
+        // 10 mins have passed, we should get rid of first minute. The third
+        // minute's 40us (adjusted) sample is only 510s old, so it is retained.
         rtt.processNewSample(
             ackDuration: .microseconds(100),
             packetAckedTime: NetworkClock.Instant(.seconds(660)),
@@ -352,7 +357,7 @@ final class RTTTests: XCTestCase {
 
         verifyRTTMeasurements(
             expectedMinRTT: .microseconds(40),
-            expectedBaseRTT: .microseconds(90),
+            expectedBaseRTT: .microseconds(40),
             expectedLatestRTT: .microseconds(100),
             expectedAdjustedRTT: .microseconds(90),
             expectedSmoothedRTT: .microseconds(106),
@@ -360,6 +365,116 @@ final class RTTTests: XCTestCase {
             expectedHasInitialMeasurement: true,
             rtt: rtt
         )
+    }
+
+    // Verifies that the rollover timestamp advances on every minute rollover.
+    // If it doesn't, every sample taken more than one history interval after the
+    // first sample is treated as a new rollover, which advances the base RTT
+    // index on each sample and prematurely evicts older minimums.
+    func testRTTBaseRolloverTimestampAdvances() {
+        // Minute 0: lowest base RTT is 40us.
+        rtt.processNewSample(
+            ackDuration: .microseconds(40),
+            packetAckedTime: NetworkClock.Instant(.seconds(0)),
+            ackDelay: .microseconds(0)
+        )
+        XCTAssertEqual(rtt.baseRTT, .microseconds(40))
+
+        // Minute 1: a single rollover, followed by more samples within the same
+        // minute. There are enough samples to wrap the whole history if each
+        // one were wrongly treated as a rollover.
+        for i in 0..<(RTT.nbaseHistory + 1) {
+            rtt.processNewSample(
+                ackDuration: .microseconds(100),
+                packetAckedTime: NetworkClock.Instant(.seconds(61) + .milliseconds(Double(i) * 100)),
+                ackDelay: .microseconds(0)
+            )
+            // The minute 0 minimum must still be within the history window.
+            XCTAssertEqual(rtt.baseRTT, .microseconds(40), "sample \(i)")
+        }
+
+        // Nine intervals after the minute 1 rollover, the history wraps around:
+        // the minute 0 minimum is evicted, and the base RTT becomes the minimum
+        // of the remaining minutes.
+        rtt.processNewSample(
+            ackDuration: .microseconds(90),
+            packetAckedTime: NetworkClock.Instant(.seconds(602)),
+            ackDelay: .microseconds(0)
+        )
+        XCTAssertEqual(rtt.baseRTT, .microseconds(90))
+        XCTAssertEqual(rtt.minRTT, .microseconds(40))
+    }
+
+    // Verifies that interval boundaries stay aligned to fixed steps from the
+    // first sample when samples are sparse and irregularly spaced. If the
+    // rollover timestamp were moved to the arrival time of each sample, the
+    // fractional part of each gap would be lost, elapsed intervals would be
+    // undercounted, and old minimums would stay in the window for more than
+    // `nbaseHistory` intervals.
+    func testRTTBaseRolloverIrregularSpacing() {
+        // Interval 0 [0s, 60s): 40us.
+        rtt.processNewSample(
+            ackDuration: .microseconds(40),
+            packetAckedTime: NetworkClock.Instant(.seconds(0)),
+            ackDelay: .microseconds(0)
+        )
+        // Interval 1 [60s, 120s): 80us.
+        rtt.processNewSample(
+            ackDuration: .microseconds(80),
+            packetAckedTime: NetworkClock.Instant(.seconds(119)),
+            ackDelay: .microseconds(0)
+        )
+        // Interval 3 [180s, 240s): 90us. Three full intervals have elapsed
+        // since t=0, even though only 62s have elapsed since the last sample.
+        rtt.processNewSample(
+            ackDuration: .microseconds(90),
+            packetAckedTime: NetworkClock.Instant(.seconds(181)),
+            ackDelay: .microseconds(0)
+        )
+        XCTAssertEqual(rtt.baseRTT, .microseconds(40))
+
+        // Interval 9 [540s, 600s): the interval 0 minimum is still in the window.
+        rtt.processNewSample(
+            ackDuration: .microseconds(100),
+            packetAckedTime: NetworkClock.Instant(.seconds(599)),
+            ackDelay: .microseconds(0)
+        )
+        XCTAssertEqual(rtt.baseRTT, .microseconds(40))
+
+        // Interval 10 [600s, 660s): 10 intervals have elapsed, so interval 0's
+        // slot is reused and its 40us minimum is evicted. The base RTT becomes
+        // the minimum of intervals 1, 3, 9 and 10.
+        rtt.processNewSample(
+            ackDuration: .microseconds(120),
+            packetAckedTime: NetworkClock.Instant(.seconds(605)),
+            ackDelay: .microseconds(0)
+        )
+        XCTAssertEqual(rtt.baseRTT, .microseconds(80))
+        XCTAssertEqual(rtt.minRTT, .microseconds(40))
+    }
+
+    // Verifies that a long idle period (much longer than the history window)
+    // invalidates every slot, including the one that was current before the
+    // idle period, even when the new sample lands on a different slot.
+    func testRTTBaseRolloverLongIdle() {
+        // Interval 0, slot 0: 40us.
+        rtt.processNewSample(
+            ackDuration: .microseconds(40),
+            packetAckedTime: NetworkClock.Instant(.seconds(0)),
+            ackDelay: .microseconds(0)
+        )
+        XCTAssertEqual(rtt.baseRTT, .microseconds(40))
+
+        // About a day later: 1443 intervals have elapsed, so the new sample
+        // lands on slot 3. The slot 0 minimum is long out of the window and
+        // must not survive.
+        rtt.processNewSample(
+            ackDuration: .microseconds(100),
+            packetAckedTime: NetworkClock.Instant(.seconds(1443 * 60 + 1)),
+            ackDelay: .microseconds(0)
+        )
+        XCTAssertEqual(rtt.baseRTT, .microseconds(100))
+        XCTAssertEqual(rtt.minRTT, .microseconds(40))
     }
 }
 

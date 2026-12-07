@@ -13,13 +13,16 @@
 //===----------------------------------------------------------------------===//
 
 import XCTest
+#if canImport(Android)
+import Android
+#endif
 
 @testable import SwiftNetwork
 
 #if !hasFeature(Embedded)
 
+@available(Network 0.1.0, *)
 final class SwiftNetworkSafeAccessTests: NetTestCase {
-
     func testLoadingValidCStructure() throws {
         var ipv4Addr = sockaddr_in()
         ipv4Addr.sin_family = sa_family_t(AF_INET)

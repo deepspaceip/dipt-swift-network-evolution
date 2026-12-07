@@ -17,6 +17,12 @@
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -30,7 +36,7 @@ struct FlowControlGlobals: ~Copyable {
     // Flow Control Constants
     static let sendQueueFactor: UInt64 = 10
     #if NETWORK_EMBEDDED
-    static private let highWaterMarkMax = 50 * 1024  // 50KB
+    static private let highWaterMarkMax = 100 * 1024  // 100KB
     static private let initialReceiveSpace = 50 * 1024  // 50KB
     #else
     static private let highWaterMarkMax = 4 * 1024 * 1024  // 4MB
@@ -197,6 +203,7 @@ struct FlowControlState: ~Copyable {
     }
 
     // Returns true if changed
+    @inline(always)
     fileprivate mutating func recalculateInboundMaxData() -> Bool {
         // The new inbound max data is equal the number of bytes already delivered
         // to the application, plus the number of bytes we are willing to add
@@ -212,6 +219,31 @@ struct FlowControlState: ~Copyable {
         return true
     }
 
+    // Accounts for inbound bytes that the peer sent, and that therefore consumed
+    // receive window, but that will never be delivered to the application because
+    // the stream carrying them was closed.
+    //
+    // `inboundMaxData` is anchored on `totalInboundBytesDelivered`, so unless
+    // discarded bytes are counted as consumed, the credit they used is never
+    // returned to the peer: the usable receive window shrinks by that amount for
+    // the remaining life of the connection, and enough discarded bytes stall it
+    // outright.
+    //
+    // The caller must have already added these bytes to
+    // `totalInOrderInboundBytesRead`; this only advances the delivered counter to
+    // match, which is what moves the MAX_DATA anchor.
+    fileprivate mutating func creditDiscardedInboundBytes(_ bytes: UInt64) {
+        guard bytes > 0 else { return }
+
+        let (newDelivered, deliveredOverflow) = totalInboundBytesDelivered.addingReportingOverflow(bytes)
+        guard !deliveredOverflow else { return }
+
+        // Delivered can never exceed the in-order total: the difference between
+        // them is what remains buffered awaiting the application.
+        totalInboundBytesDelivered = min(newDelivered, totalInOrderInboundBytesRead)
+        inboundBytesDeliveredSinceLastUpdate += bytes
+    }
+
     // Outbound values (sending):
 
     // Maximum number of bytes allowed to be sent to the peer, as
@@ -225,7 +257,7 @@ struct FlowControlState: ~Copyable {
     fileprivate(set) var pendingOutboundBytesToSend: UInt64 = 0
 
     // Number of bytes that can be sent to the peer before the maximum is reached.
-    fileprivate var remainingOutboundBytesAllowed: UInt64 {
+    var remainingOutboundBytesAllowed: UInt64 {
         guard outboundMaxData > totalOutboundBytesSent else {
             return 0
         }
@@ -235,6 +267,62 @@ struct FlowControlState: ~Copyable {
     mutating func resetSentBytes() {
         totalOutboundBytesSent = 0
         pendingOutboundBytesToSend = 0
+    }
+
+    mutating func recordSent(_ bytes: UInt64) {
+        pendingOutboundBytesToSend -= bytes
+        totalOutboundBytesSent += bytes
+    }
+
+    /// The number of pending bytes at which no more should be queued.
+    ///
+    /// The target is the bytes the peer's limit and the congestion window let this level send, plus
+    /// `headroom` so that a writer is not held back for less than that. It never exceeds
+    /// `queueLimit` and never falls below `guaranteedQueueLength`, which therefore must not exceed
+    /// `queueLimit`.
+    static func outboundTarget(
+        allowedBytes: UInt64,
+        headroom: UInt64,
+        guaranteedQueueLength: UInt64,
+        queueLimit: UInt64
+    ) -> UInt64 {
+        assert(queueLimit >= guaranteedQueueLength)
+        // Capping the allowance first keeps the sum from overflowing when nothing limits it.
+        let target = min(allowedBytes, queueLimit) + headroom
+        return min(max(target, guaranteedQueueLength), queueLimit)
+    }
+
+    /// How many more bytes can be queued before the pending bytes reach the target.
+    ///
+    /// `congestionWindow` is `nil` for a level the congestion window does not limit. There is no
+    /// room while the peer's limit is below the bytes already sent.
+    ///
+    /// `guaranteedQueueLength` is how much a writer can always queue, and `configuredQueueLimit` is
+    /// the most that is allowed to be queued. The limit comes from configuration and the guarantee
+    /// from the path, so the limit can be the smaller; the guarantee then wins, as otherwise a
+    /// writer could be held back for less than a few packets.
+    func outboundRoomAvailable(
+        congestionWindow: UInt64?,
+        headroom: UInt64,
+        guaranteedQueueLength: UInt64,
+        configuredQueueLimit: UInt64
+    ) -> UInt64 {
+        if self.outboundMaxData < self.totalOutboundBytesSent {
+            return 0
+        }
+
+        let queueLimit = max(configuredQueueLimit, guaranteedQueueLength)
+        let peerAllowance = self.outboundMaxData - self.totalOutboundBytesSent
+        let target = Self.outboundTarget(
+            allowedBytes: min(peerAllowance, congestionWindow ?? .max),
+            headroom: headroom,
+            guaranteedQueueLength: guaranteedQueueLength,
+            queueLimit: queueLimit
+        )
+        if self.pendingOutboundBytesToSend >= target {
+            return 0
+        }
+        return target - self.pendingOutboundBytesToSend
     }
 
     // Pass false for connection-wide values
@@ -280,10 +368,6 @@ extension QUICConnection {
         }
     }
 
-    var availableRemoteReceiveWindow: UInt64 {
-        flowControlState.remainingOutboundBytesAllowed
-    }
-
     func updateOutboundMaxData(to newValue: UInt64) -> Bool {
         guard newValue >= flowControlState.outboundMaxData else {
             log.debug(
@@ -305,6 +389,7 @@ extension QUICConnection {
         )
     }
 
+    @inline(always)
     func sendInboundFlowControlCredit() {
         guard !state.isTerminal else {
             return
@@ -316,6 +401,7 @@ extension QUICConnection {
         }
     }
 
+    @inline(always)
     fileprivate func updateMaximumUnreadInboundBytesAllowed(increment: UInt64) {
         let oldValue = flowControlState.maximumUnreadInboundBytesAllowed
         flowControlState.maximumUnreadInboundBytesAllowed = min(
@@ -336,10 +422,32 @@ extension QUICConnection {
             log.datapath(
                 "Zombie adjusted in-order inbound bytes changed from \(oldTotalInbound) to \(newValue))"
             )
+            // The stream is already gone, so these bytes can never be delivered.
+            // Count them as consumed to release the credit they used.
+            flowControlState.creditDiscardedInboundBytes(delta)
         }
     }
 
-    func updateLastReceivedOffsetForZombie(lastOffsetDelta: UInt64) {
+    // Releases the receive-window credit used by inbound bytes that arrived on a
+    // stream but that the application will never read, because the stream was
+    // closed with those bytes still buffered.
+    //
+    // The caller must have already accounted for `bytes` in the connection's
+    // in-order inbound total.
+    func creditDiscardedInboundBytes(_ bytes: UInt64) {
+        guard bytes > 0 else { return }
+        flowControlState.creditDiscardedInboundBytes(bytes)
+        log.datapath(
+            "Credited \(bytes) discarded inbound bytes; connection MAX_DATA anchor is now "
+                + "\(self.flowControlState.totalInOrderInboundBytesRead)"
+        )
+        sendInboundFlowControlCredit()
+    }
+
+    func updateLastReceivedOffsetForZombie(
+        lastOffsetDelta: UInt64,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
         let connectionMaxData = flowControlState.inboundMaxData
         let connectionCurrentLargestData = flowControlState.largestInboundByteOffsetReceived
         guard connectionMaxData >= connectionCurrentLargestData,
@@ -348,7 +456,7 @@ extension QUICConnection {
             log.error(
                 "Received final size adjustment \(lastOffsetDelta) which had exceeds connection flow control limits"
             )
-            close(with: .flowControlError, "exceeded flow control limits")
+            close(with: .flowControlError, "exceeded flow control limits", in: &eventContext)
             return
         }
         // This cannot overflow, since the value has been just checked
@@ -370,7 +478,7 @@ struct FlowControlStreamState: ~Copyable {
 extension QUICStreamInstance {
 
     // Offset in the stream from which to next send bytes
-    @inline(__always)
+    @inline(always)
     var sendOffset: UInt64 {
         flowControlState.totalOutboundBytesSent
     }
@@ -379,22 +487,20 @@ extension QUICStreamInstance {
         flowControlState.largestInboundByteOffsetReceived
     }
 
-    func updateFlowControlWithEnqueuedBytesToSend(_ bytes: UInt64, connection: QUICConnection) {
+    mutating func updateFlowControlWithEnqueuedBytesToSend(_ bytes: UInt64, connection: QUICConnection) {
         flowControlState.pendingOutboundBytesToSend += bytes
         connection.flowControlState.pendingOutboundBytesToSend += bytes
     }
 
-    func updateFlowControlWithSentBytes(_ bytes: UInt64, connection: QUICConnection) {
+    mutating func updateFlowControlWithSentBytes(_ bytes: UInt64, connection: QUICConnection) {
         precondition(bytes <= flowControlState.pendingOutboundBytesToSend)
         precondition(bytes <= connection.flowControlState.pendingOutboundBytesToSend)
 
-        flowControlState.pendingOutboundBytesToSend -= bytes
-        flowControlState.totalOutboundBytesSent += bytes
-        connection.flowControlState.pendingOutboundBytesToSend -= bytes
-        connection.flowControlState.totalOutboundBytesSent += bytes
+        flowControlState.recordSent(bytes)
+        connection.flowControlState.recordSent(bytes)
     }
 
-    func removePendingOutboundBytesFromFlowControl(connection: QUICConnection) {
+    mutating func removePendingOutboundBytesFromFlowControl(connection: QUICConnection) {
         let pendingBytes = flowControlState.pendingOutboundBytesToSend
         flowControlState.pendingOutboundBytesToSend = 0
 
@@ -402,16 +508,16 @@ extension QUICStreamInstance {
         connection.flowControlState.pendingOutboundBytesToSend -= pendingBytes
     }
 
-    func reportDataBlockedIfNecessary(on pendingItems: inout PendingItems) {
+    mutating func reportDataBlockedIfNecessary(on pendingItems: inout PendingItems) {
         if flowControlState.totalOutboundBytesSent >= flowControlState.outboundMaxData {
             if !self.hasSentDataBlocked {
                 self.hasSentDataBlocked = true
-                pendingItems.appendStreamDataBlockedFlow(self.identifier)
+                pendingItems.appendStreamDataBlockedFlow(self.flowIdentifier)
             }
         }
     }
 
-    func updateFlowControlWithInboundBytesDelivered(_ bytes: UInt64, connection: QUICConnection) {
+    mutating func updateFlowControlWithInboundBytesDelivered(_ bytes: UInt64, connection: QUICConnection) {
         flowControlState.totalInboundBytesDelivered += bytes
         flowControlState.inboundBytesDeliveredSinceLastUpdate += bytes
         connection.flowControlState.totalInboundBytesDelivered += bytes
@@ -422,7 +528,7 @@ extension QUICStreamInstance {
         )
     }
 
-    func updateFlowControlWithTotalInOrderInboundBytesRead(
+    mutating func updateFlowControlWithTotalInOrderInboundBytesRead(
         _ newTotalInbound: UInt64,
         connection: QUICConnection,
         updateStream: Bool = true,
@@ -462,7 +568,7 @@ extension QUICStreamInstance {
         )
     }
 
-    func sendInboundFlowControlCreditIfNeeded(connection: QUICConnection) {
+    mutating func sendInboundFlowControlCreditIfNeeded(connection: QUICConnection) {
         if shouldSendInboundFlowControlCredit {
             // If we should send stream credit, send both stream and connection credit
             sendInboundFlowControlCredit(
@@ -479,7 +585,7 @@ extension QUICStreamInstance {
         }
     }
 
-    func sendInboundFlowControlCreditForStreamDataBlocked(connection: QUICConnection) {
+    mutating func sendInboundFlowControlCreditForStreamDataBlocked(connection: QUICConnection) {
         // Ignore STREAM_DATA_BLOCKED once we have received a FIN
         // or a RESET_STREAM.
         guard !receiveState.isSizeKnown else {
@@ -493,7 +599,8 @@ extension QUICStreamInstance {
         )
     }
 
-    fileprivate func sendInboundFlowControlCredit(
+    @inline(always)
+    fileprivate mutating func sendInboundFlowControlCredit(
         connection: QUICConnection,
         sendStreamCredit: Bool,
         sendConnectionCredit: Bool
@@ -504,7 +611,7 @@ extension QUICStreamInstance {
                 log.datapath(
                     "Updating MAX_STREAM_DATA for \(streamID!.value) to \(flowControlState.inboundMaxData)"
                 )
-                connection.applicationPendingItems.appendMaxStreamDataFlow(self.identifier)
+                connection.applicationPendingItems.appendMaxStreamDataFlow(self.flowIdentifier)
                 hasAdvertisedMaxStreamData = true
                 sendConnectionCredit = true
             }
@@ -520,11 +627,7 @@ extension QUICStreamInstance {
         return min(connectionFlowControl, streamFlowControl)
     }
 
-    var availableRemoteReceiveWindow: UInt64 {
-        availableRemoteReceiveWindow(for: parentProtocol)
-    }
-
-    func updateOutboundMaxData(to newValue: UInt64) -> Bool {
+    mutating func updateOutboundMaxData(to newValue: UInt64) -> Bool {
         guard newValue >= flowControlState.outboundMaxData else {
             log.debug(
                 "Remote max data \(newValue) is not greater than \(self.flowControlState.outboundMaxData), ignoring"
@@ -535,107 +638,138 @@ extension QUICStreamInstance {
         return true
     }
 
-    func updateOutboundFlowControlCredit(connection: QUICConnection) {
-        let credit: Int
-        if receivedStopSending {
-            credit = 0
-        } else {
-            guard let calculatedCredit = maximumUnreadOutboundBytesAllowed(connection: connection)
-            else {
-                return
-            }
-            credit = Int(calculatedCredit)
+    /// Records in `maximumStreamDataSize` how much more stream data the application may hand to
+    /// this stream. A stream that has received STOP_SENDING has none.
+    mutating func updateOutboundFlowControlCredit(connection: QUICConnection) {
+        if self.receivedStopSending {
+            self.log.datapath("Updating the send limit to 0")
+            self.maximumStreamDataSize = 0
+            return
         }
-        log.datapath("Updating the send limit to \(credit)")
-        self.maximumStreamDataSize = Int(credit)
+        let calculatedCredit = self.maximumUnreadOutboundBytesAllowed(connection: connection)
+        self.log.datapath("Updating the send limit to \(calculatedCredit)")
+        self.maximumStreamDataSize = Int(calculatedCredit)
     }
 
-    fileprivate func maximumUnreadOutboundBytesAllowed(connection: QUICConnection) -> UInt64? {
-        guard
-            connection.flowControlState.outboundMaxData
-                >= connection.flowControlState.totalOutboundBytesSent
-        else {
-            return nil
+    /// The room the application has for more stream data, computed now because it depends on
+    /// state that changes without this stream being involved. A stream reporting no room is
+    /// remembered by the connection until room returns.
+    public mutating func getOutboundStreamDataRoomAvailable(
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> Int {
+        do { try validate(upper: instance, #function) } catch { throw NetworkError.posix(EINVAL) }
+        guard isConnected(in: &eventContext) else { throw NetworkError.posix(ENOTCONN) }
+        let connection = self.parentProtocol
+        self.updateOutboundFlowControlCredit(connection: connection)
+        let room = try self.getOutboundStreamDataRoomAvailable(in: &eventContext)
+        if room == 0 {
+            connection.awaitOutboundRoom(of: &self)
         }
+        return room
+    }
 
-        guard flowControlState.outboundMaxData >= flowControlState.totalOutboundBytesSent else {
-            return nil
-        }
-
+    /// The bytes the stream and its connection can still accept from the application: the
+    /// smaller of their rooms, each their target minus their pending bytes.
+    ///
+    /// A target is what the peer allows (and, for the connection, the congestion window), plus
+    /// `sendQueueFactor` packets so that a write is never held back for less than that, capped by
+    /// the send high water mark. A full connection still leaves one packet's worth to a stream
+    /// with less than a packet queued, so such a stream can always send.
+    fileprivate func maximumUnreadOutboundBytesAllowed(connection: QUICConnection) -> UInt64 {
         var minMSS: UInt64 = UInt64(Constants.initialMSS)
         var allowedCCWindow: UInt64 = 0
-        connection.withCurrentPath { path in
-            let pathMSS = path.mss
+        // The current path may be out of the path entries, in the middle of a send or an ACK, so this
+        // reads what was true when it was last put back.
+        let currentPathState = connection.currentPathState
+        if currentPathState.mss > 0 {
+            let pathMSS = currentPathState.mss
             if pathMSS < minMSS {
                 minMSS = UInt64(pathMSS)
             }
-
-            allowedCCWindow += path.congestionControlAvailableCongestionWindow
-            return
+            allowedCCWindow += currentPathState.availableCongestionWindow
         }
 
-        let maxPendingBytes = FlowControlGlobals.sendQueueFactor * minMSS
-        guard connection.flowControlState.pendingOutboundBytesToSend < maxPendingBytes,
-            flowControlState.pendingOutboundBytesToSend < maxPendingBytes
-        else {
-            return 0
+        let guaranteedQueueLength = FlowControlGlobals.sendQueueFactor * minMSS
+        let connectionRoom = connection.flowControlState.outboundRoomAvailable(
+            congestionWindow: allowedCCWindow,
+            headroom: guaranteedQueueLength,
+            guaranteedQueueLength: guaranteedQueueLength,
+            configuredQueueLimit: UInt64(clamping: FlowControlGlobals.shared.connectionSendHighWaterMarkMax)
+        )
+        let streamRoom = self.flowControlState.outboundRoomAvailable(
+            congestionWindow: nil,
+            headroom: guaranteedQueueLength,
+            guaranteedQueueLength: guaranteedQueueLength,
+            configuredQueueLimit: UInt64(clamping: FlowControlGlobals.shared.streamSendHighWaterMarkMax)
+        )
+
+        // Sending its own bytes is what reopens a stream's room, so a stream with nothing queued
+        // would never send if a full connection left it no room.
+        let hasQueuedPacket = self.flowControlState.pendingOutboundBytesToSend >= minMSS
+        let connectionRoomForThisStream: UInt64
+        if connectionRoom == 0 && !hasQueuedPacket {
+            connectionRoomForThisStream = minMSS
+        } else {
+            connectionRoomForThisStream = connectionRoom
         }
-
-        // Avoid trickling of data by using these values
-        let connectionMin = maxPendingBytes - connection.flowControlState.pendingOutboundBytesToSend
-        let streamMin = maxPendingBytes - flowControlState.pendingOutboundBytesToSend
-
-        let connectionMax = min(
-            connection.flowControlState.outboundMaxData
-                - connection.flowControlState.totalOutboundBytesSent,
-            allowedCCWindow
-        )
-        let connectionCredit = max(connectionMax, connectionMin)
-
-        let streamCredit = max(
-            flowControlState.outboundMaxData - flowControlState.totalOutboundBytesSent,
-            streamMin
-        )
-
-        return min(connectionCredit, streamCredit)
+        return min(connectionRoomForThisStream, streamRoom)
     }
 
-    func updateLastReceivedOffset(
+    @inline(always)
+    mutating func updateLastReceivedOffset(
         to newLastReceivedOffset: UInt64,
-        connection: QUICConnection
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
     ) -> UInt64? {
         let currentValue = flowControlState.largestInboundByteOffsetReceived
         guard newLastReceivedOffset >= currentValue else { return nil }
         let delta: UInt64 = newLastReceivedOffset - currentValue
 
         flowControlState.largestInboundByteOffsetReceived = newLastReceivedOffset
-        guard flowControlState.largestInboundByteOffsetReceived <= flowControlState.inboundMaxData
-        else {
-            log.error(
-                "Received final size \(newLastReceivedOffset) which had exceeds stream flow control limits"
+
+        var closeReason: String?
+
+        validation: repeat {
+            guard flowControlState.largestInboundByteOffsetReceived <= flowControlState.inboundMaxData
+            else {
+                log.error(
+                    "Received final size \(newLastReceivedOffset) which had exceeds stream flow control limits"
+                )
+                closeReason = "exceeded stream flow control limits"
+                break validation
+            }
+
+            let connectionMaxData = connection.flowControlState.inboundMaxData
+            let connectionCurrentLargestData = connection.flowControlState
+                .largestInboundByteOffsetReceived
+            guard connectionMaxData >= connectionCurrentLargestData,
+                (connectionMaxData - connectionCurrentLargestData) >= delta
+            else {
+                log.error(
+                    "Received final size \(newLastReceivedOffset) which had exceeds connection flow control limits"
+                )
+                closeReason = "exceeded flow control limits"
+                break validation
+            }
+        } while false
+
+        if let closeReason {
+            connection.close(
+                with: .flowControlError,
+                closeReason,
+                in: &eventContext
             )
-            connection.close(with: .flowControlError, "exceeded stream flow control limits")
             return nil
         }
 
-        let connectionMaxData = connection.flowControlState.inboundMaxData
-        let connectionCurrentLargestData = connection.flowControlState
-            .largestInboundByteOffsetReceived
-        guard connectionMaxData >= connectionCurrentLargestData,
-            (connectionMaxData - connectionCurrentLargestData) >= delta
-        else {
-            log.error(
-                "Received final size \(newLastReceivedOffset) which had exceeds connection flow control limits"
-            )
-            connection.close(with: .flowControlError, "exceeded flow control limits")
-            return nil
-        }
         // This cannot overflow, since the value has been just checked
         connection.flowControlState.largestInboundByteOffsetReceived += delta
         return delta
     }
 
-    func startTrackingInboundFlowControlInterval(connection: QUICConnection) {
+    @inline(always)
+    mutating func startTrackingInboundFlowControlInterval(connection: QUICConnection) {
         // Start of a new measurement interval
         if flowControlStreamState.receiveHighWaterMarkTime == .zero {
             flowControlStreamState.receiveHighWaterMarkTime = connection.now
@@ -644,7 +778,7 @@ extension QUICStreamInstance {
 
     // Updates inbound flow control credit, and recalculates
     // `maximumUnreadInboundBytesAllowed` values.
-    func updateInboundFlowControlCredit(
+    mutating func updateInboundFlowControlCredit(
         dataLengthAdded: UInt64,
         connection: QUICConnection,
         connectionOnly: Bool
@@ -683,7 +817,8 @@ extension QUICStreamInstance {
     // Grow the receive buffer based on 2*BDP to ensure
     // that sender can send at full rate.
     // Returns true if maximum was updated.
-    fileprivate func updateMaximumUnreadInboundBytesAllowed(
+    @inline(always)
+    fileprivate mutating func updateMaximumUnreadInboundBytesAllowed(
         dataLengthAdded: UInt64,
         connection: QUICConnection
     ) -> Bool {
@@ -706,22 +841,9 @@ extension QUICStreamInstance {
             return false
         }
 
-        var largestPathMSS: UInt64 = 0
-        var largestPathRTT: NetworkDuration = .zero
-
-        connection.applyToAllPaths { path in
-            if path.mss > largestPathMSS {
-                largestPathMSS = UInt64(path.mss)
-            }
-            if path.rtt.smoothedRTT > largestPathRTT {
-                largestPathRTT = path.rtt.smoothedRTT
-            }
-        }
-
         let increment = computeReceiveHighWaterMarkIncrease(
             dataLength: dataLengthAdded,
-            rtt: largestPathRTT,
-            mss: largestPathMSS,
+            connection: connection,
             now: connection.now
         )
 
@@ -729,14 +851,15 @@ extension QUICStreamInstance {
             self.updateMaximumUnreadInboundBytesAllowed(increment: increment)
             connection.updateMaximumUnreadInboundBytesAllowed(increment: increment)
             log.datapath(
-                "increased the receive high watermark to \(flowControlState.maximumUnreadInboundBytesAllowed)"
+                "Increased the receive high watermark to \(flowControlState.maximumUnreadInboundBytesAllowed)"
             )
             return true
         }
         return false
     }
 
-    fileprivate func updateMaximumUnreadInboundBytesAllowed(increment: UInt64) {
+    @inline(always)
+    fileprivate mutating func updateMaximumUnreadInboundBytesAllowed(increment: UInt64) {
         let oldValue = flowControlState.maximumUnreadInboundBytesAllowed
         flowControlState.maximumUnreadInboundBytesAllowed = min(
             oldValue + increment,
@@ -744,32 +867,34 @@ extension QUICStreamInstance {
         )
     }
 
-    fileprivate func computeReceiveHighWaterMarkIncrease(
+    @inline(always)
+    fileprivate mutating func computeReceiveHighWaterMarkIncrease(
         dataLength: UInt64,
-        rtt: NetworkDuration,
-        mss: UInt64,
+        connection: QUICConnection,
         now: NetworkClock.Instant
     ) -> UInt64 {
-        if flowControlStreamState.receiveHighWaterMarkTime > now {
+        let receiveHighWaterMarkTime = flowControlStreamState.receiveHighWaterMarkTime
+        if receiveHighWaterMarkTime > now {
             log.fault("Timestamp should be greater than now")
             return 0
         }
 
         var increment: UInt64 = 0
-        flowControlStreamState.receiveHighWaterMarkCount += dataLength
+        let receiveHighWaterMarkCount = flowControlStreamState.receiveHighWaterMarkCount + dataLength
 
         // If one RTT has elapsed, we can stop counting the bytes.
         // Here, we estimate if the bandwidth measured in this RTT
         // is more than a certain value of the bandwidth measured
         // in the previous RTT.
-        if now >= flowControlStreamState.receiveHighWaterMarkTime.advanced(by: rtt) {
-            if flowControlStreamState.receiveHighWaterMarkCount
-                > flowControlStreamState.receiveHighWaterMarkPreviousCount
-            {
+        let rtt = connection.currentPathState.smoothedRTT
+        if now >= receiveHighWaterMarkTime.advanced(by: rtt) {
+            let receiveHighWaterMarkPreviousCount = flowControlStreamState.receiveHighWaterMarkPreviousCount
+            var newPreviousCount = receiveHighWaterMarkPreviousCount
+            if receiveHighWaterMarkCount > receiveHighWaterMarkPreviousCount {
+                let mss = UInt64(connection.currentPathState.mss)
                 let shift: Int
-                if flowControlStreamState.receiveHighWaterMarkCount
-                    > (flowControlStreamState.receiveHighWaterMarkPreviousCount
-                        + (flowControlStreamState.receiveHighWaterMarkPreviousCount >> 1))
+                if receiveHighWaterMarkCount
+                    > (receiveHighWaterMarkPreviousCount + (receiveHighWaterMarkPreviousCount >> 1))
                 {
 
                     // If we received more than 1.5 times
@@ -779,14 +904,13 @@ extension QUICStreamInstance {
                     shift = 1
                 }
                 log.datapath(
-                    "Estimated BDP \(flowControlStreamState.receiveHighWaterMarkCount)B, current RTT \(rtt)us, estimated bandwidth 8 * \(flowControlStreamState.receiveHighWaterMarkCount) / \(rtt) Mbps"
+                    "Estimated BDP \(receiveHighWaterMarkCount)B, current RTT \(rtt), estimated bandwidth 8 * \(receiveHighWaterMarkCount) / \(rtt.microseconds) Mbps"
                 )
 
-                let (incr, overflow) = (flowControlStreamState.receiveHighWaterMarkCount << shift)
+                let (incr, overflow) = (receiveHighWaterMarkCount << shift)
                     .subtractingReportingOverflow(flowControlState.maximumUnreadInboundBytesAllowed)
                 if !overflow {
-                    flowControlStreamState.receiveHighWaterMarkPreviousCount =
-                        flowControlStreamState.receiveHighWaterMarkCount
+                    newPreviousCount = receiveHighWaterMarkCount
                     // Align the increase to whole segments. Increases of a fraction of an MSS isn't useful as it won't fill a whole packet.
                     if mss != 0 {
                         increment = (incr / mss) * mss
@@ -795,8 +919,11 @@ extension QUICStreamInstance {
             }
 
             // Reset the measurement
+            flowControlStreamState.receiveHighWaterMarkPreviousCount = newPreviousCount
             flowControlStreamState.receiveHighWaterMarkCount = 0
             flowControlStreamState.receiveHighWaterMarkTime = .zero
+        } else {
+            flowControlStreamState.receiveHighWaterMarkCount = receiveHighWaterMarkCount
         }
 
         return increment

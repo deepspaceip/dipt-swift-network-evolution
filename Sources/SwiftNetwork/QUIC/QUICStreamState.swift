@@ -17,6 +17,12 @@
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -48,33 +54,30 @@ enum QUICSendStreamState: UInt8, CaseIterable, CustomStringConvertible {
         }
     }
 
-    func isValidStateChange(logIDString: String, to newState: QUICSendStreamState) -> Bool {
+    // Valid transitions per RFC 9000, Figure 2.
+    func canTransition(to newState: QUICSendStreamState) -> Bool {
         switch (self, newState) {
-        case (.invalid, .ready),
-            (.ready, .send),
-            (.ready, .resetSent),
-            (.send, .dataSent),
-            (.send, .resetSent),
-            (.dataSent, .resetSent),
-            (.dataSent, .dataReceived),
-            (.resetSent, .resetReceived),
-            (.dataReceived, .resetSent):
+        // Sending.
+        case (.invalid, .ready),  // stream created
+            (.ready, .send),  // snd STREAM
+            (.send, .dataSent),  // snd STREAM with FIN
+            (.dataSent, .dataReceived):  // rcv all ACKs
             return true
+
+        // Reset.
+        case (.ready, .resetSent),  // snd RESET_STREAM
+            (.send, .resetSent),  // snd RESET_STREAM
+            (.dataSent, .resetSent),  // snd RESET_STREAM
+            (.resetSent, .resetReceived):  // rcv ACK of RESET_STREAM
+            return true
+
+        // Not in Figure 2: a reset requested after all data was acknowledged.
+        case (.dataReceived, .resetSent):
+            return true
+
         default:
-            Logger.proto.fault(
-                "\(logIDString) Invalid send stream transition : \(self) -> \(newState)"
-            )
             return false
         }
-    }
-
-    mutating func change(logIDString: String, to newState: QUICSendStreamState) {
-        #if !DisableDebugLogging
-        let loggableSelf = self
-        Logger.proto.debug("\(logIDString) send stream transition: \(loggableSelf) -> \(newState)")
-        #endif
-        _ = isValidStateChange(logIDString: logIDString, to: newState)
-        self = newState
     }
 
     var dataHasAlreadyBeenSent: Bool {
@@ -84,6 +87,34 @@ enum QUICSendStreamState: UInt8, CaseIterable, CustomStringConvertible {
         default:
             return false
         }
+    }
+
+    /// The send side has reached a terminal state (all data ACKed, or the reset ACKed).
+    var isTerminal: Bool {
+        switch self {
+        case .dataReceived, .resetReceived:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+// Bundles the streams outbound send buffer and send-state enum into a single stored
+// property on QUICStreamInstance, so operations that touch both take one dynamic access
+// instead of two.
+@available(Network 0.1.0, *)
+struct QUICSendState: ~Copyable {
+    var buffer = StreamSendBuffer()
+    // Set through QUICStreamInstance.sendState, which logs the transition with the stream's log prefix.
+    fileprivate(set) var state = QUICSendStreamState()
+
+    /// Queues `frame` for sending. Returns true for the first write on the stream, which still
+    /// has to move the state out of `.ready`
+    mutating func enqueue(_ frame: consuming Frame, isLast: Bool) -> Bool {
+        let isFirstWrite = state == .ready
+        buffer.addSendData(frame, isLast: isLast)
+        return isFirstWrite
     }
 }
 
@@ -114,40 +145,45 @@ enum QUICReceiveStreamState: CaseIterable, CustomStringConvertible {
         }
     }
 
-    func isValidStateChange(logIDString: String, to newState: QUICReceiveStreamState) -> Bool {
+    // Valid transitions per RFC 9000, Figure 3.
+    func canTransition(to newState: QUICReceiveStreamState) -> Bool {
         switch (self, newState) {
-        case (.invalid, .receive),
-            (.receive, .sizeKnown),
-            (.receive, .resetReceived),
-            (.sizeKnown, .dataReceived),
-            (.sizeKnown, .resetReceived),
-            (.dataReceived, .dataRead),
-            (.dataReceived, .resetReceived),
-            (.resetReceived, .dataReceived),
-            (.resetReceived, .resetRead):
+        // Receiving.
+        case (.invalid, .receive),  // stream created
+            (.receive, .sizeKnown),  // rcv STREAM with FIN
+            (.sizeKnown, .dataReceived),  // rcv all data
+            (.dataReceived, .dataRead):  // app read all data
             return true
+
+        // Reset.
+        case (.receive, .resetReceived),  // rcv RESET_STREAM
+            (.sizeKnown, .resetReceived),  // rcv RESET_STREAM
+            (.dataReceived, .resetReceived),  // rcv RESET_STREAM
+            (.resetReceived, .resetRead):  // app read reset
+            return true
+
+        // Not in Figure 3: the remaining data arrives after a RESET_STREAM.
+        case (.resetReceived, .dataReceived):
+            return true
+
         default:
-            Logger.proto.fault(
-                "\(logIDString) Invalid receive stream transition : \(self) -> \(newState)"
-            )
             return false
         }
-    }
-
-    mutating func change(logIDString: String, to newState: QUICReceiveStreamState) {
-        #if !DisableDebugLogging
-        let loggableSelf = self
-        Logger.proto.debug(
-            "\(logIDString) receive stream transition: \(loggableSelf) -> \(newState)"
-        )
-        #endif
-        _ = isValidStateChange(logIDString: logIDString, to: newState)
-        self = newState
     }
 
     var dataHasAlreadyBeenReceived: Bool {
         switch self {
         case .dataReceived, .resetReceived, .dataRead, .resetRead:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// The receive side has reached a terminal state (all data read, or the reset received/read).
+    var isTerminal: Bool {
+        switch self {
+        case .dataRead, .resetReceived, .resetRead:
             return true
         default:
             return false
@@ -172,4 +208,120 @@ enum QUICReceiveStreamState: CaseIterable, CustomStringConvertible {
         }
     }
 }
+
+// Bundles the streams reassembly queue and receive-state tracking into a single stored
+// property on QUICStreamInstance, so operations that touch several of them take one dynamic
+// access instead of many.
+@available(Network 0.1.0, *)
+struct QUICReceiveState: ~Copyable {
+    var reassemblyQueue = ReassemblyQueue()
+    // Set through QUICStreamInstance.receiveState, which logs the transition with the stream's log
+    // prefix.
+    fileprivate(set) var state = QUICReceiveStreamState()
+
+    mutating func tryAppend(
+        frame: consuming Frame,
+        offset: Int,
+        fin: Bool,
+        maximumUnreadInboundBytesAllowed: UInt64
+    ) -> ReassemblyQueue.AppendResult? {
+        guard reassemblyQueue.canAppendItemsForByteLimit(maximumUnreadInboundBytesAllowed).acceptable else {
+            var frame = frame
+            frame.finalize(success: false)
+            return nil
+        }
+        return reassemblyQueue.append(frame: frame, offset: offset, fin: fin)
+    }
+
+    mutating func dequeueReassembled(
+        markedFIN: inout Bool,
+        log: borrowing NetworkLoggerState
+    ) -> FrameArray? {
+        let totalLength = reassemblyQueue.availableToDequeue
+        log.datapath("Total available reassembled data \(totalLength)")
+        guard totalLength >= 0 else {
+            log.error("Reassembled data length cannot be negative")
+            return nil
+        }
+        if totalLength == 0 {
+            guard reassemblyQueue.finOffset == self.reassemblyQueue.currentOffset && state != .dataRead
+            else {
+                return nil
+            }
+        }
+        var frameArray = FrameArray(capacity: reassemblyQueue.items.count)
+        var writtenCount: Int = 0
+        while let item = reassemblyQueue.dequeue() {
+            if writtenCount + item.length > totalLength {
+                // This is a ReassemblyQueue bug, hopefully retransmission will recover
+                // Therefore `deliveredInboundBytes` is called below, so all the accounting is
+                // kept correct.
+                log.error("Reassembled dequeued data length > available length, dropping data")
+                break
+            }
+
+            let itemLength = item.length
+            writtenCount += itemLength
+            log.datapath("Dequeued length \(itemLength)")
+
+            var frame = item.frame
+
+            // When we receive the FIN bit in a separate frame
+            // and the reassembly queue is empty, we create a
+            // zero-length entry in the reassembly queue.
+            // Later on, we may fill the gap in the reassembly
+            // queue and deliver the FIN bit along with the data
+            // but the "fake" item in the reassembly queue still
+            // needs to be dequeued and that's the reason why
+            // we check that we're in the right state before
+            // delivering the FIN bit.
+            if item.fin && !markedFIN {
+                log.datapath("Marking FIN on received frame")
+                markedFIN = true
+                frame.metadataComplete = true
+                frame.connectionComplete = true
+            }
+
+            frameArray.add(frame: frame)
+        }
+        if writtenCount < totalLength {
+            // This is a ReassemblyQueue bug, but should be recoverable
+            log.error(
+                "Reassembled dequeued data length \(writtenCount) < available length \(totalLength)"
+            )
+        }
+
+        return frameArray
+    }
+}
+
+// The stream's send and receive states are set here rather than on QUICSendState and
+// QUICReceiveState, which have no logger, so the transition logs carry the stream's log prefix.
+@available(Network 0.1.0, *)
+extension QUICStreamInstance {
+    var sendState: QUICSendStreamState {
+        get { send.state }
+        set {
+            let oldState = send.state
+            log.debug("Send stream transition: \(oldState) -> \(newValue)")
+            if !oldState.canTransition(to: newValue) {
+                log.fault("Invalid send stream transition: \(oldState) -> \(newValue)")
+            }
+            send.state = newValue
+        }
+    }
+
+    var receiveState: QUICReceiveStreamState {
+        get { receive.state }
+        set {
+            let oldState = receive.state
+            log.debug("Receive stream transition: \(oldState) -> \(newValue)")
+            if !oldState.canTransition(to: newValue) {
+                log.fault("Invalid receive stream transition: \(oldState) -> \(newValue)")
+            }
+            receive.state = newValue
+        }
+    }
+}
+
 #endif

@@ -15,15 +15,21 @@
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
 
 @_spi(Essentials)
 @available(Network 0.1.0, *)
-public struct AddressEndpoint: EndpointProtocol, EndpointCommonProtocol {
+public struct AddressEndpoint: EndpointProtocol, EndpointCommonProtocol, Sendable {
     public var common: EndpointCommon
-    public enum AddressEndpointType: Equatable {
+    public enum AddressEndpointType: Equatable, Sendable {
         case v4(IPv4Address, UInt16)
         case v6(IPv6Address, UInt16)
         case unix(String)
@@ -51,7 +57,6 @@ public struct AddressEndpoint: EndpointProtocol, EndpointCommonProtocol {
     public var type: AddressEndpointType
     public var priority: UInt16 = 0
     public var weight: UInt16 = 0
-    public var ethernetAddress: EthernetAddress?
     var originalFd: Int32? = nil
     var scope: UInt32 = 0
 
@@ -95,7 +100,7 @@ public struct AddressEndpoint: EndpointProtocol, EndpointCommonProtocol {
         #else
         let max = 104  // This is sun_path[104]
         #endif
-        if max < path.count {
+        if max < path.utf8.count {
             Logger.endpoint.fault("Path \(path) is too large for a unix domain address")
             return nil
         }
@@ -139,9 +144,13 @@ public struct AddressEndpoint: EndpointProtocol, EndpointCommonProtocol {
         case .unix(let path):
             let pathLength = path.utf8.count
             return Serializer.serialize { write in
-                write.uint8(UInt8(pathLength + 2))
+                write.uint8(UInt8(max(pathLength, 1) + 2))
                 write.uint8(AddressFamily.unix.rawValue)
-                write.fixedLengthUTF8(path, byteCount: pathLength)
+                if pathLength > 0 {
+                    write.fixedLengthUTF8(path, byteCount: pathLength)
+                } else {
+                    write.uint8(0)
+                }
             }
         default: return nil
         }
@@ -288,7 +297,7 @@ public struct AddressEndpoint: EndpointProtocol, EndpointCommonProtocol {
             if !matchInterface {
                 return true
             }
-            guard let interface else {
+            guard let interface = self.interface else {
                 return false
             }
             return interface.index == interfaceIndex
@@ -324,7 +333,7 @@ public struct AddressEndpoint: EndpointProtocol, EndpointCommonProtocol {
             if !matchInterface {
                 return true
             }
-            guard let interface else {
+            guard let interface = self.interface else {
                 return false
             }
             return interface.index == interfaceIndex

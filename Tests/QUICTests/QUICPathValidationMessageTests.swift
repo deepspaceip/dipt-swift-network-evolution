@@ -22,81 +22,228 @@ import XCTest
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
 #endif
 
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
+#endif
+
 @available(Network 0.1.0, *)
 class QUICPathValidationMessageTests: XCTestCase {
     let logString = "PathValidationTests"
     var connection: QUICConnection!
-    var path: QUICPath!  // NOTE: This path immediately transitions to cid assigned due to setup()
+    // NOTE: This path immediately transitions to cid assigned due to setup()/
+    var pathID: MultiplexingPathIdentifier = 0
 
     override func setUp() {
-        connection = QUICConnection(context: NetworkContext.implicitContext)
-        path = QUICPath(parent: connection)
-        path.set(interface: nil, priority: 0, isInitial: true)
-        path.assignDCID(QUICConnectionID(8))
+        connection = NetworkContext.implicitContext.onQueue {
+            QUICConnection(context: NetworkContext.implicitContext)
+        }
+        pathID = connection.makeTestPath { path in
+            path.set(interface: nil, priority: 0, isInitial: true)
+        }
+        connection.context.onQueue {
+            connection.fromExternal { eventContext in
+                self.connection.testPath(self.pathID) { $0.assignDCID(QUICConnectionID(8), in: &eventContext) }
+            }
+        }
+    }
+
+    override func tearDown() {
+        // The path and the connection were both built outside a protocol stack, so nothing else
+        // releases their event states.
+        connection.context.onQueue {
+            self.connection.destroyFromExternalTest()
+        }
+        connection = nil
     }
 
     func testIncomingPathChallenge() {
         // challenge received from a path that is not validated
         let challenge = FramePathChallenge(data: 1)
-        XCTAssertEqual(path.challengesSent, 0)
-        connection
-            .handlePathChallengeFrame(challenge, path: path)
-        XCTAssertEqual(path.pendingInboundChallenges.count, 1)
-        XCTAssertEqual(path.state, .probing)
-        XCTAssertEqual(path.pendingOutboundChallenges.count, 0)
+        XCTAssertEqual(connection.testPath(pathID) { $0.challengesSent }, 0)
+        let _ = connection.context.onQueue {
+            connection.fromExternal { eventContext in
+                connection.handlePathChallengeFrame(challenge, pathID: pathID, in: &eventContext)
+            }
+        }
+        XCTAssertEqual(connection.testPath(pathID) { $0.pendingInboundChallenges.count }, 1)
+        XCTAssertEqual(connection.testPath(pathID) { $0.state }, .probing)
+        XCTAssertEqual(connection.testPath(pathID) { $0.pendingOutboundChallenges.count }, 0)
 
         // challenge received on a path that is validated, should just generate response
-        path.changeState(to: .validated)
+        connection.testPath(pathID) { $0.state = .validated }
         let challenge2 = FramePathChallenge(data: 2)
-        connection
-            .handlePathChallengeFrame(challenge2, path: path)
+        let _ = connection.context.onQueue {
+            connection.fromExternal { eventContext in
+                connection.handlePathChallengeFrame(challenge2, pathID: pathID, in: &eventContext)
+            }
+        }
         // pending challenges are not cleared until they are processed
-        XCTAssertEqual(path.pendingInboundChallenges.count, 2)
-        XCTAssertEqual(path.state, .validated)  // we remain validated when the peer re-probes
+        XCTAssertEqual(connection.testPath(pathID) { $0.pendingInboundChallenges.count }, 2)
+        // we remain validated when the peer re-probes
+        XCTAssertEqual(connection.testPath(pathID) { $0.state }, .validated)
     }
 
     func testOutgoingPathChallenge() {
-        XCTAssertEqual(path.state, .cidAssigned)
+        self.connection.context.onQueue {
+            XCTAssertEqual(connection.testPath(pathID) { $0.state }, .cidAssigned)
 
-        let startTime = NetworkClock.Instant.now
-        var pendingItems = PendingItems(packetNumberSpace: .applicationData)
-        path.addPendingItems(&pendingItems, now: startTime)  // should be empty
-        XCTAssertTrue(pendingItems.pathChallenges.isEmpty)
-        XCTAssertTrue(pendingItems.pathResponses.isEmpty)
+            let startTime = NetworkClock.Instant.systemNow
+            var pendingItems = PendingItems(packetNumberSpace: .applicationData)
+            connection.fromExternal { eventContext in
+                connection.testPath(pathID) { $0.addPendingItems(&pendingItems, now: startTime, in: &eventContext) }
+            }  // should be empty
+            XCTAssertTrue(pendingItems.pathChallenges.isEmpty)
+            XCTAssertTrue(pendingItems.pathResponses.isEmpty)
 
-        // Add incoming and outgoing challenges. These will produce path-specific PendingItems
-        path.beginValidation()
-        XCTAssertEqual(path.state, .probing)
-        XCTAssertEqual(path.pendingOutboundChallenges.count, 0)
-        path.handlePathChallenge(1)
-        XCTAssertEqual(path.pendingInboundChallenges.count, 1)
-        path.addPendingItems(&pendingItems, now: startTime)
+            // Add incoming and outgoing challenges. These will produce path-specific PendingItems
+            connection.fromExternal { eventContext in
+                connection.testPath(pathID) { $0.beginValidation(in: &eventContext) }
+            }
+            XCTAssertEqual(connection.testPath(pathID) { $0.state }, .probing)
+            XCTAssertEqual(connection.testPath(pathID) { $0.pendingOutboundChallenges.count }, 0)
+            connection.fromExternal { eventContext in
+                connection.testPath(pathID) { $0.handlePathChallenge(1, in: &eventContext) }
+            }
+            XCTAssertEqual(connection.testPath(pathID) { $0.pendingInboundChallenges.count }, 1)
+            connection.fromExternal { eventContext in
+                connection.testPath(pathID) { $0.addPendingItems(&pendingItems, now: startTime, in: &eventContext) }
+            }
 
-        XCTAssertFalse(pendingItems.pathChallenges.isEmpty)
-        XCTAssertFalse(pendingItems.pathResponses.isEmpty)
-        XCTAssertEqual(path.pendingInboundChallenges.count, 0)
+            XCTAssertFalse(pendingItems.pathChallenges.isEmpty)
+            XCTAssertFalse(pendingItems.pathResponses.isEmpty)
+            XCTAssertEqual(connection.testPath(pathID) { $0.pendingInboundChallenges.count }, 0)
 
-        let outboundChallenge = pendingItems.pathChallenges.first?.data ?? 0
+            let outboundChallenge = pendingItems.pathChallenges.first?.data ?? 0
 
-        XCTAssertEqual(path.lastChallengeSentTime, startTime)
-        XCTAssertEqual(path.nextChallengeDuration, .milliseconds(250))
+            XCTAssertEqual(connection.testPath(pathID) { $0.lastChallengeSentTime }, startTime)
+            XCTAssertEqual(connection.testPath(pathID) { $0.nextChallengeDuration }, .milliseconds(250))
 
-        pendingItems = PendingItems(packetNumberSpace: .applicationData)  // clear items
-        // simulate send on the path before the challenge retransmission time is met
-        var interval = NetworkDuration.milliseconds(100)
-        path.addPendingItems(&pendingItems, now: startTime + interval)
-        XCTAssertTrue(pendingItems.pathChallenges.isEmpty)
-        XCTAssertTrue(pendingItems.pathResponses.isEmpty)
+            pendingItems = PendingItems(packetNumberSpace: .applicationData)  // clear items
+            // simulate send on the path before the challenge retransmission time is met
+            var interval = NetworkDuration.milliseconds(100)
+            connection.fromExternal { eventContext in
+                connection.testPath(pathID) {
+                    $0.addPendingItems(&pendingItems, now: startTime + interval, in: &eventContext)
+                }
+            }
+            XCTAssertTrue(pendingItems.pathChallenges.isEmpty)
+            XCTAssertTrue(pendingItems.pathResponses.isEmpty)
 
-        // simulate a retransmission of the challenge
-        interval = NetworkDuration.milliseconds(250)
-        path.addPendingItems(&pendingItems, now: startTime + interval)
-        XCTAssertFalse(pendingItems.pathChallenges.isEmpty)
-        XCTAssertTrue(pendingItems.pathResponses.isEmpty)
+            // simulate a retransmission of the challenge
+            interval = NetworkDuration.milliseconds(250)
+            connection.fromExternal { eventContext in
+                connection.testPath(pathID) {
+                    $0.addPendingItems(&pendingItems, now: startTime + interval, in: &eventContext)
+                }
+            }
+            XCTAssertFalse(pendingItems.pathChallenges.isEmpty)
+            XCTAssertTrue(pendingItems.pathResponses.isEmpty)
 
-        path.handlePathChallengeResponse(outboundChallenge)
-        XCTAssertEqual(path.state, .validated)
-        XCTAssertEqual(path.pendingOutboundChallenges.count, 0)
+            connection.fromExternal { eventContext in
+                self.connection.handlePathChallengeResponse(path: pathID, data: outboundChallenge, in: &eventContext)
+            }
+            XCTAssertEqual(connection.testPath(pathID) { $0.state }, .validated)
+            XCTAssertEqual(connection.testPath(pathID) { $0.pendingOutboundChallenges.count }, 0)
+        }
+    }
+
+    // MARK: The packet builder's stream borrow relies on the send path being claimed
+
+    // Runs `body` with one stream in the connection's stream table, and removes it afterwards.
+    private func withStream(_ body: (MultiplexedFlowIdentifier) -> Void) {
+        connection.context.onQueue {
+            let stream = QUICStreamInstance(parent: connection, inbound: true)
+            let streamID = stream.flowIdentifier
+            connection.insertFlow(stream, for: streamID)
+            defer {
+                connection.fromExternal { eventContext in
+                    if var stream = connection.removeFlow(streamID) {
+                        stream.releaseResources()
+                        stream.unregisterEventManager(in: &eventContext)
+                    }
+                }
+            }
+            body(streamID)
+        }
+    }
+
+    // The packet builder borrows a stream while it holds the send path. That borrow does not mark a flow
+    // as borrowed, because nothing it does can defer work, so only the send path keeps sends out.
+    func testBuilderBorrowRunsUnderTheClaimedSendPathWithoutMarkingAFlowBorrowed() {
+        withStream { streamID in
+            let wasActive = connection.deferredWork.claimSendPath()
+            var ran = false
+            let borrowed: Void? = connection.withStreamBorrowed(streamID) { (_: inout QUICStreamInstance) in
+                ran = true
+                XCTAssertTrue(connection.deferredWork.isSendActive)
+                XCTAssertFalse(connection.deferredWork.isFlowBorrowed)
+                #if DEBUG
+                XCTAssertTrue(connection.deferredWork.isBorrowed(.streams))
+                #endif
+            }
+            XCTAssertNotNil(borrowed)
+            XCTAssertTrue(ran)
+            #if DEBUG
+            XCTAssertFalse(connection.deferredWork.isBorrowed(.streams))
+            #endif
+            // Nothing waited, so releasing the send path has nothing to replay
+            XCTAssertFalse(connection.deferredWork.releaseSendPath(wasActive: wasActive))
+            XCTAssertFalse(connection.deferredWork.isSendActive)
+        }
+    }
+
+    // A send asked for from inside the builder's borrow is held back by the claimed send path, even though
+    // no flow is marked borrowed, and nothing reaches the stream table. It is ready when the path is released.
+    func testSendRequestedInsideBuilderBorrowIsHeldBackBySendPath() {
+        withStream { streamID in
+            let wasActive = connection.deferredWork.claimSendPath()
+            var sent = true
+            _ = connection.withStreamBorrowed(streamID) { (_: inout QUICStreamInstance) in
+                sent = connection.fromExternal { eventContext in
+                    connection.sendFrames(ignoreCongestionWindow: true, delayedACK: false, in: &eventContext)
+                }
+            }
+            XCTAssertFalse(sent)
+            XCTAssertTrue(connection.deferredWork.hasDeferredSends)
+            XCTAssertTrue(connection.deferredWork.releaseSendPath(wasActive: wasActive))
+            XCTAssertEqual(connection.deferredWork.takePlainSend()?.ignoreCongestionWindow, true)
+        }
+    }
+
+    // A caller that claims the send path without checking for a flow borrow, as the timers do, is safe when
+    // a flow is borrowed: sends stay held back, releasing does not replay them (the flow borrow still
+    // holds them), and the outermost flow borrow reports them when it ends.
+    func testClaimingTheSendPathInsideAFlowBorrowLeavesTheReplayToTheBorrow() {
+        withStream { streamID in
+            var released = true
+            _ = connection.performOnStream(streamID) { (_: inout QUICStreamInstance) in
+                let wasActive = connection.deferredWork.claimSendPath()
+                XCTAssertTrue(connection.deferredWork.isSendBlocked)
+                connection.deferredWork.deferSend(ignoreCongestionWindow: false, delayedACK: false)
+                released = connection.deferredWork.releaseSendPath(wasActive: wasActive)
+                XCTAssertTrue(connection.deferredWork.isFlowBorrowed)
+            }
+            XCTAssertFalse(released)
+            // The borrow's own end replayed the send, so nothing is left waiting
+            XCTAssertFalse(connection.deferredWork.hasDeferredSends)
+            XCTAssertFalse(connection.deferredWork.isFlowBorrowed)
+            XCTAssertFalse(connection.deferredWork.isSendActive)
+        }
+    }
+
+    // A send path claimed inside a flow borrow that ends first is still held by the claim, so the borrow
+    // leaves the replay to the release.
+    func testFlowBorrowEndingInsideAClaimedSendPathLeavesTheReplayToTheRelease() {
+        withStream { streamID in
+            let wasActive = connection.deferredWork.claimSendPath()
+            let wasFlowBorrowed = connection.deferredWork.beginFlowBorrow(of: .streams)
+            connection.deferredWork.deferSend(ignoreCongestionWindow: false, delayedACK: true)
+            let work = connection.deferredWork.endFlowBorrow(of: .streams, wasFlowBorrowed: wasFlowBorrowed)
+            XCTAssertNil(work)
+            XCTAssertTrue(connection.deferredWork.releaseSendPath(wasActive: wasActive))
+            XCTAssertEqual(connection.deferredWork.takePlainSend()?.delayedACK, true)
+            _ = streamID
+        }
     }
 }
 

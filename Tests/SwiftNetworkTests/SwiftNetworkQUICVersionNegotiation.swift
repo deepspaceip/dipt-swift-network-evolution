@@ -14,12 +14,16 @@
 
 import XCTest
 
-#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux))
+#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux) || os(Android))
 
 #if canImport(SwiftNetwork)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import SwiftNetwork
 #elseif canImport(Network)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
+#endif
+
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
 #endif
 
 #if IMPORT_SWIFTTLS
@@ -39,6 +43,12 @@ import Crypto
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -54,19 +64,18 @@ final class SwiftNetworkQUICVersionNegotiation: NetTestCase {
         // is sent from the server to the client. The client picks a suitable version and sends it back in the initial and the handshake continues.
 
         let clientOptions = QUICProtocol.options()
-        clientOptions.connectionOptions.forceVersionNegotiation = true
-        clientOptions.connectionOptions.sourceConnectionID = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        clientOptions.modifyConnectionOptions { $0.forceVersionNegotiation = true }
+        clientOptions.modifyConnectionOptions {
+            $0.sourceConnectionID = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        }
 
         QUICTestHarness().runQUICTest(
             clientOptions: clientOptions,
             afterHandshake: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate version")
-                harness.context.async {
+                harness.onContext {
                     XCTAssertEqual(harness.state?.clientInstance.negotiatedVersion, .v1)
                     XCTAssertEqual(harness.state?.serverInstance.negotiatedVersion, .v1)
-                    expectation.fulfill()
                 }
-                self.wait(for: [expectation], timeout: 5.0)
             }
         )
     }
@@ -78,19 +87,18 @@ final class SwiftNetworkQUICVersionNegotiation: NetTestCase {
         // is sent from the server to the client. The client picks a suitable version and sends it back in the initial and the handshake continues.
         // After this is all complete, a data exchange takes place to validate the connection.
         let clientOptions = QUICProtocol.options()
-        clientOptions.connectionOptions.forceVersionNegotiation = true
-        clientOptions.connectionOptions.sourceConnectionID = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        clientOptions.modifyConnectionOptions { $0.forceVersionNegotiation = true }
+        clientOptions.modifyConnectionOptions {
+            $0.sourceConnectionID = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        }
         QUICTestHarness().runQUICTest(
             dataBlock: Array("Hello World!".utf8),
             clientOptions: clientOptions,
             afterHandshake: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate version")
-                harness.context.async {
+                harness.onContext {
                     XCTAssertEqual(harness.state?.clientInstance.negotiatedVersion, .v1)
                     XCTAssertEqual(harness.state?.serverInstance.negotiatedVersion, .v1)
-                    expectation.fulfill()
                 }
-                self.wait(for: [expectation], timeout: 5.0)
             }
         )
     }
@@ -99,19 +107,18 @@ final class SwiftNetworkQUICVersionNegotiation: NetTestCase {
         // This test will inject an unsupported version on the client and verify that the server
         // does not recognize it and attempts to negotiate a supported version.
         let clientOptions = QUICProtocol.options()
-        clientOptions.connectionOptions.sourceConnectionID = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
-        clientOptions.connectionOptions.forceUnsupportedClientVersion = true
+        clientOptions.modifyConnectionOptions {
+            $0.sourceConnectionID = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        }
+        clientOptions.modifyConnectionOptions { $0.forceUnsupportedClientVersion = true }
         QUICTestHarness().runQUICTest(
             dataBlock: Array("Hello World!".utf8),
             clientOptions: clientOptions,
             afterHandshake: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate version")
-                harness.context.async {
+                harness.onContext {
                     XCTAssertEqual(harness.state?.clientInstance.negotiatedVersion, .v1)
                     XCTAssertEqual(harness.state?.serverInstance.negotiatedVersion, .v1)
-                    expectation.fulfill()
                 }
-                self.wait(for: [expectation], timeout: 5.0)
             }
         )
     }
@@ -121,14 +128,11 @@ final class SwiftNetworkQUICVersionNegotiation: NetTestCase {
         QUICTestHarness().runQUICTest(
             dataBlock: Array("Hello World!".utf8),
             afterHandshake: { harness in
-                let expectation = XCTestExpectation(description: "Wait to validate version")
-                harness.context.async {
+                harness.onContext {
                     // currentVersion can contain the default or the negotiatedVersion
                     XCTAssertEqual(harness.state?.clientInstance.currentVersion, .v1)
                     XCTAssertEqual(harness.state?.serverInstance.currentVersion, .v1)
-                    expectation.fulfill()
                 }
-                self.wait(for: [expectation], timeout: 5.0)
             }
         )
     }

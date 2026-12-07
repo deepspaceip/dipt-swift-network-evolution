@@ -15,6 +15,12 @@
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -33,7 +39,6 @@ public struct QUICConnectionProtocol: NetworkProtocol {
 
     public typealias Options = QUICConnectionOptions
     public typealias Metadata = QUICConnectionMetadata
-    public typealias Instance = QUICConnection
 
     #if !NETWORK_EMBEDDED
     typealias QUICMetadataSetterHandler = (@convention(block) (UInt64) -> Void)
@@ -50,7 +55,7 @@ public struct QUICConnectionProtocol: NetworkProtocol {
 
     // QUICConnectionOptions -
 
-    public final class QUICConnectionOptions: PerProtocolOptions {
+    public struct QUICConnectionOptions: PerProtocolOptions {
 
         internal var _initialMaxData: UInt64 = UInt64.max
         public var initialMaxData: UInt64 {
@@ -129,21 +134,21 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         #endif
 
         #if !NETWORK_PRIVATE
+        /// The TLS options. They are an object, so copies of these connection options share them, and a change made
+        /// through one copy reaches every copy. `deepCopy()` gives the copy TLS options of its own.
         var tlsOptions: ProtocolOptions<TLSProtocol>?
         #endif
 
         #if !NETWORK_STANDALONE
-        var quicState: DispatchData? = nil
-        var tlsState: DispatchData? = nil
+        var quicState: [UInt8]? = nil
+        var tlsState: [UInt8]? = nil
         #endif
 
         public var sourceConnectionID: [UInt8]? = nil
         public var destinationConnectionID: [UInt8]? = nil
         // NOTE: sessionUpdateBlock is not supported in Embedded
-        #if os(Linux)
-        var sessionStateUpdateBlock: (@Sendable @convention(block) ([UInt8]?, [UInt8]?) -> Void)?
-        #elseif !NETWORK_STANDALONE && canImport(Darwin)
-        var sessionStateUpdateBlock: (@Sendable @convention(block) (DispatchData?, DispatchData?) -> Void)? = nil
+        #if os(Linux) || os(Android) || (!NETWORK_STANDALONE && canImport(Darwin))
+        var sessionStateUpdateBlock: (@Sendable ([UInt8]?, [UInt8]?) -> Void)? = nil
         #endif
         #if !NETWORK_STANDALONE && !NETWORK_EMBEDDED
         var sessionStateUpdateQueue: DispatchQueue? = nil
@@ -210,6 +215,33 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             set { self._initialRTT = newValue }
         }
 
+        internal var _maxPTODuration: NetworkDuration = .seconds(20)
+        /// How long the connection may stay in PTO recovery
+        /// before it is closed with ETIMEDOUT.
+        /// The default is 20 seconds; `.zero` disables the limit.
+        public var maxPTODuration: NetworkDuration {
+            get { self._maxPTODuration }
+            set { self._maxPTODuration = newValue }
+        }
+
+        internal var _pathRecoveryTimeout: NetworkDuration = .seconds(20)
+        /// How long a client may wait for a usable path while it has data to send
+        /// before it is closed with ETIMEDOUT.
+        /// The default is 20 seconds; `.zero` disables it.
+        public var pathRecoveryTimeout: NetworkDuration {
+            get { self._pathRecoveryTimeout }
+            set { self._pathRecoveryTimeout = newValue }
+        }
+
+        #if !NETWORK_EMBEDDED
+        internal var _trafficAnalysisDefenses = TrafficAnalysisDefenses()
+        /// Padding and chaff for this connection. Off by default.
+        public var trafficAnalysisDefenses: TrafficAnalysisDefenses {
+            get { self._trafficAnalysisDefenses }
+            set { self._trafficAnalysisDefenses = newValue }
+        }
+        #endif
+
         // nil = default
         // true = enabled
         // false = disabled
@@ -240,7 +272,7 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         }
 
         internal var _initialPacketSize: UInt16 = 0
-        var initialPacketSize: UInt16 {
+        public var initialPacketSize: UInt16 {
             get { self._initialPacketSize }
             set { self._initialPacketSize = newValue }
         }
@@ -512,82 +544,13 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             false
         }
         public func deepCopy() -> Self {
-            let connectionOptions = Self()
+            var connectionOptions = self
             #if NETWORK_PRIVATE || NETWORK_DRIVERKIT
             connectionOptions.privateStorage = self.privateStorage.deepCopy()
             #endif
             #if !NETWORK_PRIVATE
             connectionOptions.tlsOptions = self.tlsOptions?.deepCopy()
             #endif
-            connectionOptions.initialMaxData = self.initialMaxData
-            connectionOptions.maxUDPPayloadSize = self.maxUDPPayloadSize
-            connectionOptions.idleTimeout = self.idleTimeout
-            connectionOptions.initialRTT = self.initialRTT
-            connectionOptions.initialMaxStreamsBidirectional = self.initialMaxStreamsBidirectional
-            connectionOptions.initialMaxStreamsUnidirectional = self.initialMaxStreamsUnidirectional
-            connectionOptions.initialMaxStreamDataBidirectionalLocal = self.initialMaxStreamDataBidirectionalLocal
-            connectionOptions.initialMaxStreamDataBidirectionalRemote = self.initialMaxStreamDataBidirectionalRemote
-            connectionOptions.initialMaxStreamDataUnidirectional = self.initialMaxStreamDataUnidirectional
-            connectionOptions.peerMaxStreamDataBidirectionalLocal = self.peerMaxStreamDataBidirectionalLocal
-            connectionOptions.peerMaxStreamDataBidirectionalRemote = self.peerMaxStreamDataBidirectionalRemote
-            connectionOptions.peerMaxData = self.peerMaxData
-            connectionOptions.peerMaxDataUnidirectional = self.peerMaxDataUnidirectional
-            connectionOptions.peerMaxStreamsBidirectional = self.peerMaxStreamsBidirectional
-            connectionOptions.peerMaxStreamsUnidirectional = self.peerMaxStreamsUnidirectional
-            #if !NETWORK_STANDALONE
-            connectionOptions.quicState = self.quicState
-            connectionOptions.tlsState = self.tlsState
-            connectionOptions.sessionStateUpdateBlock = self.sessionStateUpdateBlock
-            connectionOptions.sessionStateUpdateQueue = self.sessionStateUpdateQueue
-            connectionOptions.maxStreamsUpdateBlock = self.maxStreamsUpdateBlock
-            connectionOptions.maxStreamsUpdateQueue = self.maxStreamsUpdateQueue
-            #endif
-            connectionOptions.keyIndex = self.keyIndex
-            connectionOptions.pmtud = self.pmtud
-            connectionOptions.pmtudIgnoreCost = self.pmtudIgnoreCost
-            connectionOptions.pmtudForNonTransport = self.pmtudForNonTransport
-            #if !NETWORK_STANDALONE
-            connectionOptions.pmtudUpdateBlock = self.pmtudUpdateBlock
-            connectionOptions.pmtudUpdateQueue = self.pmtudUpdateQueue
-            #endif
-            connectionOptions.pmtudUpdateInterval = self.pmtudUpdateInterval
-            connectionOptions.migrationForNonTransport = self.migrationForNonTransport
-            connectionOptions.isSpeculativeAttempt = self.isSpeculativeAttempt
-            connectionOptions.retry = self.retry
-            connectionOptions.datagramEnableFlowID = self.datagramEnableFlowID
-            connectionOptions.datagramQuarterStreamID = self.datagramQuarterStreamID
-            connectionOptions.datagramContextID = self.datagramContextID
-            connectionOptions.maxDatagramFrameSize = self.maxDatagramFrameSize
-            connectionOptions.supportWebTransport = self.supportWebTransport
-            connectionOptions.supportResetStreamAt = self.supportResetStreamAt
-            connectionOptions.initialPacketSize = self.initialPacketSize
-            connectionOptions.keepaliveCount = self.keepaliveCount
-            connectionOptions.forceVersionNegotiation = self.forceVersionNegotiation
-            connectionOptions.ackDelaySize = self.ackDelaySize
-            connectionOptions.sourceConnectionID = self.sourceConnectionID
-            connectionOptions.destinationConnectionID = self.destinationConnectionID
-            #if !NETWORK_NO_SWIFT_QUIC
-            connectionOptions.initialStatelessResetToken = self.initialStatelessResetToken
-            #endif
-            connectionOptions.disableECNEcho = self.disableECNEcho
-            connectionOptions.disableECN = self.disableECN
-            connectionOptions.enableL4S = self.enableL4S
-            connectionOptions.addH3ALPN = self.addH3ALPN
-            connectionOptions.useSwiftTLS = self.useSwiftTLS
-            connectionOptions.trustCerts = self.trustCerts
-            connectionOptions.useX25519 = self.useX25519
-            connectionOptions.pqtlsMode = self.pqtlsMode
-            connectionOptions.disableSpinBit = self.disableSpinBit
-            connectionOptions.spinBitValue = self.spinBitValue
-            connectionOptions.peerParametersOverriden = self.peerParametersOverriden
-            connectionOptions.probeSimultaneously = self.probeSimultaneously
-            connectionOptions.phoneCallRelayOptimization = self.phoneCallRelayOptimization
-            connectionOptions.ignorePathErrors = self.ignorePathErrors
-            connectionOptions.setupPlaceholder = self.setupPlaceholder
-            #if !NETWORK_NO_SWIFT_QUIC
-            connectionOptions.qlogConfiguration = self.qlogConfiguration
-            #endif
-            connectionOptions.flags = self.flags
             return connectionOptions
         }
         public func isEqual(to other: QUICConnectionOptions, for compareMode: ProtocolCompareMode) -> Bool {
@@ -604,6 +567,12 @@ public struct QUICConnectionProtocol: NetworkProtocol {
                     return false
                 }
 
+                #if !NETWORK_EMBEDDED
+                guard self.trafficAnalysisDefenses == other.trafficAnalysisDefenses else {
+                    return false
+                }
+                #endif
+
                 #if NETWORK_PRIVATE || NETWORK_DRIVERKIT
                 guard self.privateStorage == other.privateStorage else {
                     return false
@@ -615,6 +584,11 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         }
 
         public static func == (lhs: QUICConnectionOptions, rhs: QUICConnectionOptions) -> Bool {
+            #if !NETWORK_EMBEDDED
+            guard lhs.trafficAnalysisDefenses == rhs.trafficAnalysisDefenses else {
+                return false
+            }
+            #endif
             // Only pick a subsection of the state because certain properties are not comparable
             if lhs.initialMaxData == rhs.initialMaxData
                 && lhs.initialMaxStreamDataBidirectionalLocal == rhs.initialMaxStreamDataBidirectionalLocal
@@ -628,6 +602,7 @@ public struct QUICConnectionProtocol: NetworkProtocol {
                 && lhs.peerMaxStreamsBidirectional == rhs.peerMaxStreamsBidirectional
                 && lhs.peerMaxStreamsUnidirectional == rhs.peerMaxStreamsUnidirectional
                 && lhs.idleTimeout == rhs.idleTimeout && lhs.initialRTT == rhs.initialRTT
+                && lhs.maxPTODuration == rhs.maxPTODuration
                 && lhs.enableL4S == rhs.enableL4S
                 && lhs.maxUDPPayloadSize == rhs.maxUDPPayloadSize
                 && rhs.maxDatagramFrameSize == lhs.maxDatagramFrameSize
@@ -647,6 +622,7 @@ public struct QUICConnectionProtocol: NetworkProtocol {
                 && lhs.probeSimultaneously == rhs.probeSimultaneously
                 && lhs.phoneCallRelayOptimization == rhs.phoneCallRelayOptimization
                 && lhs.ignorePathErrors == rhs.ignorePathErrors && lhs.setupPlaceholder == rhs.setupPlaceholder
+                && lhs.pathRecoveryTimeout == rhs.pathRecoveryTimeout
                 && lhs.disableAutomaticNewConnectionIDs == rhs.disableAutomaticNewConnectionIDs
                 && lhs.testSendingShortPackets == rhs.testSendingShortPackets
                 && lhs.supportWebTransport == rhs.supportWebTransport
@@ -661,26 +637,18 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         }
 
         #if !NETWORK_STANDALONE
-        func setSessionState(
-            quicState: DispatchData,
-            tlsState: DispatchData
+        mutating func setSessionState(
+            quicState: [UInt8],
+            tlsState: [UInt8]
         ) {
             self.tlsState = tlsState
             self.quicState = quicState
         }
         #endif
 
-        #if os(Linux)
-        func setSessionStateUpdateBlock(
-            _ sessionStateUpdateBlock: (@Sendable @convention(block) ([UInt8]?, [UInt8]?) -> Void)?,
-            queue: DispatchQueue
-        ) {
-            self.sessionStateUpdateBlock = sessionStateUpdateBlock
-            self.sessionStateUpdateQueue = queue
-        }
-        #elseif !NETWORK_STANDALONE && canImport(Darwin)
-        func setSessionStateUpdateBlock(
-            _ sessionStateUpdateBlock: (@Sendable @convention(block) (DispatchData?, DispatchData?) -> Void)?,
+        #if os(Linux) || os(Android) || (!NETWORK_STANDALONE && canImport(Darwin))
+        mutating func setSessionStateUpdateBlock(
+            _ sessionStateUpdateBlock: (@Sendable ([UInt8]?, [UInt8]?) -> Void)?,
             queue: DispatchQueue
         ) {
             self.sessionStateUpdateBlock = sessionStateUpdateBlock
@@ -689,20 +657,14 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         #endif
 
         #if !NETWORK_STANDALONE
-        func executeSessionStateUpdateBlock(quicState: DispatchData, tlsState: DispatchData) -> Bool {
+        func executeSessionStateUpdateBlock(quicState: [UInt8], tlsState: [UInt8]) -> Bool {
             guard let sessionUpdateBlock = self.sessionStateUpdateBlock,
                 let sessionQueue = self.sessionStateUpdateQueue
             else {
                 return false
             }
             // NOTE: sessionUpdateBlock is not supported in Embedded
-            #if os(Linux)
-            let tlsBytes = Array(tlsState[tlsState.startIndex..<tlsState.endIndex])
-            let quicStateBytes = Array(quicState[quicState.startIndex..<quicState.endIndex])
-            sessionQueue.async {
-                sessionUpdateBlock(quicStateBytes, tlsBytes)
-            }
-            #elseif !NETWORK_EMBEDDED && canImport(Darwin)
+            #if os(Linux) || os(Android) || (!NETWORK_EMBEDDED && canImport(Darwin))
             sessionQueue.async {
                 sessionUpdateBlock(quicState, tlsState)
             }
@@ -710,7 +672,7 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             return true
         }
 
-        func setMaxStreamsUpdateBlock(
+        mutating func setMaxStreamsUpdateBlock(
             _ maxStreamsUpdateBlock: (@Sendable @convention(block) (UInt8, UInt64) -> Void)?,
             queue: DispatchQueue
         ) {
@@ -760,6 +722,14 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         public var applicationErrorReason: String?
 
         public var activeConnectionIDLimit: Int = 0
+        public var remoteMaxDatagramFrameSize: UInt16 = 0
+
+        /// The metadata published by the TLS handshake that secured this QUIC connection.
+        ///
+        /// TLS is not a layer in a QUIC protocol stack -- QUIC carries the handshake in its own
+        /// CRYPTO frames -- so walking the stack for ``SwiftTLSProtocol`` finds nothing. QUIC
+        /// republishes what its TLS instance produced here instead.
+        public internal(set) var swiftTLSMetadata: ProtocolMetadata<SwiftTLSProtocol>?
         #if NETWORK_PRIVATE
         var privateStorage = QUICConnectionMetadataPrivateStorage()
         #endif
@@ -1012,7 +982,7 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         }
 
         func setCloseWithError(handler: @escaping QUICMetadataSetterHandler) {
-            mutex.withLock { _ in
+            closeMutex.withLock { _ in
                 self.closeWithErrorHandler = handler
             }
         }
@@ -1185,9 +1155,6 @@ public struct QUICConnectionProtocol: NetworkProtocol {
     public func newPerProtocolOptions(from existing: QUICConnectionOptions) -> QUICConnectionOptions { existing }
     public func newPerProtocolOptions(from serializedBytes: [UInt8]) -> QUICConnectionOptions? { nil }
     public func newPerProtocolMetadata() -> QUICConnectionMetadata? { QUICConnectionMetadata() }
-    public func newProtocolInstance(context: NetworkContext) -> ProtocolInstanceReference? {
-        QUICConnection(context: context).reference
-    }
 
     static let identifier = ProtocolIdentifier(name: "quic-connection", level: .transport, mapping: .manyToOne)
 

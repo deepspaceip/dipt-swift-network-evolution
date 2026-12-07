@@ -17,6 +17,12 @@
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -46,12 +52,13 @@ enum PacketBuilderError: Int, Error {
 
 @available(Network 0.1.0, *)
 extension Packet {
+    @inline(always)
     static func build(
         into outboundFrame: inout Frame,
         number: PacketNumber,
         lastAcked: PacketNumber,
         keyState: PacketKeyState,
-        path: QUICPath,
+        path: borrowing QUICPath,
         tagSize: UInt8,
         pendingItems: inout PendingItems,
         sentPacketRecord: inout SentPacketRecord,
@@ -59,7 +66,9 @@ extension Packet {
         availableCongestionWindow: UInt64,
         token: [UInt8]?,
         stats: inout Statistics,
-        version: QUICVersion
+        version: QUICVersion,
+        isServer: Bool,
+        testSendingShortPackets: Bool
     ) throws(QUICError) -> Packet {
         let longHeader = Packet.requiresLongHeader(keyState: keyState)
         guard let dcid = path.dcid else {
@@ -106,7 +115,7 @@ extension Packet {
         let lengthBeforeWritingHeader = outboundFrame.unclaimedLength
 
         var headerVersion: UInt32 = version.rawValue
-        if !connection.isServer, connection.forceUnsupportedClientVersion, keyState == .initial {
+        if !isServer, connection.forceUnsupportedClientVersion, keyState == .initial {
             // For testing support only (should only run once per test connection)
             headerVersion = QUICVersion.unsupportedVersion
             connection.forceUnsupportedClientVersion = false
@@ -146,6 +155,9 @@ extension Packet {
         } else {
             shorthandFrames = nil
         }
+        #if !NETWORK_EMBEDDED
+        pendingItems.headerAndTagLength = reservedHeaderAndTagLength
+        #endif
         do throws(QUICError) {
             try pendingItems.write(
                 into: &outboundFrame,
@@ -156,7 +168,7 @@ extension Packet {
                 availableCongestionWindow: remainingCongestionWindow,
                 isAckEliciting: &isAckEliciting,
                 isInFlightEligible: &isInFlightEligible,
-                maximumFrameCount: connection.testSendingShortPackets && packet.longHeader ? 1 : nil,
+                maximumFrameCount: testSendingShortPackets && packet.longHeader ? 1 : nil,
                 shorthandFrames: &shorthandFrames
             )
         } catch {
@@ -165,7 +177,7 @@ extension Packet {
             _ = outboundFrame.unclaim(fromStart: totalUnclaimedLength)
             throw error
         }
-        packet.shorthandFrames = shorthandFrames
+        packet.shorthandFrames = consume shorthandFrames
 
         let lengthAfterWritingFrames = outboundFrame.unclaimedLength
 

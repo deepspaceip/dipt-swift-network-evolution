@@ -19,6 +19,12 @@ import Dispatch
 #if canImport(Glibc)
 import Glibc
 internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
+internal import Logging
 #elseif canImport(os)
 internal import os
 #endif
@@ -30,7 +36,22 @@ internal import Synchronization
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
 public struct TimerReference: Equatable, Hashable {
-    var index: Int?
+
+    private static let nextTimerReference = NetworkMutex<UInt64>(1)
+
+    let index: UInt64
+
+    public init() {
+        var index: UInt64 = 0
+        TimerReference.nextTimerReference.withLock {
+            index = $0
+
+            // If this value wraps, it will assert, but with this being UInt64, that would
+            // take many, many years.
+            $0 += 1
+        }
+        self.index = index
+    }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(index)
@@ -62,16 +83,26 @@ public final class NetworkContext: NetworkContextProtocol, @unchecked Sendable {
     }
 
     public protocol Scheduler: AnyObject {
-        /// Runs an immediate task. No assumptions are made about how the task is run.
+        /// Runs an immediate task. This task must not be run directly on the caller's stack, but otherwise
+        /// no assumptions are made about how the task is run.
         func runImmediate(_ task: @escaping (() -> Void))
         /// Schedules a task to run after a delay, using a reference.
-        ///
-        /// The `milliseconds` parameter specifies the delay before the task runs.
-        func schedule(_ task: @escaping (() -> Void), milliseconds: Int64, reference: TimerReference)
+        func schedule(_ task: @escaping (() -> Void), after delay: NetworkDuration, reference: TimerReference)
         /// Unschedules a task with a reference.
         func unschedule(reference: TimerReference)
         /// A Boolean value that indicates whether the current code is running in the scheduler.
         var runningInScheduler: Bool { get }
+        /// The scheduler's current notion of the continuous clock.
+        ///
+        /// The scheduler owns time because it owns the timers: one that holds scheduled tasks
+        /// instead of arming an OS timer has to report the time it fires them at, or a deadline it
+        /// just ran would still look like it is in the future.
+        var now: NetworkClock.Instant { get }
+        /// The scheduler's current notion of the absolute clock.
+        ///
+        /// Separate from `now` because the two clocks diverge across system sleep, and QUIC
+        /// reads the difference between them as a domain offset.
+        var nowAbsolute: NetworkClock.Instant { get }
     }
 
     /// Indicates the privacy level for the context.
@@ -98,14 +129,58 @@ public final class NetworkContext: NetworkContextProtocol, @unchecked Sendable {
     }
 
     #if !NETWORK_PRIVATE || NETWORK_STANDALONE
+    public let identifier: String
+
     public static func == (lhs: NetworkContext, rhs: NetworkContext) -> Bool {
         lhs === rhs
     }
 
-    var globals: NetworkContext.Globals
-    let scheduler: any NetworkContext.Scheduler
-    let schedulerIsDefault: Bool
-    internal let _identifier: String
+    public struct EventContext: ~Copyable {
+        let globals: NetworkContext.Globals
+        let scheduler: any NetworkContext.Scheduler
+        let schedulerIsDefault: Bool
+
+        #if !NETWORK_DRIVERKIT && !NETWORK_STANDALONE
+        func assert() {
+            if schedulerIsDefault {
+                dispatchPrecondition(condition: DispatchPredicate.onQueue(queue))
+            } else {
+                precondition(scheduler.runningInScheduler, "Not running on context scheduler")
+            }
+        }
+        #endif
+
+        internal var protocolEventStates = NetworkGappyArray<ProtocolEventManagerState>()
+        private var standaloneState: StandaloneState?
+        internal var standalone: StandaloneState {
+            _read { yield standaloneState! }
+            _modify {
+                if standaloneState == nil { standaloneState = StandaloneState() }
+                yield &standaloneState!
+            }
+        }
+        internal mutating func registerProtocolEventState() -> NetworkStateIndex {
+            protocolEventStates.insert(.init())
+        }
+        internal mutating func unregisterProtocolEventState(_ index: NetworkStateIndex) {
+            protocolEventStates.remove(index: index)
+        }
+    }
+    var _eventContext: EventContext
+    var eventContext: EventContext {
+        _read {
+            #if DEBUG
+            assert()
+            #endif
+            yield _eventContext
+        }
+        _modify {
+            #if DEBUG
+            assert()
+            #endif
+            yield &_eventContext
+        }
+    }
 
     internal init(
         identifier: String,
@@ -113,23 +188,24 @@ public final class NetworkContext: NetworkContextProtocol, @unchecked Sendable {
         scheduler: any NetworkContext.Scheduler,
         schedulerIsDefault: Bool
     ) {
-        self._identifier = identifier
-        self.globals = globals
         self.scheduler = scheduler
-        self.schedulerIsDefault = schedulerIsDefault
+        self.globals = globals
+        self.identifier = identifier
+        self._eventContext = .init(globals: globals, scheduler: scheduler, schedulerIsDefault: schedulerIsDefault)
     }
 
     public static let implicitContext: NetworkContext = NetworkContext(identifier: "context")
 
-    public var identifier: String {
-        get {
-            _identifier
-        }
-    }
-
     var cacheContext: NetworkContext {
         self
     }
+
+    // The scheduler and globals, held directly so `async(_:)` and `queue` don't read `eventContext`.
+    // Both are immutable for the lifetime of the context, and both are reached from places where
+    // the caller may already hold the state: `async(_:)` from `deinit`, and `queue` from protocol
+    // setup that runs inside an attach. `Globals` is a class, so this is a single reference.
+    internal let scheduler: any NetworkContext.Scheduler
+    internal let globals: NetworkContext.Globals
 
     internal let _privacyLevel = NetworkMutex<PrivacyLevel>(.privateLogs)
     var privacyLevel: PrivacyLevel {
@@ -142,24 +218,35 @@ public final class NetworkContext: NetworkContextProtocol, @unchecked Sendable {
     }
     #else
     var storage: NetworkContext.Storage
+
+    var _eventContext: NetworkContext.EventContext
+
     internal init(storage: consuming NetworkContext.Storage) {
         self.storage = storage
+        self._eventContext = .init()
+    }
+
+    deinit {
+        teardown()
     }
     #endif
 
     #if !NETWORK_PRIVATE && !NETWORK_STANDALONE && canImport(Dispatch)
     public init(identifier: String) {
-        _identifier = identifier
-        globals = Globals(label: identifier)
-        scheduler = DefaultScheduler(globals: globals)
-        schedulerIsDefault = true
+        let globals = Globals(label: identifier)
+        let scheduler = DefaultScheduler(globals: globals)
+        self.scheduler = scheduler
+        self.globals = globals
+        self.identifier = identifier
+        self._eventContext = .init(globals: globals, scheduler: scheduler, schedulerIsDefault: true)
     }
 
     public init(identifier: String, externalScheduler: any Scheduler) {
-        _identifier = identifier
-        globals = Globals(label: identifier)
-        scheduler = externalScheduler
-        schedulerIsDefault = false
+        let globals = Globals(label: identifier)
+        self.scheduler = externalScheduler
+        self.globals = globals
+        self.identifier = identifier
+        self._eventContext = .init(globals: globals, scheduler: externalScheduler, schedulerIsDefault: false)
     }
     #endif
 
@@ -167,18 +254,54 @@ public final class NetworkContext: NetworkContextProtocol, @unchecked Sendable {
         self.privacyLevel == .silentLogs
     }
 
+    /// Lets the storage cross the lock's closure; it is only used on the contexts that share it.
+    private struct ProtocolStorageBox: @unchecked Sendable {
+        let storage: BaseNetworkProtocolStorage
+    }
+    private struct ProtocolStorageUse {
+        var storage: ProtocolStorageBox?
+        var users = 0
+    }
+    private let _protocolStorage = NetworkMutex<ProtocolStorageUse>(ProtocolStorageUse())
+
+    /// The storage that owns the protocol instances built on this context, for one more user of it.
+    ///
+    /// Shared by every flow on the context, so a flow and the stacks it builds later live in one place.
+    /// Instances are removed from the storage when the last linkage to them is released, so sharing does
+    /// not extend their lifetimes.
+    ///
+    /// The storage refers back to the context, so the context holds it only while it has users; each call is
+    /// paired with `releaseProtocolStorage()`.
+    @discardableResult
+    func acquireProtocolStorage() -> BaseNetworkProtocolStorage {
+        // Flows are created off the context's queue, so this is guarded by a lock rather than asserting on the queue.
+        let box = _protocolStorage.withLock { use -> ProtocolStorageBox in
+            use.users += 1
+            if let storage = use.storage {
+                return storage
+            }
+            let created = ProtocolStorageBox(storage: BaseNetworkProtocolStorage(context: self))
+            use.storage = created
+            return created
+        }
+        return box.storage
+    }
+
+    /// Ends one user's hold on the shared protocol storage; see `acquireProtocolStorage()`.
+    func releaseProtocolStorage() {
+        let released = _protocolStorage.withLock { use -> ProtocolStorageBox? in
+            guard use.users > 0 else { return nil }
+            use.users -= 1
+            guard use.users == 0 else { return nil }
+            let storage = use.storage
+            use.storage = nil
+            return storage
+        }
+        withExtendedLifetime(released) {}
+    }
+
     #if !NETWORK_PRIVATE || NETWORK_STANDALONE
     public func activate() {}
-
-    #if !NETWORK_DRIVERKIT && !NETWORK_STANDALONE
-    func assert() {
-        if schedulerIsDefault {
-            dispatchPrecondition(condition: DispatchPredicate.onQueue(queue))
-        } else {
-            precondition(scheduler.runningInScheduler, "Not running on context scheduler")
-        }
-    }
-    #endif
 
     func sharesWorkloop(with other: NetworkContext) -> Bool {
         false
@@ -196,34 +319,6 @@ public final class NetworkContext: NetworkContextProtocol, @unchecked Sendable {
         false
     }
     #endif
-
-    // MARK: - Storage of Per-Protocol Event Manager States
-
-    #if !NETWORK_PRIVATE || NETWORK_STANDALONE
-    internal var protocolEventStates = NetworkGappyArray<ProtocolEventManagerState>()
-    internal var udpInstances = NetworkGappyArray<UDPProtocol.Instance>()
-    internal var ipInstances = NetworkGappyArray<IPProtocol.Instance>()
-    #endif
-    internal func registerProtocolEventState() -> NetworkStateIndex {
-        protocolEventStates.insert(.init())
-    }
-    internal func unregisterProtocolEventState(_ index: NetworkStateIndex) {
-        protocolEventStates.remove(index: index)
-    }
-
-    internal func registerUDPInstance(_ instance: consuming UDPProtocol.Instance) -> NetworkStateIndex {
-        udpInstances.insert(instance)
-    }
-    internal func unregisterUDPInstance(_ index: NetworkStateIndex) {
-        udpInstances.remove(index: index)
-    }
-
-    internal func registerIPInstance(_ instance: consuming IPProtocol.Instance) -> NetworkStateIndex {
-        ipInstances.insert(instance)
-    }
-    internal func unregisterIPInstance(_ index: NetworkStateIndex) {
-        ipInstances.remove(index: index)
-    }
 }
 
 // MARK: - Globals
@@ -345,15 +440,32 @@ extension NetworkContext {
         init(globals: Globals) {
             self.globals = globals
         }
-        /// Runs an immediate task. No assumptions are made about how the task is run.
+        /// A task for the context's queue to run.
+        ///
+        /// Tasks are not `Sendable`; the queue serializes them, which is the guarantee `NetworkContext` rests on
+        /// for its own `@unchecked Sendable` conformance.
+        private struct QueuedTask: @unchecked Sendable {
+            let run: () -> Void
+        }
+        /// Runs an immediate task. This task must not be run directly on the caller's stack, but otherwise
+        /// no assumptions are made about how the task is run.
         func runImmediate(_ task: @escaping (() -> Void)) {
-            globals.queue.async(execute: DispatchWorkItem(block: task))
+            let queued = QueuedTask(run: task)
+            globals.queue.async { queued.run() }
         }
         /// Schedules a task to run after a delay, using a reference.
-        ///
-        /// The `milliseconds` parameter specifies the delay before the task runs.
-        func schedule(_ task: @escaping (() -> Void), milliseconds: Int64, reference: TimerReference) {
-            let targetTime = DispatchTime.now() + DispatchTimeInterval.milliseconds(Int(milliseconds))
+        func schedule(_ task: @escaping (() -> Void), after delay: NetworkDuration, reference: TimerReference) {
+            let nanoseconds = max(delay.nanoseconds, 0)
+            let seconds = nanoseconds / 1_000_000_000
+            // A sub-second delay is the common case and its nanosecond count fits an `Int` on every
+            // platform, so it costs one addition. Longer delays are split because
+            // `DispatchTimeInterval` takes an `Int`, which is 32 bits on 32-bit watchOS.
+            let targetTime =
+                seconds == 0
+                ? DispatchTime.now() + .nanoseconds(Int(nanoseconds))
+                : DispatchTime.now()
+                    + .seconds(Int(clamping: seconds))
+                    + .nanoseconds(Int(clamping: nanoseconds % 1_000_000_000))
             globals.timerList.insert(targetTime: targetTime, reference: reference, task: task)
         }
         /// Unschedules a task with a reference.
@@ -365,6 +477,16 @@ extension NetworkContext {
             // TODO: Not supported by DispatchQueue
             fatalError("Unsupported")
         }
+        /// The system clock, read straight from the OS.
+        ///
+        /// `DefaultScheduler` is the only conformance that reads it. Every other scheduler
+        /// reports a time of its own, which is what lets a test decide what the library sees.
+        var now: NetworkClock.Instant {
+            NetworkClock.Instant.systemNow
+        }
+        var nowAbsolute: NetworkClock.Instant {
+            NetworkClock.Instant.systemNowAbsolute
+        }
     }
 }
 
@@ -372,6 +494,59 @@ extension NetworkContext {
 
 @available(Network 0.1.0, *)
 extension NetworkContext {
+
+    // Read during protocol setup, which runs inside an attach with the state already held.
+    var queue: DispatchQueue {
+        globals.queue
+    }
+
+    // Schedules onto the context queue without reading `eventContext`. This is reachable from `deinit`
+    // and from callbacks running inline with a delivering event, where the state is already held.
+    public func async(_ block: @escaping () -> Void) {
+        scheduler.runImmediate(block)
+    }
+
+    public func barrierAsync(_ block: @escaping () -> Void) {
+        scheduler.runImmediate(block)
+    }
+
+    public var runningInContext: Bool {
+        scheduler.runningInScheduler
+    }
+
+    func assert() {
+        _eventContext.assert()
+    }
+
+    @_spi(Essentials)
+    public func assertExternal() {
+        if _eventContext.schedulerIsDefault {
+            dispatchPrecondition(condition: .notOnQueue(queue))
+        } else {
+            precondition(!scheduler.runningInScheduler, "Running on context scheduler")
+        }
+    }
+
+    #if !NETWORK_EMBEDDED
+    func fromExternal(_ handler: @escaping () -> Void) async {
+        await withCheckedContinuation { continuation in
+            async {
+                handler()
+                continuation.resume()
+            }
+        }
+    }
+    #else
+    func fromExternal(_ handler: @escaping () -> Void) {
+        async {
+            handler()
+        }
+    }
+    #endif
+}
+
+@available(Network 0.1.0, *)
+extension NetworkContext.EventContext {
 
     var queue: DispatchQueue {
         globals.queue
@@ -381,7 +556,7 @@ extension NetworkContext {
         scheduler.runImmediate(block)
     }
 
-    public func barrierAsync(_ block: @escaping () -> Void) {
+    fileprivate func barrierAsync(_ block: @escaping () -> Void) {
         scheduler.runImmediate(block)
     }
 
@@ -399,17 +574,58 @@ extension NetworkContext {
 
     enum FutureTime {
         case unschedule
-        case milliseconds(UInt64, () -> Void)  // Milliseconds into the future
+        /// A delay and the task to run once it elapses.
+        ///
+        /// A negative delay runs the task at the first opportunity. The delay resolves nanoseconds,
+        /// but how finely a scheduler can honour it is the scheduler's own limit.
+        case after(NetworkDuration, () -> Void)
+    }
+
+    public func scheduleTimer(duration: NetworkDuration, completion: @escaping () -> Void) -> TimerReference {
+        let newReference = TimerReference()
+        resetTimer(for: newReference, to: .after(duration, completion))
+        return newReference
+    }
+
+    public func unscheduleTimer(_ timerReference: TimerReference) {
+        resetTimer(for: timerReference, to: .unschedule)
     }
 
     #if !NETWORK_PRIVATE || NETWORK_STANDALONE
+    /// The context's current notion of the continuous clock.
+    ///
+    /// Time comes from whatever runs the context's timers, so a scheduler that holds scheduled
+    /// tasks instead of arming an OS timer reports the time it fires them at.
+    var now: NetworkClock.Instant {
+        scheduler.now
+    }
+
+    /// The context's current notion of the absolute clock.
+    var nowAbsolute: NetworkClock.Instant {
+        scheduler.nowAbsolute
+    }
+
     func resetTimer(for reference: TimerReference, to time: FutureTime) {
         switch time {
         case .unschedule:
             scheduler.unschedule(reference: reference)
-        case .milliseconds(let milliseconds, let block):
-            scheduler.schedule(block, milliseconds: Int64(milliseconds), reference: reference)
+        case .after(let delay, let block):
+            scheduler.schedule(block, after: delay, reference: reference)
         }
     }
     #endif
 }
+
+#if !NETWORK_PRIVATE || NETWORK_STANDALONE
+@available(Network 0.1.0, *)
+extension NetworkContext.EventContext {
+    func resetTimer(for reference: TimerReference, to time: NetworkContext.FutureTime) {
+        switch time {
+        case .unschedule:
+            scheduler.unschedule(reference: reference)
+        case .after(let delay, let block):
+            scheduler.schedule(block, after: delay, reference: reference)
+        }
+    }
+}
+#endif

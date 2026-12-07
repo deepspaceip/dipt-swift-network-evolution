@@ -22,18 +22,20 @@ import XCTest
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
 #endif
 
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
+#endif
+
 // MARK: ECN Initialization Tests
 @available(Network 0.1.0, *)
 final class ECNTests: XCTestCase {
     var ecn: ECN!
     var ecnPath: ECNPathState!
     var stats: Statistics!
-    var conn: QUICConnection!
     let logPrefixer = LogPrefixer("[ECNTests]")
 
     override func setUp() {
         super.setUp()
-        conn = QUICConnection(context: NetworkContext.implicitContext)
         stats = Statistics()
     }
 
@@ -48,7 +50,6 @@ final class ECNTests: XCTestCase {
             echoEnabled: echoEnabled,
             markingEnabled: markingEnabled,
             l4sEnabled: l4sEnabled,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -57,7 +58,7 @@ final class ECNTests: XCTestCase {
         runProcessIPCodepoint()
         validateECNPackets(counter, expectedCount)
 
-        ecnPath.reset(ecn: &ecn)
+        ecnPath.reset(ecn: ecn)
         validateECNPackets(counter, 0)
 
         runProcessIPCodepoint()
@@ -400,17 +401,16 @@ extension ECNTestStepAck {
 }
 
 // MARK: ECN Validation Tests
+#if swift(>=6.4)
 @available(Network 0.1.0, *)
 final class ECNValidateTests: XCTestCase {
     var ecn: ECN!
     var ecnPath: ECNPathState!
-    var conn: QUICConnection!
     var stats: Statistics!
     let logPrefixer = LogPrefixer("[ECNValidateTests]")
 
     override func setUp() {
         super.setUp()
-        conn = QUICConnection(context: NetworkContext.implicitContext)
         stats = Statistics()
     }
 
@@ -462,33 +462,36 @@ final class ECNValidateTests: XCTestCase {
     }
 
     func runTestStepAck(_ step: consuming ECNTestStepAck) {
-        let ack: FrameAck
+        let description = step.description
+        let repeats = step.repeats
+        let expectedState = step.expectedState
+        let expectedCECount = step.expectedCECount
+        let previousLargestAcked = step.previousLargestAcked
+        let newlyAckedECNCount = step.newlyAckedECNCount
         switch step.frame {
-        case .ack(let frame):
-            ack = frame
+        case .ack(let ack):
+            for i in 0..<repeats {
+                let ceCount = ecnPath.validateAck(
+                    ecn: ecn,
+                    frame: ack,
+                    previousLargestAcked: previousLargestAcked,
+                    newlyAckedECNPackets: newlyAckedECNCount
+                )
+                XCTAssertEqual(
+                    ceCount,
+                    expectedCECount,
+                    "\(description) at iteration \(i+1) has wrong ce count"
+                )
+                XCTAssertEqual(
+                    ecnPath.state,
+                    expectedState,
+                    "\(description) at iteration \(i+1) has wrong ce count"
+                )
+            }
         default:
-            XCTFail("Expected ACK frame, got \(step.frame.frameType)")
-            return
+            XCTFail("Expected ACK frame")
         }
-        for i in 0..<step.repeats {
-            let ceCount = ecnPath.validateAck(
-                ecn: ecn,
-                frame: ack,
-                previousLargestAcked: step.previousLargestAcked,
-                newlyAckedECNPackets: step.newlyAckedECNCount
-            )
-            XCTAssertEqual(
-                ceCount,
-                step.expectedCECount,
-                "\(step.description) at iteration \(i+1) has wrong ce count"
-            )
-            XCTAssertEqual(
-                ecnPath.state,
-                step.expectedState,
-                "\(step.description) at iteration \(i+1) has wrong ce count"
-            )
 
-        }
     }
 
     // probing (10th probe) -> validate (valid ACK_ECN for 5 probes) -> capable
@@ -643,7 +646,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: true,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -652,7 +654,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: false,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -664,7 +665,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: true,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -674,7 +674,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: false,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -688,7 +687,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: true,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -698,7 +696,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: false,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -710,7 +707,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: true,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -720,7 +716,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: false,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -732,7 +727,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: true,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -742,7 +736,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: false,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -754,7 +747,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: true,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -764,7 +756,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: false,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -776,7 +767,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: true,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -786,7 +776,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: false,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -798,7 +787,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: true,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -808,7 +796,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: false,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -820,7 +807,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: true,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -830,7 +816,6 @@ final class ECNValidateTests: XCTestCase {
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: false,
-            connection: conn,
             logPrefixer: self.logPrefixer
         )
         ecnPath = ECNPathState(ecn: ecn)
@@ -838,12 +823,10 @@ final class ECNValidateTests: XCTestCase {
     }
 
     func testValidateAckReturnsCorrectCECount() async throws {
-        let connection = QUICConnection(context: NetworkContext.implicitContext)
         let ecn = ECN(
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: true,
-            connection: connection,
             logPrefixer: self.logPrefixer
         )
         var ecnPath = ECNPathState(ecn: ecn)
@@ -876,15 +859,10 @@ final class ECNValidateTests: XCTestCase {
     }
 
     func testValidateAckLargestCECount() throws {
-        let context = NetworkContext(identifier: #function)
-        context.activate()
-
-        let connection = QUICConnection(context: context)
         let ecn = ECN(
             echoEnabled: true,
             markingEnabled: true,
             l4sEnabled: true,
-            connection: connection,
             logPrefixer: self.logPrefixer
         )
         var ecnPath = ECNPathState(ecn: ecn)
@@ -956,6 +934,48 @@ final class ECNValidateTests: XCTestCase {
             "largestCECount should remain unchanged for reordered ACKs"
         )
     }
-}
 
+    // RFC 9000 13.4.2.1: validation fails if the *increase* in ECT + CE counts is
+    // less than the number of newly acknowledged packets sent with ECT. The
+    // increase must be computed against the previously accepted ECN feedback.
+    func testValidateAckFailsWhenECNCountsDoNotIncrease() throws {
+        let ecn = ECN(
+            echoEnabled: true,
+            markingEnabled: true,
+            l4sEnabled: true,
+            logPrefixer: self.logPrefixer
+        )
+        var ecnPath = ECNPathState(ecn: ecn)
+        let counters = ecnPath.ecnCounters(ecn: ecn, packetNumberSpace: .applicationData)
+        counters.txECNPackets = 25
+
+        var ackFrame1 = FrameAck(packetNumberSpace: .applicationData, largest: 10, delay: 0)
+        ackFrame1.ecnCounter = ECNCounter(ect0: 0, ect1: 8, ce: 5)
+        _ = ecnPath.validateAck(
+            ecn: ecn,
+            frame: ackFrame1,
+            previousLargestAcked: PacketNumber.none,
+            newlyAckedECNPackets: 10
+        )
+        XCTAssertEqual(ecnPath.state, .handshakeValidationSuccess)
+        XCTAssertEqual(counters.currentECNFeedback.ect0, 0)
+        XCTAssertEqual(counters.currentECNFeedback.ect1, 8)
+        XCTAssertEqual(counters.currentECNFeedback.ce, 5)
+
+        // Five more ECT(1) packets are acknowledged, but the peer's ECN counts
+        // did not move. The cumulative sum (13) still exceeds 5, so this only
+        // fails if the delta is taken against the stored feedback.
+        var ackFrame2 = FrameAck(packetNumberSpace: .applicationData, largest: 15, delay: 0)
+        ackFrame2.ecnCounter = ECNCounter(ect0: 0, ect1: 8, ce: 5)
+        let returnedCECount = ecnPath.validateAck(
+            ecn: ecn,
+            frame: ackFrame2,
+            previousLargestAcked: 10,
+            newlyAckedECNPackets: 5
+        )
+        XCTAssertEqual(returnedCECount, 0)
+        XCTAssertEqual(ecnPath.state, .unsupported)
+    }
+}
+#endif
 #endif

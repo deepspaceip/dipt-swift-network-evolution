@@ -12,14 +12,23 @@
 //
 //===----------------------------------------------------------------------===//
 
+import Synchronization
 import XCTest
 
-#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux))
+#if !targetEnvironment(simulator) && (os(iOS) || os(macOS) || os(Linux) || os(Android))
 
 #if canImport(SwiftNetwork)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import SwiftNetwork
 #elseif canImport(Network)
 @_spi(Essentials) @_spi(ProtocolProvider) import Network
+#endif
+
+#if canImport(SwiftNetworkTestHarness)
+@_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
+#endif
+
+#if canImport(SwiftNetworkTestSupport)
+@_spi(Essentials) import SwiftNetworkTestSupport
 #endif
 
 #if IMPORT_SWIFTTLS
@@ -38,6 +47,12 @@ import Crypto
 
 #if canImport(Glibc)
 import Glibc
+internal import Logging
+#elseif canImport(Android)
+import Android
+internal import Logging
+#elseif canImport(Musl)
+import Musl
 internal import Logging
 #elseif canImport(os)
 internal import os
@@ -59,14 +74,17 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
     }
 
     #if canImport(Dispatch)
-    func testQUICHandshakeConcurrent() {
+    func testQUICHandshakeConcurrent() throws {
+        // Threads need the system clock; a mock clock is driven from one thread.
+        try XCTSkipUnless(QUICTestHarness.usesRealTime, "Needs the system clock")
+
         let context = NetworkContext(identifier: "concurrent")
         let queue = DispatchQueue(label: "concurrent queue", attributes: .concurrent)
         let group = DispatchGroup()
         for i in 0..<20 {
             group.enter()
             queue.async {
-                QUICTestHarness(context: context).runQUICTest(identifier: "Concurrent\(i)")
+                QUICTestHarness(realTime: context).runQUICTest(identifier: "Concurrent\(i)")
                 group.leave()
             }
         }
@@ -74,9 +92,17 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
     }
     #endif
 
+    func testQUICHandshakeSequential() {
+        // Successive connections on one `NetworkContext`, a single serial queue, must all complete.
+        let shared = ManualTimeContext("concurrent")
+        for i in 0..<20 {
+            QUICTestHarness(manual: shared).runQUICTest(identifier: "Sequential\(i)")
+        }
+    }
+
     func testQUICHandshakeWithShortPackets() {
         let clientOptions = QUICProtocol.options()
-        clientOptions.connectionOptions.testSendingShortPackets = true
+        clientOptions.modifyConnectionOptions { $0.testSendingShortPackets = true }
         QUICTestHarness().runQUICTest(clientOptions: clientOptions)
     }
 
@@ -89,7 +115,7 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         let clientOptions = QUICProtocol.options()
         var tlsOptions = clientOptions.tlsOptions
         tlsOptions.applicationProtocols = alpnList
-        clientOptions.tlsOptions = tlsOptions
+        clientOptions.modifyTLSOptions { $0 = tlsOptions }
 
         QUICTestHarness().runQUICTest(clientOptions: clientOptions)
     }
@@ -98,7 +124,7 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         let clientOptions = QUICProtocol.options()
         var tlsOptions = clientOptions.tlsOptions
         tlsOptions.applicationProtocols = ["bad_alpn"]
-        clientOptions.tlsOptions = tlsOptions
+        clientOptions.modifyTLSOptions { $0 = tlsOptions }
 
         QUICTestHarness().runQUICTest(
             expectHandshakeError: .init(quicTransportError: QUICTransportError(Int64(0x0100), "TLS error")!),
@@ -107,17 +133,67 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         )
     }
 
+    // A server that advertises more than 2^60 initial bidirectional streams violates the
+    // transport parameter limits, so the client closes from `reportReady` when TLS reports the
+    // handshake as connected. Here that happens while the client is processing the server's
+    // flight, so the close is deferred until the packet has been handled.
+    func testQUICHandshakeWithInvalidServerTransportParameters() {
+        let serverOptions = QUICProtocol.options()
+        serverOptions.modifyConnectionOptions { $0.initialMaxStreamsBidirectional = Constants.maxStreamLimit + 1 }
+
+        QUICTestHarness().runQUICTest(
+            expectHandshakeError: .init(
+                quicTransportError: QUICTransportError(.transportParameterError, "initial FC over limit")
+            ),
+            serverOptions: serverOptions
+        )
+    }
+
+    #if EXPORT_SWIFTTLS
+    // The same invalid transport parameters, but the client verifies the server asynchronously.
+    // TLS then completes the handshake from its own async continuation rather than from inside
+    // the client's packet processing, so `reportReady`, and the close it raises, runs while crypto
+    // is still handling the connected event from TLS.
+    func testQUICHandshakeWithInvalidServerTransportParametersAfterAsyncVerification() {
+        let serverOptions = QUICProtocol.options()
+        serverOptions.modifyConnectionOptions { $0.initialMaxStreamsBidirectional = Constants.maxStreamLimit + 1 }
+
+        let clientOptions = QUICProtocol.options()
+        var tlsOptions = clientOptions.tlsOptions
+        tlsOptions.tlsOptions.asyncVerifier = AsyncVerifier(availableCertificateTypes: [.rawPublicKey]) { info in
+            guard let deliverResult = info.deliverResult else {
+                return .invalid(reason: "No way to deliver an async result")
+            }
+            // Deliver from off the context, as a real verifier would; the TLS instance has to
+            // hop back onto the context itself.
+            DispatchQueue.global().async {
+                deliverResult(.valid)
+            }
+            return .waiting
+        }
+        clientOptions.modifyTLSOptions { $0 = tlsOptions }
+
+        QUICTestHarness().runQUICTest(
+            expectHandshakeError: .init(
+                quicTransportError: QUICTransportError(.transportParameterError, "initial FC over limit")
+            ),
+            clientOptions: clientOptions,
+            serverOptions: serverOptions
+        )
+    }
+    #endif
+
     #if EXPORT_SWIFTTLS
     func testQUICHandshakeForceAES128() {
         let clientOptions = QUICProtocol.options()
         var tlsOptions = clientOptions.tlsOptions
         tlsOptions.tlsOptions.supportedCipherSuites = [.AES128GCM_SHA256]
-        clientOptions.tlsOptions = tlsOptions
+        clientOptions.modifyTLSOptions { $0 = tlsOptions }
 
         let serverOptions = QUICProtocol.options()
         var serverTLSOptions = serverOptions.tlsOptions
         serverTLSOptions.tlsOptions.supportedCipherSuites = [.AES128GCM_SHA256]
-        serverOptions.tlsOptions = serverTLSOptions
+        serverOptions.modifyTLSOptions { $0 = serverTLSOptions }
 
         QUICTestHarness().runQUICTest(
             clientOptions: clientOptions,
@@ -129,12 +205,12 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         let clientOptions = QUICProtocol.options()
         var tlsOptions = clientOptions.tlsOptions
         tlsOptions.tlsOptions.supportedCipherSuites = [.AES256GCM_SHA384]
-        clientOptions.tlsOptions = tlsOptions
+        clientOptions.modifyTLSOptions { $0 = tlsOptions }
 
         let serverOptions = QUICProtocol.options()
         var serverTLSOptions = serverOptions.tlsOptions
         serverTLSOptions.tlsOptions.supportedCipherSuites = [.AES256GCM_SHA384]
-        serverOptions.tlsOptions = serverTLSOptions
+        serverOptions.modifyTLSOptions { $0 = serverTLSOptions }
 
         QUICTestHarness().runQUICTest(
             clientOptions: clientOptions,
@@ -146,12 +222,12 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         let clientOptions = QUICProtocol.options()
         var tlsOptions = clientOptions.tlsOptions
         tlsOptions.tlsOptions.supportedCipherSuites = [.chacha20Poly1305_SHA256]
-        clientOptions.tlsOptions = tlsOptions
+        clientOptions.modifyTLSOptions { $0 = tlsOptions }
 
         let serverOptions = QUICProtocol.options()
         var serverTLSOptions = serverOptions.tlsOptions
         serverTLSOptions.tlsOptions.supportedCipherSuites = [.chacha20Poly1305_SHA256]
-        serverOptions.tlsOptions = serverTLSOptions
+        serverOptions.modifyTLSOptions { $0 = serverTLSOptions }
 
         QUICTestHarness().runQUICTest(
             clientOptions: clientOptions,
@@ -163,12 +239,12 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         let clientOptions = QUICProtocol.options()
         var tlsOptions = clientOptions.tlsOptions
         tlsOptions.tlsOptions.supportedCipherSuites = [.chacha20Poly1305_SHA256]
-        clientOptions.tlsOptions = tlsOptions
+        clientOptions.modifyTLSOptions { $0 = tlsOptions }
 
         let serverOptions = QUICProtocol.options()
         var serverTLSOptions = serverOptions.tlsOptions
         serverTLSOptions.tlsOptions.supportedCipherSuites = [.AES256GCM_SHA384, .chacha20Poly1305_SHA256]
-        serverOptions.tlsOptions = serverTLSOptions
+        serverOptions.modifyTLSOptions { $0 = serverTLSOptions }
 
         QUICTestHarness().runQUICTest(
             clientOptions: clientOptions,
@@ -180,12 +256,12 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         let clientOptions = QUICProtocol.options()
         var tlsOptions = clientOptions.tlsOptions
         tlsOptions.tlsOptions.supportedCipherSuites = [.chacha20Poly1305_SHA256]
-        clientOptions.tlsOptions = tlsOptions
+        clientOptions.modifyTLSOptions { $0 = tlsOptions }
 
         let serverOptions = QUICProtocol.options()
         var serverTLSOptions = serverOptions.tlsOptions
         serverTLSOptions.tlsOptions.supportedCipherSuites = [.AES256GCM_SHA384]
-        serverOptions.tlsOptions = serverTLSOptions
+        serverOptions.modifyTLSOptions { $0 = serverTLSOptions }
 
         QUICTestHarness().runQUICTest(
             expectHandshakeError: .init(quicTransportError: QUICTransportError(Int64(0x0100), "TLS error")!),
@@ -197,22 +273,22 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
 
     func testQUICHandshakeWithSCIDLength() {
         let clientOptions = QUICProtocol.options()
-        clientOptions.connectionOptions.sourceConnectionIDLength = 10
+        clientOptions.modifyConnectionOptions { $0.sourceConnectionIDLength = 10 }
         QUICTestHarness().runQUICTest(clientOptions: clientOptions)
     }
 
     func testQUICHandshakeWithInitialServerSCID() {
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.initialSourceConnectionID = QUICConnectionID(10)
-        serverOptions.connectionOptions.initialStatelessResetToken = QUICStatelessResetToken()
+        serverOptions.modifyConnectionOptions { $0.initialSourceConnectionID = QUICConnectionID(10) }
+        serverOptions.modifyConnectionOptions { $0.initialStatelessResetToken = QUICStatelessResetToken() }
         QUICTestHarness().runQUICTest(serverOptions: serverOptions)
     }
 
     func testQUICHandshakeWithManualServerCIDs() {
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.initialSourceConnectionID = QUICConnectionID(10)
-        serverOptions.connectionOptions.initialStatelessResetToken = QUICStatelessResetToken()
-        serverOptions.connectionOptions.disableAutomaticNewConnectionIDs = true
+        serverOptions.modifyConnectionOptions { $0.initialSourceConnectionID = QUICConnectionID(10) }
+        serverOptions.modifyConnectionOptions { $0.initialStatelessResetToken = QUICStatelessResetToken() }
+        serverOptions.modifyConnectionOptions { $0.disableAutomaticNewConnectionIDs = true }
         QUICTestHarness().runQUICTest(
             serverOptions: serverOptions,
             extraServerCIDs: [
@@ -276,7 +352,7 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         // Send a MAX_STREAMS frame from the server to raise the client's stream limit and start the pending stream.
         // The pending stream should then go into ready and send / receive data.
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.initialMaxStreamsBidirectional = 8
+        serverOptions.modifyConnectionOptions { $0.initialMaxStreamsBidirectional = 8 }
         QUICTestHarness().runQUICServerTestForPendingBidirectional(
             dataBlock: Array("Hello World!".utf8),
             serverOptions: serverOptions
@@ -286,7 +362,7 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
     func testQUIC50BidirectionalStreams() {
         // Server advertises that the client can open 50 bidirectional streams
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.initialMaxStreamsBidirectional = 50
+        serverOptions.modifyConnectionOptions { $0.initialMaxStreamsBidirectional = 50 }
         QUICTestHarness().runQUICTest(
             streamCount: 50,
             dataBlock: Array("Hello World!".utf8),
@@ -296,7 +372,7 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
 
     func testQUIC1000BidirectionalStreamsEcho1k() {
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.initialMaxStreamsBidirectional = 1000
+        serverOptions.modifyConnectionOptions { $0.initialMaxStreamsBidirectional = 1000 }
         QUICTestHarness().runQUICTest(
             streamCount: 1000,
             blockSize: 1000,
@@ -311,6 +387,21 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
             dataBlock: Array("Hello World!".utf8),
             applicationError: 10,  // PROTOCOL_VIOLATION
             applicationErrorReason: "QUIC Error thrown from test"
+        )
+    }
+
+    func testStopLeavesNoTimerArmedOnAMockClock() {
+        let manual = ManualTimeContext(#function)
+        QUICTestHarness(manual: manual).runQUICTest(
+            streamCount: 2,
+            dataBlock: Array("Hello World!".utf8),
+            applicationError: 10,  // PROTOCOL_VIOLATION
+            applicationErrorReason: "QUIC Error thrown from test"
+        )
+        XCTAssertEqual(
+            manual.scheduler.scheduledCount,
+            0,
+            "A timer left armed keeps its context, and so the scheduler, alive"
         )
     }
 
@@ -367,6 +458,143 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         QUICTestHarness().runQUICResetStreamFirstFrameOnNewStream()
     }
 
+    func testQUICOutboundRoomFollowsQueuedData() {
+        QUICTestHarness().runOutboundRoomFollowsQueuedData()
+    }
+
+    func testQUICOutboundRoomIsBoundedBeforeDataQueued() {
+        QUICTestHarness().runOutboundRoomIsBoundedBeforeDataQueued()
+    }
+
+    func testQUICOutboundRoomOfStreamWithNothingQueuedIgnoresOtherStreams() {
+        QUICTestHarness().runOutboundRoomOfStreamWithNothingQueuedIgnoresOtherStreams()
+    }
+
+    func testQUICOutboundRoomReturnsToStreamWaitingBehindOtherStreams() {
+        QUICTestHarness().runOutboundRoomReturnsToStreamWaitingBehindOtherStreams()
+    }
+
+    func testQUICOutboundRoomReturnsToUnidirectionalStreamWaitingBehindOtherStreams() {
+        QUICTestHarness().runOutboundRoomReturnsToStreamWaitingBehindOtherStreams(unidirectional: true)
+    }
+
+    #if canImport(SwiftNetwork)
+    func testQUICRecoverySendAnnouncesReopenedRoom() {
+        QUICTestHarness().runRecoverySendAnnouncesReopenedRoom()
+    }
+
+    /// A PTO sends one or two probe datagrams (RFC 9002 Section 6.2.4). A burst of the ordinary 40 packets
+    /// puts bytes in flight that nothing acknowledges, since a probe goes out when the window is full.
+    func testQUICProbeSendBurstsAtMostTwoPackets() {
+        let probePacketCount = QUICTestHarness().runProbeSendWithQueuedData()
+        XCTAssertEqual(probePacketCount, 2, "A probe must send exactly two packets when more is queued")
+    }
+    #endif
+
+    #if canImport(SwiftNetwork)
+    func testQUICPacedTransferRaisesMaximumSegmentSize() {
+        guard
+            let segmentSizes = QUICTestHarness().runPacedTransfer(
+                totalBytes: 600_000,
+                chunkSize: 6000,
+                interval: .milliseconds(15)
+            )
+        else {
+            XCTFail("The transfer did not complete")
+            return
+        }
+
+        XCTAssertGreaterThan(
+            segmentSizes.final,
+            segmentSizes.initial,
+            "Path MTU discovery must not depend on the length of the send queue"
+        )
+    }
+
+    func testQUICIdleConnectionDoesNotProbePathMTUWhenTimerFires() {
+        guard
+            let segmentSizes = QUICTestHarness().runPacedTransfer(
+                totalBytes: 2_000_000,
+                chunkSize: 6000,
+                interval: .milliseconds(15),
+                startingSizeIsPathMaximum: true,
+                pmtudUpdateInterval: .seconds(8),
+                idleTime: .seconds(5)
+            )
+        else {
+            XCTFail("The transfer did not complete")
+            return
+        }
+
+        XCTAssertEqual(
+            segmentSizes.final,
+            segmentSizes.initial,
+            "A connection that has gone idle must not probe when the path MTU timer fires"
+        )
+    }
+
+    func testQUICEachPathMTUProbeIsPaidForBySubsequentBytes() {
+        guard
+            let segmentSizes = QUICTestHarness().runPacedTransfer(
+                totalBytes: 2_500_000,
+                chunkSize: 6000,
+                interval: .milliseconds(15)
+            )
+        else {
+            XCTFail("The transfer did not complete")
+            return
+        }
+
+        XCTAssertEqual(
+            segmentSizes.final,
+            1272,
+            "Each probe must wait for enough new bytes to pay for it; 1272 is the second probe size"
+        )
+    }
+
+    func testQUICSmallMessagesDoNotProbePathMTU() {
+        guard
+            let segmentSizes = QUICTestHarness().runPacedTransfer(
+                totalBytes: 700_000,
+                chunkSize: 100,
+                interval: .milliseconds(1)
+            )
+        else {
+            XCTFail("The transfer did not complete")
+            return
+        }
+
+        XCTAssertEqual(
+            segmentSizes.final,
+            segmentSizes.initial,
+            "A connection that only sends small messages gains nothing from a larger MTU"
+        )
+    }
+
+    func testQUICSmallPacedTransferDoesNotProbePathMTU() {
+        guard
+            let segmentSizes = QUICTestHarness().runPacedTransfer(
+                totalBytes: 30_000,
+                chunkSize: 6000,
+                interval: .milliseconds(15)
+            )
+        else {
+            XCTFail("The transfer did not complete")
+            return
+        }
+
+        XCTAssertEqual(
+            segmentSizes.final,
+            segmentSizes.initial,
+            "A connection that sends little must not probe the path"
+        )
+    }
+    #endif
+
+    func testQUICEmptyFinCleanCloseSendsFinNotReset() {
+        QUICTestHarness().runEmptyFinCleanCloseSendsFinNotReset()
+    }
+
     func testQUICResetStreamDoesNotAffectOppositeDirection() {
         QUICTestHarness().runQUICTest(
             streamCount: 1,
@@ -378,9 +606,178 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         )
     }
 
+    // A RESET_STREAM ACKed before the peer's response ends must not keep either stream open.
+    func testQUICResetStreamBeforeResponseClosesBothStreams() {
+        QUICTestHarness().runQUICResetStreamBeforeResponse()
+    }
+
+    // The server resetting its send side instead of responding must also close both streams.
+    func testQUICResetStreamInsteadOfResponseClosesBothStreams() {
+        QUICTestHarness().runQUICResetStreamInsteadOfResponse()
+    }
+
+    // Both sides resetting, with the first RESET_STREAM ACKed before the second, must close both streams.
+    func testQUICResetStreamFromBothSidesClosesBothStreams() {
+        QUICTestHarness().runQUICResetStreamFromBothSides()
+    }
+
+    // MARK: Flow control credit for unread inbound bytes
+
+    // Inbound bytes that the application never reads still consumed
+    // connection-level flow control credit. Dropping the stream must return that
+    // credit, or the connection-level receive window is permanently consumed and
+    // the peer eventually cannot send at all.
+    func testQUICDropUnreadInboundBytesReturnsFlowControlCredit() {
+        QUICTestHarness().runQUICDropUnreadInboundBytesLoop()
+    }
+
+    // Control for the test above: the same loop, but the application drains the
+    // bytes before aborting. Credit is returned through the normal read path, so
+    // this must not stall. If both tests fail, the cause is not credit accounting.
+    func testQUICReadInboundBytesBeforeAbortReturnsFlowControlCredit() {
+        QUICTestHarness().runQUICDropUnreadInboundBytesLoop(readBeforeAbort: true)
+    }
+
+    // A single large drop, bigger than the whole advertised window, must also be
+    // credited back rather than leaving the peer permanently blocked.
+    func testQUICDropLargeUnreadInboundBlockReturnsFlowControlCredit() {
+        QUICTestHarness().runQUICDropUnreadInboundBytesLoop(
+            rounds: 6,
+            chunkSize: 10_000,
+            initialMaxData: 20_000
+        )
+    }
+
+    // MARK: Closing a stream from inside ACK processing
+
+    // Closing a stream with `stop()` sends a RESET_STREAM. Processing the peer's
+    // ACK for it closes the stream, which flushes frames — re-entering
+    // `sendFrames()` while `recovery` is still borrowed for ACK processing.
+    func testQUICStopStreamWithUnreadBytesSurvivesResetAck() {
+        QUICTestHarness().runQUICStopStreamAfterPeerWrite()
+    }
+
+    // The same close path, with the inbound bytes drained first: the re-entry does
+    // not depend on there being unread data.
+    func testQUICStopStreamAfterReadingSurvivesResetAck() {
+        QUICTestHarness().runQUICStopStreamAfterPeerWrite(readBeforeStop: true)
+    }
+
     func testQUICEcho40KiB() {
         QUICTestHarness().runQUICTest(blockSize: 10240, blockCount: 4)
     }
+
+    func testQUICEcho40KiBBatched() {
+        QUICTestHarness().runQUICTest(blockSize: 10240, blockCount: 4, shouldBatchSends: true)
+    }
+
+    #if canImport(SwiftNetwork)
+    /// While the application batches its sends, the packets the connection receives are not answered
+    /// on the spot: whatever is pending to send (control frames, and the ACK that goes with them) waits
+    /// for the batch to end and goes out with what the application writes, instead of as a datagram of
+    /// its own ahead of it.
+    func testReceivedPacketsAreNotAnsweredDuringAnApplicationBatch() {
+        let manual = ManualTimeContext(#function)
+        QUICTestHarness(manual: manual).runQUICTest(
+            streamCount: 1,
+            blockSize: 1000,
+            blockCount: 1,
+            sendFIN: false,
+            afterData: { harness in
+                guard let state = harness.state else {
+                    XCTFail("State must be non-nil")
+                    return
+                }
+                let client = state.clientHarness.upperHarnesses[0]
+
+                // Let anything left over from the echo settle, then start a batch on the receiving side
+                // with a frame waiting to be sent, which is more than a lone ACK, so receiving
+                // packets would send at once.
+                harness.allow(.milliseconds(200))
+                harness.flush()
+                harness.onContext {
+                    XCTAssertFalse(state.serverInstance.applicationPendingItems.ping)
+                    state.serverHarness.invokeApplicationEvent(.outboundDataBatchStart)
+                    state.serverInstance.applicationPendingItems.ping = true
+                    XCTAssertTrue(client.write(Array(repeating: 0x2a, count: 2000)))
+                }
+                harness.allow(.milliseconds(2))
+                harness.flush()
+
+                // The packets arrived, and the frame is still waiting.
+                var receivedBytes = 0
+                var waitingDuringBatch = false
+                harness.onContext {
+                    receivedBytes = state.serverInstance.stats.connectionStatistics[.rxStreamBytes] ?? 0
+                    waitingDuringBatch = state.serverInstance.applicationPendingItems.ping
+                }
+                XCTAssertGreaterThanOrEqual(receivedBytes, 2000, "the server received the client's data")
+                XCTAssertTrue(waitingDuringBatch, "nothing is sent in answer to the packets during the batch")
+
+                // The batch ends, and what was waiting goes out.
+                harness.onContext { state.serverHarness.invokeApplicationEvent(.outboundDataBatchEnd) }
+                harness.allow(.milliseconds(2))
+                harness.flush()
+                var waitingAfterBatch = true
+                harness.onContext { waitingAfterBatch = state.serverInstance.applicationPendingItems.ping }
+                XCTAssertFalse(waitingAfterBatch, "what was waiting goes out when the batch ends")
+            }
+        )
+    }
+    #endif
+
+    #if canImport(SwiftNetwork)
+    /// Whatever calls to send while the application batches, a lone ACK waits for the batch's end,
+    /// even one that is due at once: the stream removal that follows a read, for one, asks to send.
+    func testALoneAckIsHeldForAnApplicationBatchWhateverAsksToSend() {
+        let manual = ManualTimeContext(#function)
+        QUICTestHarness(manual: manual).runQUICTest(
+            streamCount: 1,
+            blockSize: 1000,
+            blockCount: 1,
+            sendFIN: false,
+            afterData: { harness in
+                guard let state = harness.state else {
+                    XCTFail("State must be non-nil")
+                    return
+                }
+                let client = state.clientHarness.upperHarnesses[0]
+                let server = state.serverInstance
+
+                harness.allow(.milliseconds(200))
+                harness.flush()
+                harness.onContext {
+                    state.serverHarness.invokeApplicationEvent(.outboundDataBatchStart)
+                    // The ACK for what arrives is due at once.
+                    server.ack.ackAgressively()
+                    XCTAssertTrue(client.write(Array(repeating: 0x2a, count: 500)))
+                }
+                harness.allow(.milliseconds(2))
+                harness.flush()
+
+                var sentBefore = 0
+                var sentDuring = 0
+                harness.onContext {
+                    sentBefore = server.stats.connectionStatistics[.txPackets] ?? 0
+                    XCTAssertTrue(server.applicationPendingItems.isAckOnly, "only an ACK is waiting")
+                    XCTAssertGreaterThan(server.ack.immediateAcks, 0)
+                    server.fromExternal { eventContext in
+                        _ = server.sendFrames(in: &eventContext)
+                    }
+                    sentDuring = server.stats.connectionStatistics[.txPackets] ?? 0
+                }
+                XCTAssertEqual(sentDuring, sentBefore, "no ACK goes out on its own during the batch")
+
+                var sentAfter = 0
+                harness.onContext {
+                    state.serverHarness.invokeApplicationEvent(.outboundDataBatchEnd)
+                    sentAfter = server.stats.connectionStatistics[.txPackets] ?? 0
+                }
+                XCTAssertGreaterThan(sentAfter, sentBefore, "the held ACK goes out when the batch ends")
+            }
+        )
+    }
+    #endif
 
     func testQUICEcho40KiBSmallReads() {
         QUICTestHarness().runQUICTest(blockSize: 10240, blockCount: 4, clientReadChunkSize: 1000)
@@ -397,10 +794,10 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
 
     func testQUICEcho40KiBNoPMTUD() {
         let clientOptions = QUICProtocol.options()
-        clientOptions.connectionOptions.pmtud = false
+        clientOptions.modifyConnectionOptions { $0.pmtud = false }
 
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.pmtud = false
+        serverOptions.modifyConnectionOptions { $0.pmtud = false }
 
         QUICTestHarness().runQUICTest(
             blockSize: 10240,
@@ -425,8 +822,8 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
 
     func testQUIC13AutomaticStreams() {
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.initialMaxStreamsBidirectional = 5
-        serverOptions.connectionOptions.maximumConcurrentBidirectionalStreams = 5
+        serverOptions.modifyConnectionOptions { $0.initialMaxStreamsBidirectional = 5 }
+        serverOptions.modifyConnectionOptions { $0.maximumConcurrentBidirectionalStreams = 5 }
         QUICTestHarness().runQUICTest(
             streamCount: 13,
             blockSize: 10240,
@@ -437,8 +834,8 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
 
     func testQUIC100AutomaticStreams() {
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.initialMaxStreamsBidirectional = 8
-        serverOptions.connectionOptions.maximumConcurrentBidirectionalStreams = 8
+        serverOptions.modifyConnectionOptions { $0.initialMaxStreamsBidirectional = 8 }
+        serverOptions.modifyConnectionOptions { $0.maximumConcurrentBidirectionalStreams = 8 }
         QUICTestHarness().runQUICTest(
             streamCount: 100,
             blockSize: 10240,
@@ -451,9 +848,47 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         QUICTestHarness().runQUICTest(blockSize: 10240, blockCount: 10)
     }
 
+    // Good test for resuming the StreamSendBuffer at a particular index
+    func testQUICEcho300KiB() {
+        QUICTestHarness().runQUICTest(blockSize: 300, blockCount: 1000)
+    }
+
     // 1MiB == 1,048,576, this is 1,024,000
     func testQUICEcho1MiB() {
         QUICTestHarness().runQUICTest(blockSize: 10240, blockCount: 100)
+    }
+
+    // ACKs should be bundled on outgoing STREAM frames rather than going out in their own
+    // packet as much as possible, this test tracks that.
+    func testQUICEcho1MiBAckBundling() {
+        let observedPacketSizes = Mutex<[Int]>([])
+        let observeFrameHandler: BridgeObserveFrameHandler = { firstByte, byteCount in
+            // Identify short header packet to accumulate the total sizes at the end
+            guard (firstByte & 0xC0) == 0x40 else { return }
+            observedPacketSizes.withLock { $0.append(byteCount) }
+        }
+
+        QUICTestHarness().runQUICTest(
+            blockSize: 10240,
+            blockCount: 100,
+            bridgeObserveFrameHandler: observeFrameHandler
+        )
+
+        let packetSizes = observedPacketSizes.withLock { $0 }
+        XCTAssertFalse(packetSizes.isEmpty, "packetSizes should not be empty")
+
+        // A standalone ACK (no STREAM data) fits comfortably under 100 bytes, but a
+        // packet carrying STREAM data is padded out much closer to the path's MTU.
+        let ackOnlySizeThreshold = 100
+        let ackOnlyPacketCount = packetSizes.filter { $0 < ackOnlySizeThreshold }.count
+        // A receiver ACKs every second ack-eliciting packet immediately (RFC 9000
+        // Section 13.2.2), so an ACK goes out alone whenever no STREAM data is ready
+        // at that point. Those must stay a small fraction of the packets.
+        XCTAssertLessThan(
+            ackOnlyPacketCount * 20,  // Fewer than 5% of packets, an arbitrary threshold
+            packetSizes.count,
+            "Most packets should bundle an ACK with STREAM data rather than going out alone"
+        )
     }
 
     #if !NETWORK_PRIVATE
@@ -560,6 +995,82 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         )
     }
 
+    /// The first byte of a long header packet with its low nibble masked off: the header form, the
+    /// fixed bit and the packet type.
+    private enum LongHeaderPacketType: UInt8 {
+        case initial = 0xc0
+        case handshake = 0xe0
+    }
+
+    /// Runs a handshake and checks that the client's PTO probe was a Handshake packet. The client must
+    /// send a Handshake packet after its last Initial; otherwise it sends nothing the server can use to
+    /// validate its address, and the server stays blocked by the anti-amplification limit. When
+    /// `initialPacketsBeforeHandshake` is given, the client must send exactly that many Initial packets
+    /// before its first Handshake packet; an extra Initial means the probe went in the wrong space.
+    private func assertClientProbesInHandshakeSpace(
+        clientDrops: DatagramDrops? = nil,
+        serverDrops: DatagramDrops?,
+        initialPacketsBeforeHandshake: Int? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let clientPacketTypes = Mutex<[LongHeaderPacketType?]>([])
+        XCTAssertNoThrow(
+            try QUICTestHarness().quicHandshake(
+                clientLinkDelay: .milliseconds(10),
+                serverLinkDelay: .milliseconds(10),
+                clientDrops: clientDrops,
+                serverDrops: serverDrops,
+                timeout: 10,
+                clientBridgeObserveFirstByteHandler: { firstByte in
+                    clientPacketTypes.withLock { $0.append(LongHeaderPacketType(rawValue: firstByte & 0xf0)) }
+                }
+            ),
+            file: file,
+            line: line
+        )
+        let packetTypes = clientPacketTypes.withLock { $0 }
+        guard let firstHandshake = packetTypes.firstIndex(of: .handshake) else {
+            XCTFail("the client never sent a Handshake packet", file: file, line: line)
+            return
+        }
+        XCTAssertFalse(
+            packetTypes[firstHandshake...].contains(.initial),
+            "the client sent an Initial after its first Handshake packet",
+            file: file,
+            line: line
+        )
+        if let initialPacketsBeforeHandshake {
+            XCTAssertEqual(
+                packetTypes[..<firstHandshake].filter { $0 == .initial }.count,
+                initialPacketsBeforeHandshake,
+                "the client's PTO probe must be a Handshake packet, not another Initial",
+                file: file,
+                line: line
+            )
+        }
+    }
+
+    // The server's first flight is lost, so the client receives only a late Handshake packet. It then
+    // holds Handshake keys but no 1-RTT keys, and has nothing in flight. Its probe must be a Handshake
+    // packet; otherwise it sends nothing, the server stays blocked by the anti-amplification limit, and
+    // the handshake never completes.
+    func testQUICDropClientProbesInHandshakeSpaceWithoutOneRTTKeys() {
+        assertClientProbesInHandshakeSpace(
+            clientDrops: .init(1...10),
+            serverDrops: .init(1...5)
+        )
+    }
+
+    // The server's Initial arrives but its Handshake flight is lost, so the client holds Handshake keys
+    // without having received a Handshake packet, and has nothing in flight. Its PTO probe must be a
+    // Handshake packet; otherwise it sends another Initial, which RFC 9002 Section 6.2.2.1 allows only
+    // for a client without Handshake keys. The client sends its Initial and an Initial acknowledging the
+    // server's Initial before the probe.
+    func testQUICDropClientProbesInHandshakeSpaceWithHandshakeKeysButNoHandshakePacket() {
+        assertClientProbesInHandshakeSpace(serverDrops: .init(1...3), initialPacketsBeforeHandshake: 2)
+    }
+
     func testQUICDropScenario3() {
         QUICTestHarness().runQUICTest(
             blockSize: 5000,
@@ -646,6 +1157,69 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         QUICTestHarness().runQUICTest(datagram: true, blockSize: 1000, blockCount: 10)
     }
 
+    func testQUICDatagram10Batched() {
+        // The batch is flushed at once, and two of these datagrams don't fit in one packet, so the
+        // rest have to wait for the next packets rather than being dropped
+        QUICTestHarness().runQUICTest(
+            datagram: true,
+            blockSize: 1000,
+            blockCount: 10,
+            shouldBatchSends: true
+        )
+    }
+
+    func testQUICDatagramWithLargeInitialPacketSize() {
+        let clientOptions = QUICProtocol.options()
+        clientOptions.modifyConnectionOptions { $0.initialPacketSize = 1400 }
+
+        let observedInitialPacketSizes = Mutex<[Int]>([])
+        let observeFrameHandler: BridgeObserveFrameHandler = { firstByte, byteCount in
+            // Verify initial packet
+            guard (firstByte & 0xF0) == 0xC0 else { return }
+            observedInitialPacketSizes.withLock { $0.append(byteCount) }
+        }
+
+        QUICTestHarness().runQUICTest(
+            datagram: true,
+            blockSize: 1000,
+            blockCount: 10,
+            clientOptions: clientOptions,
+            bridgeObserveFrameHandler: observeFrameHandler
+        )
+
+        XCTAssertFalse(
+            observedInitialPacketSizes.withLock { $0.isEmpty },
+            "Should have observed at least one Initial packet"
+        )
+        XCTAssertEqual(observedInitialPacketSizes.withLock { $0.first }, 1400)
+    }
+
+    func testQUICDatagramRemoteMaxDatagramFrameSize() {
+        QUICTestHarness().runQUICTest(
+            datagram: true,
+            blockSize: 1000,
+            blockCount: 1,
+            afterData: { harness in
+                harness.onContext {
+                    let clientMetadata: ProtocolMetadata<QUICProtocol>? = harness.state?.clientHarness.getMetadata()
+                    XCTAssertNotNil(clientMetadata)
+                    if let clientMetadata {
+                        let clientRemoteSize = clientMetadata.connectionMetadata?.remoteMaxDatagramFrameSize
+                        XCTAssertNotNil(clientRemoteSize)
+                        XCTAssertEqual(clientRemoteSize, 65535)
+                    }
+                    let serverMetadata: ProtocolMetadata<QUICProtocol>? = harness.state?.serverHarness.getMetadata()
+                    XCTAssertNotNil(serverMetadata)
+                    if let serverMetadata {
+                        let serverRemoteSize = serverMetadata.connectionMetadata?.remoteMaxDatagramFrameSize
+                        XCTAssertNotNil(serverRemoteSize)
+                        XCTAssertEqual(serverRemoteSize, 65535)
+                    }
+                }
+            }
+        )
+    }
+
     // MARK: Unidirectional tests
 
     func testQUICHelloWorldUnidirectional() {
@@ -670,7 +1244,7 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
     func testQUICHelloWorldUnidirectional50() {
         // Server advertises that the client can open 50 unidirectional streams
         let serverOptions = QUICProtocol.options()
-        serverOptions.connectionOptions.initialMaxStreamsUnidirectional = 50
+        serverOptions.modifyConnectionOptions { $0.initialMaxStreamsUnidirectional = 50 }
         QUICTestHarness().runQUICServerTestWithUnidirectionalStreams(
             streamCount: 50,
             dataBlock: Array("Hello World!".utf8),
@@ -692,7 +1266,7 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         // Server advertises that the client can open 50 unidirectional streams
         let clientOptions = QUICProtocol.options()
         // Set to 51 because the test starts creating streams at index 0 (not 1 like the other tests)
-        clientOptions.connectionOptions.initialMaxStreamsUnidirectional = 51
+        clientOptions.modifyConnectionOptions { $0.initialMaxStreamsUnidirectional = 51 }
         QUICTestHarness().runQUICServerInitiatedUnidirectionalStreams(
             streamCount: 50,
             dataBlock: Array("Hello World!".utf8),
@@ -706,6 +1280,162 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
             streamCount: 4,
             dataBlock: Array("Hello World!".utf8)
         )
+    }
+
+    /// Packets smaller than this are taken to be ACK-only, which are not padded.
+    private static let ackOnlySizeThreshold = 100
+
+    /// The 1-RTT packet sizes of an echo with this padding on both sides. PMTUD is off, and the
+    /// echo stays inside the initial congestion window, so padding is not cut short.
+    private func shortHeaderPacketSizes(
+        withPadding padding: TrafficAnalysisDefenses.Padding
+    ) -> [Int] {
+        let observedPacketSizes = Mutex<[Int]>([])
+        let observeFrameHandler: BridgeObserveFrameHandler = { firstByte, byteCount in
+            guard (firstByte & 0xC0) == 0x40 else { return }
+            observedPacketSizes.withLock { $0.append(byteCount) }
+        }
+
+        let clientOptions = QUICProtocol.options()
+        clientOptions.modifyConnectionOptions {
+            $0.trafficAnalysisDefenses.padding = padding
+            $0.pmtud = false
+        }
+        let serverOptions = QUICProtocol.options()
+        serverOptions.modifyConnectionOptions {
+            $0.trafficAnalysisDefenses.padding = padding
+            $0.pmtud = false
+        }
+
+        QUICTestHarness().runQUICTest(
+            dataBlock: Array("Hello, traffic analysis!".utf8),
+            clientOptions: clientOptions,
+            serverOptions: serverOptions,
+            bridgeObserveFrameHandler: observeFrameHandler
+        )
+        return observedPacketSizes.withLock { $0 }
+    }
+
+    func testQUICEchoTrafficAnalysisFixedSizePadding() {
+        let packetSizes = shortHeaderPacketSizes(withPadding: .fixedSize(1100))
+        XCTAssertTrue(packetSizes.contains(1100), "the echo's packets should be padded: \(packetSizes)")
+        // ACK-only packets are not padded, and nothing in a small echo is larger.
+        XCTAssertEqual(
+            packetSizes.filter { $0 != 1100 && $0 >= Self.ackOnlySizeThreshold },
+            [],
+            "every 1-RTT packet but the ACK-only ones should be exactly 1100 bytes"
+        )
+    }
+
+    func testQUICEchoTrafficAnalysisRoundUpPadding() {
+        let packetSizes = shortHeaderPacketSizes(withPadding: .roundUp(toMultipleOf: 128))
+        XCTAssertTrue(packetSizes.contains { $0 >= Self.ackOnlySizeThreshold }, "the echo's packets should be sent")
+        XCTAssertEqual(
+            packetSizes.filter { $0 % 128 != 0 && $0 >= Self.ackOnlySizeThreshold },
+            [],
+            "every 1-RTT packet but the ACK-only ones should be a multiple of 128 bytes"
+        )
+    }
+
+    /// Runs an echo with chaff on the client, and returns the 1-RTT packet sizes sent while idle.
+    ///
+    /// Without padding, chaff packets are full size and the server's ACKs are small, so packets of
+    /// 1200 bytes or more are chaff. PMTUD is off so that its probes are not counted. `whileIdle`
+    /// runs after three idle seconds, followed by three more.
+    private func idlePacketSizes(
+        chaff: TrafficAnalysisDefenses.Chaff,
+        padding: TrafficAnalysisDefenses.Padding? = nil,
+        whileIdle: ((QUICTestHarness) -> Void)? = nil
+    ) -> [Int] {
+        let isIdle = Mutex(false)
+        let idlePacketSizes = Mutex<[Int]>([])
+        let observeFrameHandler: BridgeObserveFrameHandler = { firstByte, byteCount in
+            guard (firstByte & 0xC0) == 0x40, isIdle.withLock({ $0 }) else { return }
+            idlePacketSizes.withLock { $0.append(byteCount) }
+        }
+
+        let clientOptions = QUICProtocol.options()
+        clientOptions.modifyConnectionOptions {
+            $0.trafficAnalysisDefenses = .init(padding: padding, chaff: chaff)
+            $0.pmtud = false
+        }
+        let serverOptions = QUICProtocol.options()
+        serverOptions.modifyConnectionOptions {
+            $0.trafficAnalysisDefenses.padding = padding
+            $0.pmtud = false
+        }
+
+        QUICTestHarness().runQUICTest(
+            dataBlock: Array("Hello, chaff!".utf8),
+            clientOptions: clientOptions,
+            serverOptions: serverOptions,
+            afterData: { harness in
+                isIdle.withLock { $0 = true }
+                harness.allow(.seconds(3))
+                if let whileIdle {
+                    whileIdle(harness)
+                    harness.allow(.seconds(3))
+                }
+            },
+            bridgeObserveFrameHandler: observeFrameHandler
+        )
+        return idlePacketSizes.withLock { $0 }
+    }
+
+    func testQUICTrafficAnalysisChaffStopsAfterMaximum() {
+        // Ten intervals pass while idle; chaff stops after five of them.
+        let chaff = TrafficAnalysisDefenses.Chaff(
+            interval: .milliseconds(300),
+            maximumConsecutiveChaff: 5
+        )
+        let packetSizes = idlePacketSizes(chaff: chaff)
+        let chaffPackets = packetSizes.filter { $0 >= 1200 }
+        XCTAssertEqual(chaffPackets.count, 5, "chaff should be five full-size packets: \(packetSizes)")
+    }
+
+    func testQUICTrafficAnalysisChaffWithJitterStopsAfterMaximum() {
+        let chaff = TrafficAnalysisDefenses.Chaff(
+            interval: .milliseconds(300),
+            jitter: .milliseconds(100),
+            maximumConsecutiveChaff: 5
+        )
+        let packetSizes = idlePacketSizes(chaff: chaff)
+        let chaffPackets = packetSizes.filter { $0 >= 1200 }
+        XCTAssertEqual(chaffPackets.count, 5, "chaff should be five full-size packets: \(packetSizes)")
+    }
+
+    func testQUICTrafficAnalysisChaffIsPaddedLikeOtherPackets() {
+        let chaff = TrafficAnalysisDefenses.Chaff(
+            interval: .milliseconds(300),
+            maximumConsecutiveChaff: 5
+        )
+        let packetSizes = idlePacketSizes(chaff: chaff, padding: .fixedSize(1100))
+        // The chaff is padded to the fixed size; the server's ACKs of it are not padded.
+        XCTAssertGreaterThanOrEqual(packetSizes.filter { $0 == 1100 }.count, 5, "the chaff should be on the wire")
+        XCTAssertEqual(
+            packetSizes.filter { $0 != 1100 && $0 >= Self.ackOnlySizeThreshold },
+            [],
+            "every idle 1-RTT packet but the ACK-only ones should be exactly 1100 bytes"
+        )
+    }
+
+    func testQUICTrafficAnalysisChaffRestartsAfterRealTraffic() {
+        let chaff = TrafficAnalysisDefenses.Chaff(
+            interval: .milliseconds(300),
+            maximumConsecutiveChaff: 3
+        )
+        let packetSizes = idlePacketSizes(chaff: chaff) { harness in
+            // Chaff has stopped; real data starts it again from a count of zero.
+            guard let clientStream = harness.createNewStream(identifier: "C2") else {
+                XCTFail("Failed to create client stream")
+                return
+            }
+            harness.onContext {
+                _ = clientStream.write(Array("Hello again".utf8))
+            }
+        }
+        // The data and the server's ACKs are small; each idle stretch ends in three chaff packets.
+        XCTAssertEqual(packetSizes.filter { $0 >= 1200 }.count, 6, "chaff should run twice: \(packetSizes)")
     }
 }
 #endif

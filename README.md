@@ -1,3 +1,6 @@
+# NOTE ON THIS FORK
+This fork adds configuration knobs by exposing initial_rtt and initial_mtu APIs to be used in deep space scenarios.  
+
 #  Swift Network Evolution
 
 The Network framework provides implementations of transport protocols, such as QUIC, along with types used to communicate network endpoints (like IP addresses) and various parameters and preferences for how to set up transport connections.

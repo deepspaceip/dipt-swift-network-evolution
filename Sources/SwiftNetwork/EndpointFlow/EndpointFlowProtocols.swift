@@ -479,7 +479,11 @@ final class StreamEndpointFlowProtocol: EndpointFlowProtocol<BaseStreamLinkageFa
                 frame.finalize(success: true)
                 return true
             }
-            return (returnBuffer ?? [], isComplete)
+            // An empty frame array means nothing was read: return nil so
+            // the caller waits for more data instead of completing the
+            // read with no content.
+            guard let returnBuffer else { return nil }
+            return (returnBuffer, isComplete)
         } catch {
             return nil
         }
